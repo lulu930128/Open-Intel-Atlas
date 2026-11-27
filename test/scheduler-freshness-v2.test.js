@@ -47,7 +47,7 @@ test("schema v1 database upgrades to current schema without losing source runs",
     legacy.close();
 
     const store = openAtlasStore(dbPath);
-    assert.equal(store.getStats().schema_version, 11);
+    assert.equal(store.getStats().schema_version, 13);
     assert.equal(store.getStats().source_runs, 1);
     assert.equal(store.db.prepare("SELECT status FROM source_runs WHERE id = ?").get("run:legacy").status, "success");
     const sourceColumns = store.db.prepare("PRAGMA table_info(sources)").all().map((column) => column.name);
@@ -79,7 +79,16 @@ test("schedule lease survives restart boundaries and expired work backs off", ()
       scheduledForAt: now
     });
 
+    const target = { id: "lease-target", identifier: { namespace: "ticker", authority: "TWSE", value: "2330" } };
+    store.registerSourceTargets([{ ...source, targets: [target] }], now);
+    const childId = store.beginSourceTargetRun(runId, target, now);
+    assert.equal(store.settleInterruptedTargetRuns(), 0);
     assert.deepEqual(store.recoverExpiredSchedules("2026-08-23T00:00:31.000Z"), [source.id]);
+    const child = store.db.prepare("SELECT * FROM source_target_runs WHERE id=?").get(childId);
+    assert.equal(child.status, "failed");
+    assert.equal(child.error_type, "ProcessInterrupted");
+    assert.equal(child.finished_at, "2026-08-23T00:00:31.000Z");
+    assert.equal(store.settleInterruptedTargetRuns(), 0);
     assert.equal(store.db.prepare("SELECT status FROM source_runs WHERE id = ?").get(runId).status, "failed");
     const recovered = store.getScheduleState(source.id);
     assert.equal(recovered.lease_owner, null);

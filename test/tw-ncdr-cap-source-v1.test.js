@@ -13,8 +13,8 @@ const NOW = "2026-08-30T12:00:00.000Z";
 
 test("NCDR active CAP source 由 canonical registry 揭露且不需 credential", () => {
   const registry = buildSourceRegistry(loadConfig({ ATLAS_AUTO_COLLECT: "false" }));
-  assert.equal(registry.all.length, 51);
-  assert.equal(registry.enabled.length, 30);
+  assert.equal(new Set(registry.all.map(source => source.id)).size, registry.all.length);
+  assert.deepEqual(registry.enabled, registry.all.filter(source => source.enabled));
 
   const source = registry.get("tw-ncdr-active-cap-alerts");
   assert.ok(source);

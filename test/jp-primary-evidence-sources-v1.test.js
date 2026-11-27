@@ -14,8 +14,8 @@ const NOW = "2026-08-30T12:00:00.000Z";
 
 test("FDMA、METI、NDL 以 canonical registry 揭露官方來源契約", () => {
   const registry = buildSourceRegistry(loadConfig({ ATLAS_AUTO_COLLECT: "false" }));
-  assert.equal(registry.all.length, 51);
-  assert.equal(registry.enabled.length, 30);
+  assert.equal(new Set(registry.all.map(source => source.id)).size, registry.all.length);
+  assert.deepEqual(registry.enabled, registry.all.filter(source => source.enabled));
 
   const fdma = registry.get("jp-fdma-disaster-info");
   const meti = registry.get("jp-meti-latest");

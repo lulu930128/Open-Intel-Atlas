@@ -1,41 +1,50 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-Hant">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Open Intel Atlas · Full Map</title>
-    <link rel="stylesheet" href="/styles.css" />
+    <title>事件地圖｜ATLAS</title>
+    <link rel="stylesheet" href="/styles.css" /><link rel="stylesheet" href="/newsroom.css" /><link rel="stylesheet" href="/wideNewsroom.css" />
   </head>
-  <body data-page="atlas">
-    <main class="atlas-shell">
+  <body data-page="atlas" data-atlas-ui="v2"><a class="skip-link" href="#main-content">跳到主要內容</a>
+<header class="site-header"><div class="page-shell masthead">
+  <a class="wordmark" href="/" aria-label="ATLAS 首頁"><span class="wordmark__atlas">ATLAS<span class="wordmark__dot">.</span></span></a>
+  <p class="masthead__statement">世界正在發生的事<span>新聞與原始證據，一起閱讀。</span></p>
+</div></header>
+<nav class="desk-nav atlas-navigation" aria-label="主要導覽"><div class="page-shell desk-nav__inner">
+  <a href="/">首頁</a>
+  <a data-domain-nav="politics" href="/domain.html?domain=politics">政治</a>
+  <a data-domain-nav="technology" href="/domain.html?domain=technology">科技</a>
+  <a data-domain-nav="finance" href="/domain.html?domain=finance">金融</a>
+  <a data-domain-nav="hazards" href="/domain.html?domain=hazards">災害</a>
+  <a href="/stocks.html">股票</a>
+  <a href="/macro.html">經濟</a>
+  <a class="nav-utility" href="/atlas.html" aria-current="page">地圖</a>
+  <a href="/?panel=search">搜尋</a><a href="/?panel=data">資料中心</a>
+</div></nav>
+    <main class="atlas-shell" id="main-content">
       <header class="topbar atlas-topbar" aria-label="Map header">
-        <a class="brand" href="/" aria-label="Back to dashboard">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span>
-            <strong>Open Intel Atlas</strong>
-            <small>Full global signal map</small>
-          </span>
-        </a>
+<div><h1 class="map-title">事件地圖</h1><p class="section-note">從可靠位置，查看事件與原始來源。</p></div>
 
         <section class="filters compact" aria-label="Map filters">
           <div class="time-buttons" role="group" aria-label="Select time window">
-            <button class="time-button active" type="button" data-range="live">Live</button>
-            <button class="time-button" type="button" data-range="24h">24H</button>
-            <button class="time-button" type="button" data-range="7d">7D</button>
-            <button class="time-button" type="button" data-range="30d">30D</button>
-            <button class="time-button" type="button" data-range="all">All</button>
+            <button class="time-button active" type="button" data-range="live">最新</button>
+            <button class="time-button" type="button" data-range="24h">24 小時</button>
+            <button class="time-button" type="button" data-range="7d">7 天</button>
+            <button class="time-button" type="button" data-range="30d">30 天</button>
+            <button class="time-button" type="button" data-range="all">全部</button>
           </div>
           <label>
-            <span>Domain</span>
+            <span>分類</span>
             <select id="domain-filter">
-              <option value="all">All domains</option>
-              <option value="politics">Politics</option>
-              <option value="technology">Technology</option>
-              <option value="finance">Finance</option>
-              <option value="hazards">Hazards</option>
+              <option value="all">所有分類</option>
+              <option value="politics">政治</option>
+              <option value="technology">科技</option>
+              <option value="finance">金融</option>
+              <option value="hazards">災害</option>
             </select>
           </label>
-          <button id="refresh-button" type="button">Refresh</button>
+          <button id="refresh-button" type="button">重新讀取</button>
         </section>
       </header>
 
@@ -44,10 +53,10 @@
         <aside class="map-drawer" aria-label="Map signal list">
           <div class="panel-header">
             <div>
-              <p class="eyebrow">Map records</p>
-              <h1>Observed signals</h1>
+              <p class="eyebrow">事件列表</p>
+              <h2>地圖上的事件</h2>
             </div>
-            <span id="status-text" aria-live="polite">Loading canonical events</span>
+            <span id="status-text" aria-live="polite">正在讀取事件</span>
           </div>
           <div class="map-records" id="map-records"></div>
         </aside>

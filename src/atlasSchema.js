@@ -2,9 +2,15 @@ import { migrateMacroV9 } from "./macro/schema.js";
 import { migrateMacroV10 } from "./macro/migrationV10.js";
 import { migrateMacroV11 } from "./macro/migrationV11.js";
 
-export const SCHEMA_VERSION = 11;
+import { migrateRawArchive } from "./rawArchive.js";
+
+import { migrateChangeJournal } from "./macro/changeJournal.js";
+
+export const SCHEMA_VERSION = 13;
 
 export function initializeAtlasSchema(db) {
+  const rawTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_fetch_records'").get()
+    ? "raw_fetch_records" : "raw_fetches";
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -130,7 +136,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE CASCADE
     );
 
-    CREATE TABLE IF NOT EXISTS raw_fetches (
+    CREATE TABLE IF NOT EXISTS ${rawTable} (
       id TEXT PRIMARY KEY,
       source_run_id TEXT NOT NULL,
       source_id TEXT NOT NULL,
@@ -180,7 +186,7 @@ export function initializeAtlasSchema(db) {
       last_seen_at TEXT NOT NULL,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE RESTRICT,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS document_observations (
@@ -199,7 +205,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE RESTRICT,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL,
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL,
       FOREIGN KEY (source_target_id) REFERENCES source_targets(id) ON UPDATE CASCADE ON DELETE SET NULL
     );
 
@@ -366,7 +372,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE SET NULL,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS entity_identifiers (
@@ -391,7 +397,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE SET NULL,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS entity_relations (
@@ -414,7 +420,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (to_entity_id) REFERENCES entities(id) ON DELETE CASCADE,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE SET NULL,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS entity_resolution_runs (
@@ -465,7 +471,7 @@ export function initializeAtlasSchema(db) {
       FOREIGN KEY (resolution_run_id) REFERENCES entity_resolution_runs(id) ON DELETE SET NULL,
       FOREIGN KEY (source_id) REFERENCES sources(id) ON UPDATE CASCADE ON DELETE SET NULL,
       FOREIGN KEY (source_run_id) REFERENCES source_runs(id) ON DELETE SET NULL,
-      FOREIGN KEY (raw_fetch_id) REFERENCES raw_fetches(id) ON DELETE SET NULL
+      FOREIGN KEY (raw_fetch_id) REFERENCES ${rawTable}(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS story_entity_links (
@@ -590,11 +596,20 @@ export function initializeAtlasSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_source_targets_identifier ON source_targets(identifier_namespace, identifier_authority, identifier_scope, identifier_value);
     CREATE INDEX IF NOT EXISTS idx_source_target_runs_target ON source_target_runs(source_target_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_source_target_runs_source_run ON source_target_runs(source_run_id);
-    CREATE INDEX IF NOT EXISTS idx_raw_fetches_run ON raw_fetches(source_run_id);
+    CREATE INDEX IF NOT EXISTS idx_raw_fetches_run ON ${rawTable}(source_run_id);
+    CREATE INDEX IF NOT EXISTS idx_raw_validator ON ${rawTable}(source_id, request_url, fetched_at DESC)
+      WHERE etag IS NOT NULL OR last_modified IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_document_latest ON documents(last_seen_at DESC, id);
+    CREATE INDEX IF NOT EXISTS idx_run_finished ON source_runs(finished_at);
+    CREATE INDEX IF NOT EXISTS idx_source_success ON source_runs(source_id, started_at DESC)
+      WHERE status IN ('success', 'partial');
+    CREATE INDEX IF NOT EXISTS idx_source_failure ON source_runs(source_id, started_at DESC)
+      WHERE status IN ('failed', 'rate_limited');
     CREATE INDEX IF NOT EXISTS idx_documents_source_time ON documents(source_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_documents_published ON documents(published_at DESC);
     CREATE INDEX IF NOT EXISTS idx_documents_event_key ON documents(event_key) WHERE event_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_documents_dedupe ON documents(source_id, dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_documents_global_dedupe ON documents(dedupe_key);
     CREATE INDEX IF NOT EXISTS idx_document_observations_document ON document_observations(document_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_document_observations_target ON document_observations(source_target_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_document_domains_domain ON document_domains(domain, document_id);
@@ -650,6 +665,8 @@ export function initializeAtlasSchema(db) {
   migrateMacroV9(db, now);
   migrateMacroV10(db, now);
   migrateMacroV11(db, now);
+  migrateRawArchive(db, now);
+  migrateChangeJournal(db, now);
 }
 
 function migrateSourcesV2(db) {

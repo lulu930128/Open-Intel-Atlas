@@ -8,6 +8,7 @@ export class SourceHttpError extends Error {
     this.status = details.status ?? null;
     this.url = details.url ?? null;
     this.retryable = details.retryable ?? false;
+    this.retryAfterAt = details.retryAfterAt || null;
   }
 }
 
@@ -57,10 +58,13 @@ async function request(url, options, config) {
 
       if (!response.ok) {
         const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        const header = response.headers.get("retry-after");
+        const next = header && (/^\d+$/.test(header) ? Date.now()+Number(header)*1000 : Date.parse(header));
+        const retryAfterAt = next && Number.isFinite(new Date(next).getTime()) ? new Date(next).toISOString() : null;
         throw new SourceHttpError(`HTTP ${response.status} from ${safeUrl}`, {
           status: response.status,
           url: safeUrl,
-          retryable
+          retryAfterAt, retryable: retryable && response.status !== 429 && !retryAfterAt
         });
       }
 
@@ -97,7 +101,9 @@ async function request(url, options, config) {
       }
 
       const rawText = options.parse === "bytes" ? `base64:${buffer.toString("base64")}` : text;
-      const rawPayload = rawText.slice(0, config.rawPayloadBytes);
+      // Selected official release artifacts must be replayable, including a PDF's end-of-file table.
+      // The configured transport byte limit above still applies to every response.
+      const rawPayload = options.archiveCompleteArtifact ? rawText : rawText.slice(0, config.rawPayloadBytes);
       return {
         url: safeUrl,
         status: response.status,

@@ -9,7 +9,7 @@ import { openAtlasStore } from "../src/atlasStore.js";
 
 test("schema v7 保留完整 Entity Foundation 與 snapshot ledger", () => {
   withStore((store) => {
-    assert.equal(SCHEMA_VERSION, 11);
+    assert.equal(SCHEMA_VERSION, 13);
     const tables = new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
     for (const table of [
       "entity_identifiers",
@@ -97,7 +97,7 @@ test("v5-style aliases additive migration 保留資料並補 normalized provenan
   assert.equal(alias.alias, "TSMC");
   assert.equal(alias.normalized_alias, "tsmc");
   assert.equal(alias.method, "legacy");
-  assert.equal(store.db.prepare("SELECT MAX(version) version FROM schema_migrations").get().version, 11);
+  assert.equal(store.db.prepare("SELECT MAX(version) version FROM schema_migrations").get().version, 13);
   store.close();
   store = null;
   rmSync(root, { recursive: true, force: true });

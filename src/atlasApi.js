@@ -30,13 +30,14 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/health") {
-    const stats = context.store.getStats();
+    const stats = context.storageStats.read();
     return sendV1Json(response, {
       ok: true,
       name: APP_NAME,
       version: APP_VERSION,
       now: new Date().toISOString(),
       storage: publicStats(stats),
+      event_loop_since_start: context.loopDelay(),
       collector: context.collector.status(),
       scheduler: context.scheduler.status()
     }, context);
@@ -85,7 +86,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/stories") {
-    const filters = listFilters(requestUrl.searchParams);
+    const filters = eventFilters(requestUrl.searchParams);
     filters.status = optional(requestUrl.searchParams.get("status"));
     filters.presentation = optional(requestUrl.searchParams.get("presentation"));
     return sendPage(response, context.capabilities.storiesPage(filters), context, { domain: filters.domain });
@@ -100,6 +101,8 @@ export async function handleV1Api(request, response, requestUrl, context) {
 
   if (request.method === "GET" && pathname === "/api/v1/events") {
     const filters = eventFilters(requestUrl.searchParams);
+    filters.exchange = optional(requestUrl.searchParams.get("exchange"));
+    filters.symbol = optional(requestUrl.searchParams.get("symbol"));
     if (requestUrl.searchParams.has("profile")) {
       return sendJson(response, context.capabilities.latest({
         ...filters,
@@ -269,7 +272,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
         throw new ApiError(404, "source_not_found", `Unknown source: ${sourceId}`);
       }
       if (context.scheduler.enabled) {
-        return sendV1Json(response, { data: context.scheduler.requestRun([sourceId]) }, context, 202);
+        return sendV1Json(response, { data: await context.scheduler.requestRun([sourceId]) }, context, 202);
       }
       const result = await context.collector.runSource(sourceId);
       return sendV1Json(
@@ -281,7 +284,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
     }
 
     if (context.scheduler.enabled) {
-      return sendV1Json(response, { data: context.scheduler.requestRun() }, context, 202);
+      return sendV1Json(response, { data: await context.scheduler.requestRun() }, context, 202);
     }
     const result = await context.collector.runCycle();
     return sendV1Json(response, { data: result }, context, result.failed > 0 ? 207 : 200);
@@ -342,6 +345,8 @@ function listFilters(searchParams, options = {}) {
 function eventFilters(searchParams) {
   const filters = listFilters(searchParams);
   filters.presentation = optional(searchParams.get("presentation"));
+  filters.region_match = optional(searchParams.get("region_match"));
+  filters.domain_match = optional(searchParams.get("domain_match"));
   filters.event_type = optional(searchParams.get("event_type"));
   filters.country = normalizeCountry(searchParams.get("country"));
   filters.entity = optional(searchParams.get("entity"));
@@ -378,7 +383,7 @@ function sendPage(response, result, context, scope = {}) {
     ...(result.query ? { query: result.query } : {}),
     data: result.items,
     pagination: { next_cursor: result.next_cursor, count: result.items.length }
-  }, context, 200, scope);
+  }, context, 200, { ...scope, query: result.query });
 }
 
 function parseLimit(value, fallback = 50) {
@@ -432,7 +437,7 @@ function publicStats(stats) {
 }
 
 function sendV1Json(response, payload, context, statusCode = 200, scope = {}) {
-  const state = queryState(context, scope);
+  const state = queryState(context, scope, { includeDomains: false });
   return sendJson(
     response,
     {

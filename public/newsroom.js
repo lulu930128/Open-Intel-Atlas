@@ -5,9 +5,15 @@ import {
   buildBriefPath,
   coverageGapMessages,
   normalizePresentation,
-  presentationFromSearch
+  homeScopeFromSearch
 } from "./newsroomPresentationModel.js";
 import { verificationLabel } from "./verificationLabels.js";
+import { newsTime, eventTimeMarkup } from "./newsroomTime.js";
+import { buildEventsPath, buildStoriesPath, buildDomainUrl, withNewsScope, normalizeNewsScope, renderScopeControls, eventScopeMarkup, preserveNavigation, companyStockUrl, assertRegionalResponse } from "./newsroomQueryModel.js";
+
+let homeRequest = 0;
+let searchRequest = 0;
+let detailRequest = 0;
 
 const DOMAIN_LABELS = Object.freeze({
   politics: "政治",
@@ -44,14 +50,17 @@ const SEVERITY_LABELS = Object.freeze({
   unknown: "未分級"
 });
 
+const initialScope = homeScopeFromSearch(window.location.search);
 const state = {
-  presentation: presentationFromSearch(window.location.search),
+  presentation: initialScope.presentation,
+  scope: initialScope,
   briefLoading: true,
   briefError: null,
   briefEnvelope: null,
   freshnessEnvelope: null,
   eventsEnvelope: null,
   storiesEnvelope: null,
+  storiesError: null,
   domainRegistry: [],
   domains: {},
   errors: []
@@ -168,12 +177,14 @@ function severityLabel(value) {
 
 async function api(path) {
   const response = await fetch(path, {
-    headers: { Accept: "application/json" }
+    headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15000)
   });
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
-  return response.json();
+  const envelope = await response.json();
+  assertRegionalResponse(path, envelope);
+  return envelope;
 }
 
 function recordError(scope, error) {
@@ -222,7 +233,6 @@ function renderLead() {
   }
 
   const domain = event.primary_domain || event.domain || event.domains?.[0]?.domain;
-  const updatedAt = event.last_updated_at || event.occurred_at || event.last_seen_at;
   const sourceName = event.representative_publisher || event.representative_source || "來源詳情見證據頁";
   const evidenceCount = Number.isFinite(Number(event.evidence_count)) ? Number(event.evidence_count) : null;
   const sourceCount = Number.isFinite(Number(event.independent_source_count)) ? Number(event.independent_source_count) : null;
@@ -241,12 +251,9 @@ function renderLead() {
     ${renderVisual(event.representative_media, { domain, title, variant: "lead", priority: true })}
     <h1>${escapeHtml(title)}</h1>
     <p class="lead-story__summary">${escapeHtml(cleanText(event.summary, "此事件目前只有標題與來源紀錄，尚無可用摘要。"))}</p>
-    <div class="evidence-ledger" aria-label="頭條查證摘要">
-      <div class="ledger-item"><span>更新時間</span><strong title="${escapeHtml(formatDateTime(updatedAt))}">${escapeHtml(formatDateTime(updatedAt))}</strong></div>
-      <div class="ledger-item"><span>事件等級</span><strong>${escapeHtml(severityLabel(event.event_severity || event.severity))}</strong></div>
-      <div class="ledger-item"><span>證據文件</span><strong>${evidenceCount === null ? "詳情內確認" : `${evidenceCount} 份`}</strong></div>
-      <div class="ledger-item"><span>獨立來源</span><strong>${sourceCount === null ? escapeHtml(sourceName) : `${sourceCount} 個`}</strong></div>
-    </div>
+    <div class="news-meta"><span>${escapeHtml(sourceName)}</span><span>${sourceCount === null ? "獨立來源數未提供" : `${sourceCount} 個獨立來源`}</span><span>${evidenceCount === null ? "證據詳見內文" : `${evidenceCount} 份證據`}</span></div>
+    ${eventTimeMarkup(event)}
+    ${eventScopeMarkup(event)}
     <div class="lead-actions">
       ${detailButton("event", event.id)}
       ${sourceUrl ? `<a class="secondary-action" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">查看代表來源 ↗</a>` : ""}
@@ -275,7 +282,7 @@ function renderLiveEvents() {
       const updatedAt = event.last_updated_at || event.occurred_at;
       return `
         <li class="live-item">
-          <time datetime="${escapeHtml(updatedAt || "")}" title="${escapeHtml(formatDateTime(updatedAt))}">${escapeHtml(formatClock(updatedAt))}</time>
+          <time datetime="${escapeHtml(updatedAt || "")}" title="${event.last_updated_at ? "更新" : "事件"} ${escapeHtml(formatDateTime(updatedAt))}"><span>${escapeHtml(formatMonthDay(updatedAt))}</span><span>${escapeHtml(formatClock(updatedAt))}</span></time>
           <button type="button" data-detail-type="event" data-detail-id="${escapeHtml(event.id)}">
             <h3>${escapeHtml(cleanText(event.title, "未命名事件"))}</h3>
             <p>${escapeHtml(domainLabel(event.primary_domain))} · ${escapeHtml(verificationLabel(event.verification_status))}</p>
@@ -294,6 +301,14 @@ function storyFallbackSummary(story) {
 }
 
 function renderLatestStories() {
+  document.querySelector("#latest-heading").textContent = state.presentation === "global" ? "最新新聞" : "地區相關報導";
+  document.querySelector("#latest-scope-note").textContent = state.presentation === "global"
+    ? "依報導更新時間排序。" : "僅列出與本地區事件關聯的報導，不代表所有地區新聞。";
+  if (state.storiesError) {
+    elements.latestStories.innerHTML = `<div class="error-state"><strong>報導目前無法讀取</strong><span>${escapeHtml(state.storiesError)}</span></div>`;
+    setBusy(elements.latestStories, false);
+    return;
+  }
   const stories = (state.storiesEnvelope?.data || []).slice(0, 6);
   if (!stories.length) {
     elements.latestStories.innerHTML = `<div class="empty-state"><strong>尚無最新報導</strong><span>這不是「沒有新聞」；可能是採集器尚未完成或目前沒有可聚類文件。</span></div>`;
@@ -310,17 +325,19 @@ function renderLatestStories() {
       return `
       <article class="story-row ${visual ? "story-row--visual" : ""}">
         <div class="story-row__folio">
-          <strong>${String(index + 1).padStart(2, "0")}</strong>
-          <time datetime="${escapeHtml(story.last_seen_at || "")}" title="${escapeHtml(formatDateTime(story.last_seen_at))}">${escapeHtml(formatMonthDay(story.last_seen_at))}</time>
+          ${newsTime(story.last_seen_at, "追蹤更新")}
+          ${story.published_at ? newsTime(story.published_at, "發布") : ""}
         </div>
         ${visual}
         <button type="button" data-detail-type="story" data-detail-id="${escapeHtml(story.id)}">
           <h3>${escapeHtml(cleanText(story.canonical_title, "未命名報導"))}</h3>
           <p class="story-row__summary">${escapeHtml(cleanText(story.summary, storyFallbackSummary(story)))}</p>
         </button>
+        <p class="story-row__source">${escapeHtml(story.representative_publisher || story.representative_source || "來源詳見原始證據")}</p>
         <div class="story-row__evidence">
           <strong>${escapeHtml(story.status === "active" ? "持續追蹤" : story.status === "emerging" ? "新出現" : cleanText(story.status, "狀態未提供"))}</strong>
-          ${Number(story.document_count || 0)} 份文件<br />${Number(story.independent_source_count || 0)} 個獨立來源
+          <span>${escapeHtml(verificationLabel(story.verification_status))}</span>
+          <span>${Number(story.document_count || 0)} 份文件 · ${Number(story.independent_source_count || 0)} 個獨立來源</span>
         </div>
       </article>`;
     })
@@ -359,7 +376,7 @@ function renderDomains() {
         </header>
         <p class="domain-entry__description">${escapeHtml(cleanText(definition.description, "開啟版面查看最新事件、來源與資料限制。"))}</p>
         ${body}
-        <a class="domain-entry__link" href="/domain.html?domain=${encodeURIComponent(domain)}"><span>進入${escapeHtml(domainLabel(domain))}版</span><span aria-hidden="true">↗</span></a>
+        <a class="domain-entry__link" href="${escapeHtml(buildDomainUrl(domain, state.scope))}"><span>進入${escapeHtml(domainLabel(domain))}版</span><span aria-hidden="true">↗</span></a>
       </article>`;
   }).join("");
   setBusy(elements.domainOverview, false);
@@ -387,7 +404,7 @@ function renderFreshness() {
     mark.dataset.state = coverage.status === "partial" ? "partial" : globalStatus;
   }
   for (const label of document.querySelectorAll("[data-status-label]")) {
-    label.textContent = coverage.status === "partial" ? "資料部分可用" : `資料${statusLabel(globalStatus)}`;
+    label.textContent = `${coverage.status === "partial" ? "資料部分可用" : `資料${statusLabel(globalStatus)}`}${coverage.status === "partial" && globalStatus === "stale" ? " · 已逾更新門檻" : ""}`;
   }
 
   const rows = domainIds().map((domain) => {
@@ -413,17 +430,17 @@ function renderBriefMeta() {
 }
 
 function renderPresentationControls() {
+  document.querySelector("#news-scope-controls").innerHTML = renderScopeControls(state.scope, state.domainRegistry);
   const definition = PRESENTATION_DEFINITIONS[state.presentation];
   const selection = state.briefEnvelope?.data?.selection;
   const gaps = coverageGapMessages(selection, state.presentation);
   const selected = Number(selection?.selected_count || 0);
-  const requested = Number(selection?.requested_count || 0);
 
   for (const input of elements.presentationFieldset?.querySelectorAll('input[name="presentation"]') || []) {
     input.checked = input.value === state.presentation;
   }
-  if (elements.presentationFieldset) elements.presentationFieldset.disabled = state.briefLoading;
-  elements.presentationDescription.textContent = definition.description;
+  if (elements.presentationFieldset) elements.presentationFieldset.disabled = false;
+  elements.presentationDescription.textContent = `目前顯示：${definition.label} · ${state.scope.region_match === "direct" ? "當地" : "相關"}新聞 · ${state.scope.domain_match === "primary" ? "主要領域" : "含次分類"}${state.scope.country ? ` · ${state.scope.country}` : ""}。來源狀態為全域／領域統計。`;
 
   if (state.briefLoading) {
     elements.presentationStatus.dataset.state = "loading";
@@ -441,7 +458,7 @@ function renderPresentationControls() {
     return;
   }
   elements.presentationStatus.dataset.state = "ready";
-  elements.presentationStatus.textContent = `${definition.label}視角已選出 ${selected} / ${requested} 筆合格事件。`;
+  elements.presentationStatus.textContent = `${definition.label} · ${selected} 則摘要事件`;
 }
 
 function renderStatusDialog() {
@@ -536,7 +553,7 @@ function renderEventDetail(data) {
   const domain = data.primary_domain || data.domains?.[0]?.domain;
   const evidence = data.evidence || [];
   const sourceUrl = safeUrl(data.representative_url);
-  elements.detailKicker.textContent = "EVENT / EVIDENCE VIEW";
+  elements.detailKicker.textContent = "事件與原始證據";
   elements.detailContent.removeAttribute("data-media-state");
   elements.detailContent.innerHTML = `
     <div class="detail-domain">
@@ -546,6 +563,7 @@ function renderEventDetail(data) {
     ${renderVisual(data.representative_media, { domain, title: data.title, variant: "detail" })}
     <h2 id="detail-title">${escapeHtml(cleanText(data.title, "未命名事件"))}</h2>
     <p class="detail-summary">${escapeHtml(cleanText(data.summary, "此事件目前沒有可用摘要。"))}</p>
+    ${eventScopeMarkup(data)}
     <section class="detail-section" aria-labelledby="event-facts-heading">
       <h3 id="event-facts-heading">事件資訊</h3>
       <div class="detail-facts">
@@ -569,7 +587,7 @@ function renderStoryDetail(data) {
   const representative = documents.find((document) => document.is_representative) || documents[0];
   const domain = representative?.domains?.[0]?.domain;
   const summary = data.summary || representative?.summary;
-  elements.detailKicker.textContent = "REPORT / SOURCE VIEW";
+  elements.detailKicker.textContent = "報導與原始來源";
   elements.detailContent.removeAttribute("data-media-state");
   elements.detailContent.innerHTML = `
     <div class="detail-domain">
@@ -598,17 +616,20 @@ function renderStoryDetail(data) {
 
 async function openDetail(type, id) {
   if (!id || !["event", "story"].includes(type)) return;
+  const request = ++detailRequest;
   if (elements.searchDialog.open) elements.searchDialog.close();
-  elements.detailKicker.textContent = "EVIDENCE VIEW";
+  elements.detailKicker.textContent = "原始證據";
   elements.detailContent.innerHTML = `<h2 id="detail-title">正在載入詳情…</h2><div class="loading-block" style="min-height: 280px; margin-top: 25px"></div>`;
   if (!elements.detailDialog.open) elements.detailDialog.showModal();
 
   try {
     const endpoint = type === "event" ? "/api/v1/events/" : "/api/v1/stories/";
     const envelope = await api(`${endpoint}${encodeURIComponent(id)}`);
+    if (request !== detailRequest) return;
     if (type === "event") renderEventDetail(envelope.data);
     else renderStoryDetail(envelope.data);
   } catch (error) {
+    if (request !== detailRequest) return;
     elements.detailContent.innerHTML = `
       <div class="dialog-error">
         <h2 id="detail-title">目前無法讀取詳情</h2>
@@ -622,18 +643,25 @@ function renderSearchGroup(title, items, renderItem) {
   return `<section class="result-group"><h3>${escapeHtml(title)} · ${items.length}</h3>${items.map(renderItem).join("")}</section>`;
 }
 
-function renderSearchResults(data, query) {
+function renderSearchResults(data, query, companies = [], failures = []) {
   const events = data.events || [];
   const stories = data.stories || [];
   const documents = data.documents || [];
-  const count = events.length + stories.length + documents.length;
+  const count = events.length + stories.length + documents.length + companies.length;
+  const warning = failures.map((label) => `<p class="error-state">${escapeHtml(label)}目前無法讀取；其他結果仍可使用。</p>`).join("");
   if (!count) {
-    elements.searchResults.innerHTML = `<div class="empty-state"><strong>找不到「${escapeHtml(query)}」</strong><span>可嘗試較短的主題、組織或地區名稱。</span></div>`;
+    elements.searchResults.innerHTML = warning || `<div class="empty-state"><strong>找不到「${escapeHtml(query)}」</strong><span>可嘗試較短的主題、組織或地區名稱。</span></div>`;
     return;
   }
 
   elements.searchResults.innerHTML = `
-    <p>找到 ${count} 筆結果。事件、報導與來源文件分開呈現，避免把不同資料層混成一列。</p>
+    <p>全域搜尋 · 找到 ${count} 筆結果，不受頁面地區篩選限制。</p>${warning}
+    ${renderSearchGroup("公司", companies, (company) => {
+      const href = companyStockUrl(company);
+      const listings = (company.securities || []).map((security) => `${security.exchange} ${security.ticker}`).join(" · ");
+      const content = `<h3>${escapeHtml(company.canonical_name)}</h3><p>${escapeHtml(listings || "尚無可開啟的市場代號")}</p>`;
+      return `<article class="search-result"><span class="search-result__type">公司</span>${href ? `<a href="${escapeHtml(href)}">${content}<span>查看公司情報</span></a>` : `<div>${content}</div>`}</article>`;
+    })}
     ${renderSearchGroup("事件", events, (event) => `
       <article class="search-result">
         <span class="search-result__type">${escapeHtml(domainLabel(event.primary_domain))}</span>
@@ -652,22 +680,25 @@ function renderSearchResults(data, query) {
       </article>`)}
     ${renderSearchGroup("來源文件", documents, (document) => {
       const url = safeUrl(document.canonical_url);
-      const content = `<h3>${escapeHtml(cleanText(document.title, "未命名來源文件"))}</h3><p>${escapeHtml(cleanText(document.publisher || document.source_name, "來源未提供"))} · ${escapeHtml(formatDateTime(document.published_at))}</p>`;
+      const content = `<h3>${escapeHtml(cleanText(document.title, "未命名來源文件"))}</h3><p>${escapeHtml(cleanText(document.source_attribution || document.source_name || document.publisher, "來源未提供"))} · ${escapeHtml(formatDateTime(document.published_at))}</p>`;
       return `<article class="search-result"><span class="search-result__type">SOURCE</span>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${content}</a>` : `<div>${content}</div>`}</article>`;
     })}`;
 }
 
 async function submitSearch(event) {
   event.preventDefault();
+  const request = ++searchRequest;
   const query = cleanText(elements.searchInput.value);
   if (query.length < 2) return;
   elements.searchResults.innerHTML = `<div class="loading-block" style="min-height: 180px"></div>`;
-  try {
-    const envelope = await api(`/api/v1/search?q=${encodeURIComponent(query)}&limit=20`);
-    renderSearchResults(envelope.data || {}, query);
-  } catch (error) {
-    elements.searchResults.innerHTML = `<div class="error-state"><strong>搜尋暫時無法使用</strong><span>${escapeHtml(cleanText(error?.message, "未知錯誤"))}</span></div>`;
-  }
+  const results = await Promise.allSettled([
+    api(`/api/v1/search?q=${encodeURIComponent(query)}&limit=20`),
+    api(`/api/v1/companies?q=${encodeURIComponent(query)}&limit=8`)
+  ]);
+  if (request !== searchRequest) return;
+  renderSearchResults(results[0].status === "fulfilled" ? results[0].value.data : {}, query,
+    results[1].status === "fulfilled" ? results[1].value.data : [],
+    results.flatMap((result, index) => result.status === "rejected" ? [index === 0 ? "情報搜尋" : "公司搜尋"] : []));
 }
 
 function openSearch() {
@@ -724,66 +755,105 @@ function wireInteractions() {
     const input = event.target.closest('input[name="presentation"]');
     if (input) refreshBrief(input.value);
   });
+  document.querySelector("#news-scope-controls").addEventListener("change", event => {
+    if (["country", "region_match", "domain_match", "domain"].includes(event.target.name)) void refreshBrief({ ...state.scope, [event.target.name]: event.target.value });
+  });
+  window.addEventListener("popstate", () => void refreshBrief(homeScopeFromSearch(window.location.search), false));
 }
 
-function updatePresentationUrl(presentation) {
-  const url = new URL(window.location.href);
-  if (presentation === "global") url.searchParams.delete("presentation");
-  else url.searchParams.set("presentation", presentation);
-  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+function updatePresentationUrl(presentation, push = false) {
+  const path = withNewsScope(`${window.location.pathname}${window.location.search}${window.location.hash}`, presentation);
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (path !== current) window.history[push ? "pushState" : "replaceState"]({}, "", path);
 }
 
-async function refreshBrief(value) {
-  const presentation = normalizePresentation(value);
-  state.presentation = presentation;
+async function refreshBrief(value, push = true) {
+  detailRequest += 1;
+  if (elements.detailDialog.open) elements.detailDialog.close();
+  const scope = normalizeNewsScope(typeof value === "string" ? { ...state.scope, presentation: value } : value);
+  state.scope = scope;
+  state.presentation = scope.presentation;
   state.briefEnvelope = null;
   state.briefError = null;
   state.briefLoading = true;
-  updatePresentationUrl(presentation);
-  renderPresentationControls();
-  renderBriefMeta();
-  renderLead();
-  renderLiveEvents();
-
-  try {
-    state.briefEnvelope = await api(buildBriefPath(presentation));
-  } catch (error) {
-    state.briefError = cleanText(error?.message, "未知錯誤");
-    recordError(`${PRESENTATION_DEFINITIONS[presentation].label}摘要`, error);
-  } finally {
-    state.briefLoading = false;
-    renderPresentationControls();
-    renderFreshness();
-    renderBriefMeta();
-    renderLead();
-    renderLiveEvents();
-    renderStatusDialog();
-  }
+  updatePresentationUrl(scope, push);
+  await loadHome();
 }
 
+let feedRequest = 0;
+async function loadMarketFeed() {
+  const current = ++feedRequest;
+  const section = document.querySelector("#market-headlines");
+  section.hidden = Boolean(state.scope.country || state.scope.domain) ||
+    !["global","taiwan_focus","us_focus","taiwan_us_focus"].includes(state.presentation);
+  if (section.hidden) return;
+  const select = document.querySelector("#market-feed");
+  const container = document.querySelector("#market-feed-items");
+  container.textContent = "正在讀取來源…";
+  try {
+    const envelope = await api("/api/v1/documents?source="+encodeURIComponent(select.value)+"&limit=8");
+    if (current !== feedRequest) return;
+    const items = envelope.data || [];
+    container.innerHTML = items.map(doc => {
+      const link = safeUrl(doc.canonical_url);
+      const title = escapeHtml(doc.title);
+      const source = escapeHtml(doc.publisher || doc.source_attribution || doc.source_id);
+      return '<article><h3>'+(link ? '<a href="'+escapeHtml(link)+'" target="_blank" rel="noopener noreferrer">'+title+'</a>' : title)+
+        '</h3><p>'+source+' · '+newsTime(doc.published_at,"發布")+'</p></article>';
+    }).join("") || "此來源目前沒有可讀文件。";
+  } catch (error) {
+    if (current === feedRequest) container.textContent = "來源讀取失敗："+cleanText(error.message,"未知錯誤");
+  }
+}
+document.querySelector("#market-feed").addEventListener("change",loadMarketFeed);
+
 async function loadHome() {
+  const feed = document.querySelector("#market-feed");
+  if (state.presentation === "us_focus" && ["cna-finance","tpex-material-info","twse-material-info"].includes(feed.value)) feed.value="fed-board-press";
+  if (state.presentation === "taiwan_focus") feed.value="cna-finance";
+  void loadMarketFeed();
+  const request = ++homeRequest;
+  const presentation = state.presentation;
+  const scope = { ...state.scope };
+  state.briefLoading = true;
+  state.briefEnvelope = state.eventsEnvelope = state.storiesEnvelope = null;
+  state.freshnessEnvelope = null;
+  state.briefError = state.storiesError = null;
+  state.domains = {};
+  state.errors = [];
+  updatePresentationUrl(scope);
+  preserveNavigation(scope);
+  renderPresentationControls();
+  renderBriefMeta();
+  for (const element of [elements.lead, elements.liveEvents, elements.latestStories, elements.domainOverview]) {
+    element.innerHTML = element === elements.liveEvents ? '<li class="loading-row">載入中…</li>' : '<div class="loading-story">載入中…</div>';
+    setBusy(element, true);
+  }
   const requests = [
-    ["本期摘要", buildBriefPath(state.presentation), (value) => { state.briefEnvelope = value; }],
-    ["最新事件", "/api/v1/events?limit=12", (value) => { state.eventsEnvelope = value; }],
-    ["最新報導", "/api/v1/stories?limit=8", (value) => { state.storiesEnvelope = value; }],
+    ["本期摘要", buildBriefPath(scope), (value) => { state.briefEnvelope = value; }],
+    ["最新事件", buildEventsPath({ ...scope, limit: 12 }), (value) => { state.eventsEnvelope = value; }],
+    ["最新報導", buildStoriesPath(scope), (value) => { state.storiesEnvelope = value; }],
     ["資料狀態", "/api/v1/freshness", (value) => { state.freshnessEnvelope = value; }],
     ["領域註冊表", "/api/v1/domains", (value) => { state.domainRegistry = Array.isArray(value.data) ? value.data : []; }]
   ];
 
   const coreResults = await Promise.allSettled(requests.map(([, path]) => api(path)));
+  if (request !== homeRequest) return;
   coreResults.forEach((result, index) => {
     const [scope, , assign] = requests[index];
     if (result.status === "fulfilled") assign(result.value);
     else {
       if (scope === "本期摘要") state.briefError = cleanText(result.reason?.message, "未知錯誤");
+      if (scope === "最新報導") state.storiesError = cleanText(result.reason?.message, "未知錯誤");
       recordError(scope, result.reason);
     }
   });
   state.briefLoading = false;
 
   const domainResults = await Promise.allSettled(
-    domainIds().map((domain) => api(`/api/v1/events?domain=${encodeURIComponent(domain)}&limit=2`))
+    domainIds().map((domain) => api(buildEventsPath({ ...scope, domain, limit: 2 })))
   );
+  if (request !== homeRequest) return;
   domainIds().forEach((domain, index) => {
     const result = domainResults[index];
     if (result.status === "fulfilled") state.domains[domain] = { envelope: result.value };
@@ -804,6 +874,9 @@ async function loadHome() {
 }
 
 wireInteractions();
+const requestedPanel = new URLSearchParams(window.location.search).get("panel");
+if (requestedPanel === "search") openSearch();
+if (requestedPanel === "data") openStatus();
 renderPresentationControls();
 document.addEventListener("error", (event) => {
   collapseFailedVisual(event.target);

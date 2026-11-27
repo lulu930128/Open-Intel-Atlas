@@ -1,5 +1,6 @@
 import { jaccardSimilarity, parseJson } from "./core/utils.js";
 import { primaryDomain as choosePrimaryDomain } from "./atlasClassification.js";
+import { documentNewsTime } from "./documents/time.js";
 
 export const CLUSTER_METHOD = "deterministic-title-event-key";
 export const CLUSTER_VERSION = "1.0.0";
@@ -13,7 +14,7 @@ export function attachDocumentToStory(store, document, now = new Date().toISOStr
   }
 
   const primaryDomain = choosePrimaryDomain(document.domains);
-  const observed = Date.parse(document.observed_at || document.published_at || document.fetched_at || now);
+  const observed = Date.parse(documentNewsTime(document) || now);
   const windowMs = document.document_type === "hazard_observation" ? 14 * 24 * 60 * 60 * 1000 : 72 * 60 * 60 * 1000;
   const since = new Date((Number.isFinite(observed) ? observed : Date.now()) - windowMs).toISOString();
   const candidates = primaryDomain ? store.listStoryCandidates(primaryDomain, since, 120) : [];

@@ -1,6 +1,8 @@
+import { countriesForRegions } from "./atlasPromotion.js";
+
 export const BRIEF_SELECTOR_METHOD = "quality-gated-regional-brief";
-export const BRIEF_SELECTOR_VERSION = "1.0.0";
-export const PRESENTATION_PROFILES = Object.freeze(["global", "east_asia", "taiwan_focus", "japan_focus"]);
+export const BRIEF_SELECTOR_VERSION = "1.1.0";
+export const PRESENTATION_PROFILES = Object.freeze(["global", "taiwan_us_focus", "us_focus", "east_asia", "taiwan_focus", "japan_focus"]);
 
 const MAX_AGE_MS = Object.freeze({
   hazards: 36 * 60 * 60 * 1000,
@@ -29,12 +31,14 @@ export function selectBriefEvents(events, options = {}) {
   const limit = Math.max(1, Math.min(200, Number(options.limit) || 12));
   const nowMs = Date.parse(options.now || new Date().toISOString());
   const candidates = Array.isArray(events) ? events : [];
-  const qualityQualified = candidates.filter((event) => passesQualityGate(event, nowMs));
+  const qualityQualified = candidates.filter((event) => passesQualityGate(event, nowMs)
+    && (!options.domain || (options.domain_match === "primary" ? event.primary_domain === options.domain
+      : (event.domains || []).some(entry => entry.domain === options.domain))));
   const regionalQualified = presentation === "global"
     ? qualityQualified
-    : qualityQualified.filter((event) => relevanceScore(event, presentation) > 0);
+    : qualityQualified.filter((event) => relevanceScore(event, presentation, options.region_match) > 0);
   const ranked = regionalQualified
-    .map((event) => ({ event, score: selectionScore(event, presentation, nowMs) }))
+    .map((event) => ({ event, score: selectionScore(event, presentation, nowMs, options.region_match) }))
     .sort((left, right) => right.score - left.score || compareRecency(right.event, left.event));
   const selected = selectWithSoftDomainDiversity(ranked, limit);
   const gaps = [];
@@ -46,6 +50,10 @@ export function selectBriefEvents(events, options = {}) {
     events: selected,
     selection: {
       presentation,
+      region_match: options.region_match || "related",
+      domain_match: options.domain_match || "any",
+      domain: options.domain || null,
+      country: options.country || null,
       method: BRIEF_SELECTOR_METHOD,
       version: BRIEF_SELECTOR_VERSION,
       requested_count: limit,
@@ -64,6 +72,8 @@ export function validatePresentation(value) {
 }
 
 export function regionsForPresentation(presentation) {
+  if (presentation === "taiwan_us_focus") return ["TW", "US"];
+  if (presentation === "us_focus") return ["US"];
   if (presentation === "taiwan_focus") return ["TW"];
   if (presentation === "japan_focus") return ["JP"];
   if (presentation === "east_asia") return ["EAST_ASIA"];
@@ -79,15 +89,18 @@ function passesQualityGate(event, nowMs) {
   return nowMs - updatedMs <= maxAge;
 }
 
-function relevanceScore(event, presentation) {
+function relevanceScore(event, presentation, regionMatch) {
   if (presentation === "global") return 0;
   const targets = regionsForPresentation(presentation);
+  if (regionMatch === "direct") {
+    return countriesForRegions(targets).some(country => event.geography?.direct_countries.includes(country)) ? 1 : 0;
+  }
   return Math.max(0, ...(event.regional_relevance || [])
     .filter((entry) => targets.includes(entry.region_code))
     .map((entry) => Number(entry.score) || 0));
 }
 
-function selectionScore(event, presentation, nowMs) {
+function selectionScore(event, presentation, nowMs, regionMatch) {
   const verification = {
     official_confirmed: 1,
     primary_source_confirmed: 0.9,
@@ -99,7 +112,7 @@ function selectionScore(event, presentation, nowMs) {
   const updatedMs = Date.parse(event.last_updated_at || event.occurred_at || "");
   const ageMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : Number.POSITIVE_INFINITY;
   const freshness = Number.isFinite(ageMs) ? Math.max(0, 1 - ageMs / (MAX_AGE_MS[event.primary_domain] || MAX_AGE_MS.politics)) : 0;
-  return relevanceScore(event, presentation) * 4 + verification * 1.5 + severity * 0.5 + freshness;
+  return relevanceScore(event, presentation, regionMatch) * 4 + verification * 1.5 + severity * 0.5 + freshness;
 }
 
 function selectWithSoftDomainDiversity(ranked, limit) {

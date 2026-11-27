@@ -1,8 +1,9 @@
 import { companyPageState, parseStockLocator, primaryListing, buildStockNewsPath, stockTab, COMPANY_TABS } from "./stocksPageModel.js";
-import { companyStockUrl } from "./newsroomQueryModel.js";
+import { companyStockUrl, coverageCount } from "./newsroomQueryModel.js";
 import { appendUniqueEvents } from "./domainPageModel.js";
 import { mountStocksLanding } from "./stocksLanding.js";
 import { mountDocumentLane } from "./companyLane.js";
+import { newsTime } from "./newsroomTime.js";
 
 const locator = parseStockLocator(window.location.search);
 const newsState = { items: [], cursor: null, seen: new Set(), loading: false, envelope: null };
@@ -74,7 +75,7 @@ document.querySelector(".company-tabs").addEventListener("keydown", (event) => {
   const index = COMPANY_TABS.indexOf(event.target.dataset.tab);
   if (index < 0) return;
   event.preventDefault();
-  const next = event.key === "Home" ? 0 : event.key === "End" ? 3 : (index + (event.key === "ArrowRight" ? 1 : 3)) % 4;
+  const next = event.key === "Home" ? 0 : event.key === "End" ? COMPANY_TABS.length - 1 : (index + (event.key === "ArrowRight" ? 1 : COMPANY_TABS.length - 1)) % COMPANY_TABS.length;
   selectTab(COMPANY_TABS[next], true);
   document.querySelector(`#tab-${COMPANY_TABS[next]}`).focus();
 });
@@ -132,6 +133,7 @@ function renderNews() {
   const status = coverage.status || envelope.freshness?.status || "unknown";
   document.querySelector("#news-count").textContent = `已載入 ${newsState.items.length} 則`;
   document.querySelector("#news-coverage").innerHTML = `<strong>${escapeHtml(status === "current" ? "目前最新" : stateLabel(status))}</strong><span>${escapeHtml(locator.exchange)} ${escapeHtml(locator.symbol)} · 資料截至 ${escapeHtml(formatDate(envelope.freshness?.data_as_of))}</span><p>來源採集為盡力覆蓋；未觀測到新聞不代表公司沒有新聞。</p>${(envelope.warnings || []).map((warning) => `<p>${escapeHtml(warning.message || warning.code)}</p>`).join("")}`;
+  if (["TWSE","TPEX"].includes(locator.exchange)) document.querySelector("#news-coverage").innerHTML += `<p>已註冊 ${coverageCount(coverage.registered_targets)} · 啟用 ${coverageCount(coverage.enabled_targets)} · 近期 RSS 成功 ${coverageCount(coverage.recent_success_targets)} · 當前文章 ${coverageCount(coverage.current_targets)} · 無資料 ${coverageCount(coverage.no_data_targets)} · 失敗 ${coverageCount(coverage.failed_targets)}</p>`;
   document.querySelector("#company-news").innerHTML = newsState.items.length ? newsState.items.map((item) => {
     const url = item.canonical_url ? safeUrl(item.canonical_url) : null;
     const title = escapeHtml(item.title || "未命名新聞");
@@ -148,7 +150,7 @@ function renderNews() {
       return `<p><strong>${escapeHtml(company.canonical_name)}</strong> · ${escapeHtml(context.method === "content_identity_match" ? "文章內容公司身分比對" : context.method || "方法未提供")}${Number.isFinite(context.confidence) ? ` · 關聯信心 ${Math.round(context.confidence * 100)}%` : ""}</p>`;
     }).join("");
     return `<article class="stock-news-card" data-news-id="${escapeHtml(item.id)}">
-      <div class="stock-news-meta"><time datetime="${escapeHtml(item.published_at || item.observed_at || "")}">${escapeHtml(formatDate(item.published_at || item.observed_at))}</time><span>${escapeHtml(attribution)}</span></div>
+      <div class="stock-news-meta">${newsTime(item.published_at || item.observed_at, item.published_at ? "發布" : "收錄")}<span>${escapeHtml(attribution)}</span></div>
       <h3>${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${title} ↗</a>` : title}</h3>
       <div class="company-tags">${tags}</div>
       <details><summary>公司關聯依據</summary>${reasons}<p>來源：${escapeHtml(item.source_name || attribution)}。原始出版者：${escapeHtml(item.publisher_key === "unknown" ? "未辨識" : item.publisher || "未辨識")}。</p>${item.rights?.requires_unmodified_display ? "<p>依來源規範保留原始標題與連結。</p>" : ""}</details>
@@ -158,6 +160,11 @@ function renderNews() {
 
 function render(envelope) {
   const snapshot = envelope.data;
+  if (envelope.profile !== "company_snapshot_v1" || !snapshot?.entity
+      || !(snapshot.relations || []).some(relation => relation.relation_type === "listed_as"
+        && relation.to?.id?.toLowerCase() === `security:${locator.exchange.toLowerCase()}:${locator.symbol.toLowerCase()}`)) {
+    throw new Error("公司回應與目前市場代號不一致，未顯示其他公司的內容。");
+  }
   const entity = snapshot.entity;
   const state = companyPageState(envelope);
   const listing = primaryListing(snapshot, locator.exchange, locator.symbol);
@@ -253,6 +260,6 @@ function empty(message, className = "empty-register") { return `<p class="${clas
 function safeUrl(value) { try { const url = new URL(value, location.origin); return ["http:", "https:"].includes(url.protocol) ? url.href : null; } catch { return null; } }
 function escapeHtml(value) { return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;"); }
 function formatDate(value) { const date = new Date(value || ""); return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("zh-TW", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(date) : "時間未提供"; }
-function stateLabel(value) { return ({ current: "完整且可用", partial: "部分資料", stale: "事件資料已逾期", missing: "資料缺少", unknown: "狀態未知" })[value] || value; }
+function stateLabel(value) { return ({ current: "完整且可用", partial: "部分資料", stale: "資料已逾更新門檻", missing: "資料缺少", unknown: "狀態未知" })[value] || value; }
 function stateExplanation(state, master) { if (!master) return "找不到正式 company master snapshot；以下內容可能不完整。"; if (master.truncated) return "來源內容被截斷，不能用缺席判斷公司狀態。"; if (!master.snapshot_complete || master.status !== "complete") return "Master snapshot 未通過 complete gate；不會自動把缺席公司標成 inactive。"; if (state.status === "stale") return `Company master 完整（${master.member_count} 個實體）；事件與文件層已逾 freshness 門檻。`; if (state.status === "missing" || state.status === "unknown") return `Company master 完整（${master.member_count} 個實體）；事件與文件層目前沒有足夠 freshness 證據。`; return `Master ${master.member_count} 個實體，無截斷；absence 才可被解讀。`; }
 function verificationLabel(value) { return ({ official_confirmed: "官方確認", primary_source_confirmed: "一手來源", multi_source: "多源交叉", single_source: "單一來源", unverified: "尚未驗證", retracted: "已撤回" })[value] || value || "狀態未知"; }

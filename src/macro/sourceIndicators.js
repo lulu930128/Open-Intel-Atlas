@@ -3,6 +3,7 @@ const make=(group,source,frequency,periodKind,rows)=>rows.map(([id,name,unit,tra
   id:`US_${id}`,name,display_name:name,country_code:"US",release_group:group,source_id:source,frequency,period_kind:periodKind,
   unit,transformation,seasonal_adjustment:adjustment,index_base:null,required_for_release_complete:!optional,release_period_offset:offset
 }));
+export const CLAIMS_SCHEDULE_URL="https://oui.doleta.gov/unemploy/claims_arch.asp";
 export const SOURCE_GROUPS={
   employment:{name:"Labor 就業與薪資",source_id:"bls-employment-release",calendar_source_id:"bls-employment-calendar",host:"www.bls.gov",period_kind:"month"},
   gdp:{name:"GDP 國內生產毛額",source_id:"bea-gdp-release",calendar_source_id:"bea-gdp-calendar",host:"www.bea.gov",period_kind:"quarter"},

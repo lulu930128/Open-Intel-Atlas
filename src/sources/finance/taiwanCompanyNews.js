@@ -38,7 +38,7 @@ export const taiwanCompanyNewsSources = [{
     markets: ["TWSE", "TPEX"],
     guarantee: "best_effort",
     recoverability: "latest_only",
-    notes: "Target-scoped RSS discovery; successful empty fetch is current coverage and does not fabricate a match."
+    notes: "Target-scoped RSS discovery. Fetch success is observed separately from dated content-identity article freshness; empty, unrelated and 304 do not fabricate current news."
   },
   targets: INITIAL_TARGETS.map(([authority, ticker, priorityTier]) => ({
     id: `yahoo-tw-stock-news:${authority}:${ticker}`,

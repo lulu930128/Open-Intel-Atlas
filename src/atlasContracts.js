@@ -21,7 +21,7 @@ export function createSourceResult({
 }) {
   if (!source?.id) throw new TypeError("Source Result requires source.id");
   if (!startedAt) throw new TypeError("Source Result requires startedAt");
-  if (macroBatch !== undefined && (!macroBatch || !["calendar", "release"].includes(macroBatch.kind))) {
+  if (macroBatch !== undefined && (!macroBatch || !["calendar", "release", "release_set"].includes(macroBatch.kind))) {
     throw new TypeError("Invalid Source Result macro batch");
   }
   for (const [label, value] of [["documents", documents], ["entities", entities], ["relations", relations]]) {

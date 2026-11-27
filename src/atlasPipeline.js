@@ -2,20 +2,47 @@ import { rebuildEventForStory } from "./atlasEvents.js";
 import { attachDocumentToStory } from "./atlasStories.js";
 import { normalizeEntityMaster, normalizeEntityRelation } from "./entities/normalize.js";
 import { resolveDocumentEntities } from "./entities/resolve.js";
+import { setImmediate } from "node:timers/promises";
 
 export function processSourceResult(store, runId, result, now = new Date().toISOString()) {
+  const steps = processSourceResultSteps(store, runId, result, now);
+  let step;
+  do { step = steps.next(); } while (!step.done);
+  return step.value;
+}
+
+// Keep the same canonical writes, yielding only after a complete document and
+// its transactions. A bounded RSS batch must not monopolize the API event loop.
+export async function processSourceResultCooperatively(store, runId, result, now = new Date().toISOString()) {
+  const steps = processSourceResultSteps(store, runId, result, now);
+  for (let step = steps.next(); ; step = steps.next()) {
+    if (step.done) return step.value;
+    await setImmediate();
+  }
+}
+
+function* processSourceResultSteps(store, runId, result, now) {
   if (result.macro_batch) {
     return store.transaction(() => {
       const rawFetchIds = store.saveRawFetches(runId, result.source_id, result.fetches, result.finished_at || now);
       let evidenceDocumentId = null;
+      const releaseDocuments = new Map();
       for (const document of result.documents || []) {
         const rawIndex = document.raw_metadata?.raw_fetch_index ?? 0;
         const savedDocument = store.upsertDocument(document, runId, rawFetchIds[rawIndex] || null, now);
         evidenceDocumentId = savedDocument.document.id;
+        if (document.raw_metadata?.macro_release_id) releaseDocuments.set(document.raw_metadata.macro_release_id, evidenceDocumentId);
       }
-      const saved = store.saveMacroBatch(result.macro_batch, {
-        sourceId: result.source_id, runId, rawFetchIds, fetchedAt: result.finished_at || now, persistedAt: now, evidenceDocumentId
-      });
+      const batches = result.macro_batch.kind === "release_set" ? result.macro_batch.batches : [result.macro_batch];
+      const saved = { insertedCount: 0, updatedCount: 0 };
+      for (const batch of batches) {
+        const counts = store.saveMacroBatch(batch, {
+          sourceId: result.source_id, runId, rawFetchIds, fetchedAt: result.finished_at || now, persistedAt: now,
+          evidenceDocumentId: batch.release ? releaseDocuments.get(batch.release.id) || (batches.length === 1 ? evidenceDocumentId : null) : null
+        });
+        saved.insertedCount += counts.insertedCount;
+        saved.updatedCount += counts.updatedCount;
+      }
       return { ...saved, itemCount: result.counts.processed_item_count, processedItemCount: result.counts.processed_item_count,
         failedItemCount: result.counts.failed_count, status: result.status, completeness: result.completeness,
         warnings: result.warnings, eventCount: 0, entityCount: 0, relationCount: 0, snapshotId: null,
@@ -58,6 +85,7 @@ export function processSourceResult(store, runId, result, now = new Date().toISO
         persistenceFailures += 1;
         warnings.push(`entity_master_item_persistence_failed:${String(item.key || index).slice(0, 120)}`);
       }
+      yield;
     }
     processedItemCount = Math.max(0, processedItemCount - persistenceFailures);
     failedItemCount += persistenceFailures;
@@ -115,7 +143,7 @@ export function processSourceResult(store, runId, result, now = new Date().toISO
       }
     }, now);
 
-    if (saved.observationOnly) continue;
+    if (saved.observationOnly) { yield; continue; }
 
     resolveDocumentEntities(store, saved.document, {
       sourceId: result.source_id,
@@ -126,6 +154,7 @@ export function processSourceResult(store, runId, result, now = new Date().toISO
     store.refreshStoryEntityLinks(story.storyId, now);
     const event = rebuildEventForStory(store, story.storyId, now);
     if (event) eventCount += 1;
+    yield;
   }
 
   return {

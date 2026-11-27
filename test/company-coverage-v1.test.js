@@ -49,8 +49,14 @@ test("company source freshness is evaluated with the injected clock", () => {
   assert.equal(result.freshness.status, "stale");
 });
 
-test("general news uses company target success, including a successful empty fetch", () => {
+test("general news separates successful empty polling from dated content freshness", () => {
   const context = fixtureContext({
+    newsCoverage: {
+      freshness: { status: "missing", last_fetch_success_at: now, data_as_of: null },
+      coverage: { status: "missing", enabled_targets: 1, recent_success_targets: 1, current_targets: 0,
+        no_data_targets: 1, last_match_at: null },
+      warnings: [{ code: "COMPANY_NO_ENTITY_MATCH" }]
+    },
     sources: [source("yahoo-tw-stock-news", ["company.news"], "TWSE", "healthy", "current")],
     evidence: {
       markets: ["TWSE"],
@@ -70,7 +76,10 @@ test("general news uses company target success, including a successful empty fet
     }
   });
   const result = buildCompanyCoverage(context, "company:2330");
-  assert.equal(result.coverage.general_news.status, "current");
+  assert.equal(result.coverage.general_news.status, "missing");
+  assert.equal(result.coverage.general_news.recent_success_targets, 1);
+  assert.equal(result.coverage.general_news.current_targets, 0);
+  assert.equal(result.coverage.general_news.latest_success_at, now);
   assert.equal(result.coverage.general_news.last_match_at, null);
   assert.equal(result.coverage.general_news.document_count, 0);
   assert.equal(result.coverage.general_news.target_count, 1);
@@ -98,12 +107,21 @@ test("healthy provider source never makes an unrun company target current", () =
   assert.equal(buildCompanyCoverage(context, "company:2330").coverage.general_news.status, "missing");
 });
 
-function fixtureContext({ sources, evidence }) {
+function fixtureContext({ sources, evidence, newsCoverage = {
+  freshness: { status: "missing", last_fetch_success_at: null, data_as_of: null },
+  coverage: { status: "missing", enabled_targets: 1, recent_success_targets: 0, current_targets: 0, last_match_at: null }, warnings: []
+} }) {
   return {
     clock: () => new Date(now),
     store: {
       listSources: () => sources,
-      getEntityCoverageEvidence: () => evidence
+      getEntityCoverageEvidence: () => evidence,
+      getCompanyNewsCoverage(markets, at, scope) {
+        assert.deepEqual(markets, ["TWSE"]);
+        assert.equal(at, now);
+        assert.deepEqual(scope, { company_id: "company:2330" });
+        return newsCoverage;
+      }
     }
   };
 }

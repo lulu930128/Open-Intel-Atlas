@@ -96,7 +96,7 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
   const health = await healthResponse.json();
   assert.equal(health.version, "1.4.0");
   assert.equal(health.contract_version, "1.2");
-  assert.equal(health.storage.schema_version, 11);
+  assert.equal(health.storage.schema_version, 13);
   assert.equal(health.storage.events, 1);
   assert.equal(health.coverage.status, "full");
   assert.equal("db_file" in health.storage, false, "public health response must not expose local paths");
@@ -236,6 +236,7 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
     "atlas.macro.indicator",
     "atlas.macro.observations",
     "atlas.latest",
+    "atlas.stories",
     "atlas.search",
     "atlas.story.get",
     "atlas.brief",

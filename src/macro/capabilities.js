@@ -1,7 +1,7 @@
 import { contentHash } from "../core/utils.js";
 import { shiftReference, period as normalizePeriod } from "./period.js";
 import { releaseCoverage } from "./coverage.js";
-import { displaySemantics } from "./semantics.js";
+import { displaySemantics, publicationPrecision } from "./semantics.js";
 
 export function createMacroCapabilities(context, CapabilityError) {
   const store = context.store;
@@ -19,7 +19,8 @@ export function createMacroCapabilities(context, CapabilityError) {
   function group(input) {
     const value = input.group || null;
     if (value && !MACRO_GROUPS.includes(value)) invalid("unknown macro group");
-    if (input.country && input.country !== "US") invalid("Macro v1 supports country US only");
+    if (input.country && !Object.values(MACRO_GROUP_METADATA).some(g => (g.country_code || "US") === input.country)) invalid("unsupported macro country");
+    if (value && input.country && (MACRO_GROUP_METADATA[value].country_code || "US") !== input.country) invalid("country/group mismatch");
     return value;
   }
   function time(value, fallback) {
@@ -43,11 +44,14 @@ export function createMacroCapabilities(context, CapabilityError) {
     const values = store.getMacroReleaseObservations(release.id);
     const coverage=releaseCoverage(release,values);
     const current=coverage.observations;
+    const dueAt = release.scheduled_at && Date.parse(release.scheduled_at) +
+      (release.scheduled_semantics === "official_meeting_date_asia_taipei" ? 86400000 : 0);
     const decision=store.db.prepare("SELECT * FROM macro_policy_decisions WHERE release_id=? ORDER BY sequence DESC LIMIT 1").get(release.id);
-    return { ...release, period_end_exclusive:true, country_code: "US", released_at: release.provider_published_at,
+    return { ...release, period_end_exclusive:true, country_code: MACRO_GROUP_METADATA[release.release_group].country_code || "US", ...publicationPrecision(release),
+      ...(release.scheduled_semantics==="official_meeting_date_asia_taipei" ? {scheduled_at:null,scheduled_date:release.reference_period,schedule_precision:"date",schedule_timezone:"Asia/Taipei"} : {}), released_at: release.provider_published_at,
       release_stage_label:({advance:"初估",second:"第二次估計",third:"第三次估計",annual_revision:"年度修訂",benchmark_revision:"基準修訂",correction:"更正"})[release.release_stage]||null,
       policy_decision:decision?{...JSON.parse(decision.decision_json),observed_at:decision.observed_at,raw_fetch_id:decision.raw_fetch_id,implementation_raw_fetch_id:decision.implementation_raw_fetch_id}:null,
-      status: release.first_observed_at ? "released" : release.scheduled_at && release.scheduled_at <= nowIso() ? "due" : "scheduled",
+      status: release.first_observed_at ? "released" : dueAt != null && dueAt <= Date.parse(nowIso()) ? "due" : "scheduled",
       acquisition_status: coverage.status,
       expected_indicator_count: coverage.expected_indicator_count, observed_indicator_count: coverage.observed_indicator_count,
       missing_indicators: coverage.missing_indicators, optional_missing:coverage.optional_missing, coverage_rule_version:coverage.rule_version,
@@ -63,7 +67,7 @@ export function createMacroCapabilities(context, CapabilityError) {
     const priorPeriod=shiftReference(o.period_kind||"month",o.reference_period,-1,o);
     const revisedPrevious = vintage.find((p) => p.indicator_id === o.indicator_id && p.reference_period === priorPeriod);
     return { ...o, period_end_exclusive:true, display_semantics:indicator.display_semantics||displaySemantics(indicator), unit: indicator.unit, seasonal_adjustment: indicator.seasonal_adjustment,
-      transformation: indicator.transformation, country_code: "US", source_id: indicator.source_id,
+      transformation: indicator.transformation, country_code: indicator.country_code, ...publicationPrecision(release), source_id: indicator.source_id,
       vintage: { release_id: o.release_id, knowledge_at: o.fetched_at, semantics: "atlas_observed_version" },
       timestamp_semantics: release.timestamp_semantics,
       raw_capture: { truncated: Boolean(o.raw_payload_truncated), content_hash: o.raw_content_hash || null },
@@ -74,10 +78,10 @@ export function createMacroCapabilities(context, CapabilityError) {
       revised_previous_semantics: "previous_period_as_reported_in_this_vintage",
       evidence_document_id: store.macro.evidenceDocument(o.release_id) };
   }
-  function envelope(data, selectedGroup, pagination = undefined) {
+  function envelope(data, selectedGroup, pagination = undefined, country = null) {
     const now = nowIso();
-    const groups = selectedGroup ? [selectedGroup] : MACRO_GROUPS;
-    const sourceIds = new Set(groups.flatMap(g => [MACRO_GROUP_METADATA[g].source_id, MACRO_GROUP_METADATA[g].calendar_source_id]));
+    const groups = selectedGroup ? [selectedGroup] : MACRO_GROUPS.filter(g => !country || (MACRO_GROUP_METADATA[g].country_code || "US") === country);
+    const sourceIds = new Set(groups.flatMap(g => [MACRO_GROUP_METADATA[g].source_id, MACRO_GROUP_METADATA[g].calendar_source_id]).filter(Boolean));
     const sources = store.listSources().filter(s => sourceIds.has(s.id));
     const coverage = groups.map((g) => {
       const due = store.macro.latestDue(g, now);
@@ -106,16 +110,16 @@ export function createMacroCapabilities(context, CapabilityError) {
   }
   function calendar(input={}) {
     const selected = group(input), count=limit(input), now=Date.parse(nowIso());
-    const scope={kind:"calendar",group:selected,from:time(input.from,null),to:time(input.to,null)}, c=cursor(input,scope);
+    const scope={kind:"calendar",group:selected,...(input.country?{country:input.country}:{}),from:time(input.from,null),to:time(input.to,null)}, c=cursor(input,scope);
     if (c && (!c.key || typeof c.key.after!=="string" || c.key.after.length>160 || !c.key.from || !c.key.to)) invalid("invalid calendar cursor");
     const from=time(c?.key.from,scope.from || new Date(now-7*86400000).toISOString());
     const to=time(c?.key.to,scope.to || new Date(now+30*86400000).toISOString());
     if (to<=from || Date.parse(to)-Date.parse(from)>366*86400000) invalid("calendar requires from < to within 366 days; to is exclusive");
     if ((scope.from && scope.from!==from) || (scope.to && scope.to!==to)) invalid("calendar cursor range mismatch");
-    const rows=store.listMacroReleases({from,to,group:selected,after:c?.key.after || "",limit:count+1});
+    const rows=store.listMacroReleases({from,to,group:selected,country:input.country,after:c?.key.after || "",limit:count+1});
     const page=rows.slice(0,count), last=page.at(-1);
     return envelope(page.map(releaseProjection),selected,{limit:count,next_cursor:rows.length>count?encode(scope,{after:`${last.scheduled_at || last.source_published_at}|${last.id}`,from,to}):null,
-      from,to,consistency:"live_calendar"});
+      from,to,consistency:"live_calendar"},input.country);
   }
   return Object.freeze({
     macroCalendar: calendar,
@@ -125,15 +129,17 @@ export function createMacroCapabilities(context, CapabilityError) {
       if (!/^[A-Z]{2}_[A-Z0-9_]+_[A-Za-z0-9_.-]+$/.test(id)||id.length>180) invalid("valid release_id is required");
       const release=store.getMacroRelease(id);
       if (!release) throw new CapabilityError(404,"macro_release_not_found","macro release not found");
-      return envelope({...releaseProjection(release),calendar_versions:store.macro.calendarVersions(id),
+      return envelope({...releaseProjection(release),calendar_versions:store.macro.calendarVersions(id).map(version =>
+        release.release_group === "tw_cbc" ? {...version, scheduled_at:null, scheduled_date:release.reference_period, schedule_precision:"date", schedule_timezone:"Asia/Taipei"} : version),
         decision_history:store.db.prepare("SELECT * FROM macro_policy_decisions WHERE release_id=? ORDER BY sequence DESC LIMIT 100").all(id).map(d=>({...d,decision:JSON.parse(d.decision_json)})),
-        watch_windows:store.db.prepare("SELECT * FROM macro_watch_windows WHERE release_id=? ORDER BY scheduled_at DESC LIMIT 100").all(id),
+        watch_windows:store.db.prepare("SELECT * FROM macro_watch_windows WHERE release_id=? ORDER BY scheduled_at DESC LIMIT 100").all(id).map(window =>
+          release.scheduled_semantics === "official_meeting_date_asia_taipei" ? {...window,scheduled_at:null,scheduled_date:release.reference_period,schedule_precision:"date",schedule_timezone:"Asia/Taipei"} : window),
         artifacts:store.db.prepare("SELECT * FROM macro_artifacts WHERE release_id=? ORDER BY fetched_at DESC LIMIT 100").all(id)},release.release_group);
     },
     macroIndicators(input={}) {
       const selected=group(input);
       if (input.indicator_id && !indicatorById(input.indicator_id)) invalid("unknown indicator_id");
-      return envelope(MACRO_INDICATORS.filter((i)=>(!selected || i.release_group===selected)&&(!input.indicator_id || i.id===input.indicator_id)).map(i=>({...i,period_kind:i.period_kind||"month",required_for_release_complete:i.required_for_release_complete!==false,display_semantics:displaySemantics(i)})),selected);
+      return envelope(MACRO_INDICATORS.filter((i)=>(!input.country || i.country_code===input.country)&&(!selected || i.release_group===selected)&&(!input.indicator_id || i.id===input.indicator_id)).map(i=>({...i,period_kind:i.period_kind||"month",required_for_release_complete:i.required_for_release_complete!==false,display_semantics:displaySemantics(i)})),selected,undefined,input.country);
     },
     macroObservations(input={}) {
       const selected=group(input), count=limit(input), indicator=input.indicator_id || null, period=input.reference_period || null;
@@ -148,13 +154,13 @@ export function createMacroCapabilities(context, CapabilityError) {
       }
       if (input.history!==undefined && ![true,false,"true","false"].includes(input.history)) invalid("history must be boolean");
       const history=input.history===true || input.history==="true", asOf=time(input.as_of,"9999-12-31T23:59:59.999Z");
-      const scope={kind:"observations",group:selected,indicator,period,history,asOf}, c=cursor(input,scope);
+      const scope={kind:"observations",group:selected,...(input.country?{country:input.country}:{}),indicator,period,history,asOf}, c=cursor(input,scope);
       if (c && (!Number.isSafeInteger(c.snapshot) || c.snapshot<0 || !Number.isSafeInteger(c.key) || c.key<1 || c.key>c.snapshot)) invalid("invalid observation cursor");
       const snapshot=c?.snapshot ?? store.macro.maxSequence();
-      const rows=store.macro.observations({indicator,period,group:selected,asOf,history,snapshot,before:c?.key ?? snapshot+1,limit:count+1});
+      const rows=store.macro.observations({indicator,period,group:selected,country:input.country,asOf,history,snapshot,before:c?.key ?? snapshot+1,limit:count+1});
       const page=rows.slice(0,count);
       return envelope(page.map((o)=>observationProjection(o)),selected || indicatorById(indicator)?.release_group || null,
-        {limit:count,next_cursor:rows.length>count?encode(scope,page.at(-1).sequence,snapshot):null, snapshot_sequence:snapshot});
+        {limit:count,next_cursor:rows.length>count?encode(scope,page.at(-1).sequence,snapshot):null, snapshot_sequence:snapshot},input.country);
     }
   });
 }

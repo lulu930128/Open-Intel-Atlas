@@ -1,12 +1,12 @@
 import { performance } from "node:perf_hooks";
-import { macroNextDue, wakeMacroSchedules } from "./macro/scheduler.js";
+import { macroNextDue, pendingWatchReleases, wakeMacroSchedules } from "./macro/scheduler.js";
 import { randomUUID } from "node:crypto";
 import { createSourceResult } from "./atlasContracts.js";
 import { boundedJson } from "./core/utils.js";
-import { processSourceResult } from "./atlasPipeline.js";
+import { processSourceResultCooperatively } from "./atlasPipeline.js";
 import { buildTargetIdentityContext, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
 
-export function createCollector({ store, registry, http, config, logger = console, clock = () => new Date(), afterPersist }) {
+export function createCollector({ store, registry, http, config, logger = console, clock = () => new Date(), beforeCollect, afterPersist }) {
   const active = new Set();
   const lastResults = new Map();
   const nowIso = () => clock().toISOString();
@@ -33,8 +33,12 @@ export function createCollector({ store, registry, http, config, logger = consol
     let targetExecution = null;
     let targetRunsFinalized = false;
     try {
+      if (typeof beforeCollect === "function") await beforeCollect({ source });
       const sourceHttp = conditionalHttpForSource(store, http, source.id);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
+      if (source.watchListedPeriods) {
+        sourceContext.watchReleases = pendingWatchReleases(store, source.macroGroup, startedAt);
+      }
       targetExecution = typeof source.runTarget === "function"
         ? await runTargetedSource({ store, runId, source, context: sourceContext, now: nowIso })
         : null;
@@ -42,14 +46,16 @@ export function createCollector({ store, registry, http, config, logger = consol
       if (sourceResult.source_id !== source.id) {
         throw new Error(`Source result mismatch: expected ${source.id}, got ${sourceResult.source_id}`);
       }
-      const persisted = processSourceResult(store, runId, sourceResult, nowIso());
+      const persisted = await processSourceResultCooperatively(store, runId, sourceResult, nowIso());
       const derivedWarnings = [];
       if (typeof afterPersist === "function") {
         try {
           const derived = afterPersist({ source, sourceResult, persisted });
           if (derived?.status === "deferred") derivedWarnings.push(`company_news_targets_deferred:${derived.missing_or_incomplete_markets.join(",")}`);
+          if (derived?.warnings) derivedWarnings.push(...derived.warnings);
         } catch (error) {
-          derivedWarnings.push(`derived_target_registry_failed:${String(error?.message || error).slice(0, 240)}`);
+          const reason = source.id === "bls-employment-release" ? "archived_employment_recovery_failed" : "derived_target_registry_failed";
+          derivedWarnings.push(`${reason}:${String(error?.message || error).slice(0, 240)}`);
         }
       }
       const finishedAt = nowIso();
@@ -77,6 +83,8 @@ export function createCollector({ store, registry, http, config, logger = consol
         truncated: Boolean(persisted.completeness?.truncated),
         warnings: [...persisted.warnings, ...derivedWarnings],
         http_status: persisted.httpStatus,
+        retry_after_at: targetExecution?.outcomes?.map(o=>o.retryAfterAt).filter(Boolean).sort().at(-1) || null,
+        target_rate_limited: Boolean(targetExecution?.outcomes?.length && targetExecution.outcomes.every(o=>o.httpStatus===429)),
         not_modified:
           sourceResult.fetches.length > 0 && sourceResult.fetches.every((fetch) => Number(fetch.http_status) === 304)
       };
@@ -116,6 +124,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         duration_ms: Math.round(performance.now() - started),
         error_type: error?.name || "Error",
         error_message: String(error?.message || error).slice(0, 2000),
+        retry_after_at: error?.retryAfterAt || null,
         http_status: error?.status ?? null
       };
       store.finishSourceRun(runId, {
@@ -193,13 +202,22 @@ async function runTargetedSource({ store, runId, source, context, now }) {
     const targetStartedAt = now();
     const targetRunId = store.beginSourceTargetRun(runId, target, targetStartedAt);
     const started = performance.now();
+    let requestCount = 0;
+    const targetHttp = { ...context.http };
+    for (const method of ["getText", "getJson"]) {
+      if (typeof context.http[method] === "function") targetHttp[method] = (...args) => {
+        requestCount += 1;
+        return context.http[method](...args);
+      };
+    }
     try {
       const identityContext = source.id === NEWS_SOURCE ? buildTargetIdentityContext(store, target) : undefined;
-      const result = await source.runTarget({ ...context, target, identityContext });
+      const result = await source.runTarget({ ...context, http: targetHttp, target, identityContext });
       if (result.source_id !== source.id) throw new Error(`Source target result mismatch: expected ${source.id}, got ${result.source_id}`);
       results.push({ target, result });
-      const hasMatch = result.documents?.some(document => source.id !== NEWS_SOURCE ||
+      const matchedCount = (result.documents || []).filter(document => source.id !== NEWS_SOURCE ||
         document.raw_metadata?.target_relevance?.[`${target.identifier.authority}:${target.identifier.value}`]?.status === "matched");
+      const hasMatch = matchedCount.length > 0;
       const matchWarnings = source.id === NEWS_SOURCE && result.documents?.length && !hasMatch
         ? [identityContext ? "NO_ENTITY_MATCH" : "IDENTITY_UNAVAILABLE"] : [];
       outcomes.push({
@@ -212,7 +230,7 @@ async function runTargetedSource({ store, runId, source, context, now }) {
         httpStatus: result.fetches?.find((fetch) => fetch.http_status)?.http_status ?? null,
         itemCount: result.counts?.processed_item_count ?? result.documents?.length ?? 0,
         matchAt: hasMatch ? result.finished_at || now() : null,
-        warnings: [...(result.warnings || []), ...matchWarnings]
+        warnings: [...(result.warnings || []), ...matchWarnings, `request_count:${requestCount}`, `matched_item_count:${matchedCount.length}`]
       });
     } catch (error) {
       outcomes.push({
@@ -224,11 +242,13 @@ async function runTargetedSource({ store, runId, source, context, now }) {
         durationMs: Math.round(performance.now() - started),
         httpStatus: error?.status ?? null,
         itemCount: 0,
+        retryAfterAt: error?.retryAfterAt || null,
         errorType: error?.name || "Error",
         errorMessage: String(error?.message || error),
-        warnings: []
+        warnings: [`request_count:${requestCount}`, "matched_item_count:0"]
       });
     }
+    if (outcomes.at(-1)?.retryAfterAt) break;
   }
   return { result: combineTargetResults(source, results, outcomes, now()), outcomes };
 }
@@ -299,13 +319,14 @@ function finalizeTargetRuns(store, outcomes, config, finishedAt, persistenceErro
     const base = Math.max(60_000, Number(outcome.target.cadence_ms || 0));
     const delayMs = success ? base : Math.min(config.maxBackoffMs, base * 2 ** Math.min(10, Math.max(0, failures - 1)));
     const completedAt = outcome.finishedAt || finishedAt;
+    const nextDueAt = new Date(Math.max(Date.parse(completedAt)+delayMs,Date.parse(outcome.retryAfterAt) || 0)).toISOString();
     store.finishSourceTargetRun(outcome.runId, {
       ...outcome,
       status,
       finishedAt: completedAt,
-      nextDueAt: new Date(Date.parse(completedAt) + delayMs).toISOString(),
+      nextDueAt,
       consecutiveFailures: failures,
-      backoffUntil: success ? null : new Date(Date.parse(completedAt) + delayMs).toISOString(),
+      backoffUntil: success ? null : nextDueAt,
       successAt: success ? completedAt : null,
       matchAt: success ? outcome.matchAt : null,
       errorType: failedByPersistence ? persistenceError?.name || "PersistenceError" : outcome.errorType,
@@ -317,7 +338,7 @@ function finalizeTargetRuns(store, outcomes, config, finishedAt, persistenceErro
 function conditionalHttpForSource(store, http, sourceId) {
   const withConditionalHeaders = (url, options = {}) => {
     if (options.conditional === false) return options;
-    const validator = store.getHttpValidator(sourceId, url);
+    const validator = store.getHttpValidator(sourceId, url, options.conditional === "successful_only");
     if (!validator) return options;
     return {
       ...options,
@@ -353,7 +374,7 @@ export function startCollectorScheduler({
   const owner = `scheduler:${randomUUID()}`;
   let timer = null;
   let stopped = false;
-  let inFlight = Promise.resolve();
+  const activeRuns = new Map();
   let lastTickAt = null;
   let lastDueTickAt = null;
   let lastTickResults = [];
@@ -379,34 +400,41 @@ export function startCollectorScheduler({
     if (stopped) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      inFlight = tick().catch((error) => logger.error?.("[atlas] scheduler tick failed", error));
+      timer = null;
+      try {
+        tick();
+      } catch (error) {
+        logger.error?.("[atlas] scheduler tick failed", error);
+      } finally {
+        if (!timer) arm(config.collector.pollMs);
+      }
     }, Math.max(0, delayMs));
     timer.unref();
   }
 
-  async function tick() {
+  function tick() {
     if (stopped) return;
     const tickAt = nowIso();
     lastTickAt = tickAt;
-    store.recoverExpiredSchedules(tickAt);
+    store.recoverExpiredSchedules(tickAt, owner, [...activeRuns.keys()]);
     wakeMacroSchedules(store, registry, tickAt);
-    const due = store.listDueSchedules(tickAt, Math.max(config.collector.concurrency * 4, 20));
+    const due = store.listDueSchedules(tickAt, registry.enabled.length)
+      .filter(schedule => !activeRuns.has(schedule.source_id));
+    // Retain next_due_at order within each class. Reconsider the whole due set
+    // when any slot becomes free, including while other fetches are waiting.
+    due.sort((a, b) => Number(Boolean(registry.get(b.source_id)?.macroGroup))
+      - Number(Boolean(registry.get(a.source_id)?.macroGroup)));
     if (due.length > 0) lastDueTickAt = tickAt;
-    const results = new Array(due.length);
-    let cursor = 0;
-    const workerCount = Math.min(config.collector.concurrency, due.length);
-
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (!stopped && cursor < due.length) {
-          const index = cursor;
-          cursor += 1;
-          results[index] = await runScheduledSource(due[index], tickAt);
-        }
-      })
-    );
-    if (due.length > 0) lastTickResults = results.filter(Boolean);
-    if (!stopped) arm(config.collector.pollMs);
+    for (const schedule of due) {
+      if (activeRuns.size >= config.collector.concurrency) break;
+      const id = schedule.source_id;
+      const run = runScheduledSource(schedule, nowIso()).then(result => {
+        lastTickResults = [...lastTickResults.filter(item => item.source_id !== id), result];
+        arm(0);
+      }).catch(error => logger.error?.(`[atlas] scheduler source ${id} failed`, error))
+        .finally(() => activeRuns.delete(id));
+      activeRuns.set(id, run);
+    }
   }
 
   async function runScheduledSource(schedule, tickAt) {
@@ -447,6 +475,14 @@ export function startCollectorScheduler({
     if (source.macroGroup && ["success", "partial"].includes(result.status)) {
       outcome.nextDueAt = macroNextDue(store, source.macroGroup, finishedAt, outcome.nextDueAt);
     }
+    if (source.id === NEWS_SOURCE && config.companyNewsTargets?.mode === "master_all" && ["success","partial"].includes(result.status) && !result.target_rate_limited && !result.retry_after_at) {
+      const next = store.db.prepare(`SELECT MIN(MAX(next_due_at,COALESCE(backoff_until,next_due_at))) at
+        FROM source_targets WHERE source_id=? AND enabled=1`).get(source.id).at;
+      if (next && next < outcome.nextDueAt) outcome.nextDueAt = next;
+    }
+    if (result.retry_after_at && result.retry_after_at > outcome.nextDueAt) {
+      outcome.nextDueAt = outcome.backoffUntil = result.retry_after_at;
+    }
     store.completeSchedule(source.id, owner, outcome);
     return { ...result, next_due_at: outcome.nextDueAt, gap_status: catchup.gapStatus };
   }
@@ -475,7 +511,7 @@ export function startCollectorScheduler({
     async stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
-      await inFlight;
+      await Promise.allSettled(activeRuns.values());
       store.releaseScheduleLeases(owner, nowIso());
     }
   };

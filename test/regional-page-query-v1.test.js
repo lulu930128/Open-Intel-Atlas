@@ -57,8 +57,8 @@ test("regional collections filter before LIMIT and paginate by time/id independe
 });
 
 test("URL scope and exact company routes survive navigation without guessing identity", () => {
-  assert.equal(buildDomainUrl("finance", "taiwan_focus"), "/domain.html?domain=finance&presentation=taiwan_focus");
-  assert.equal(withPresentation("/?presentation=taiwan_focus#latest", "global"), "/#latest");
+  assert.equal(buildDomainUrl("finance", "taiwan_focus"), "/domain.html?domain=finance&presentation=taiwan_focus&region_match=direct&domain_match=primary");
+  assert.equal(withPresentation("/?presentation=taiwan_focus#latest", "global"), "/?presentation=global&region_match=direct&domain_match=primary#latest");
   assert.match(buildEventsPath({ presentation: "japan_focus", cursor: "next", limit: 300 }), /limit=200/);
   assert.equal(companyStockUrl({ canonical_name: "2330" }), null);
   assert.equal(companyStockUrl({ securities: [{ exchange: "TWSE", ticker: "2330" }] }), "/stocks.html?exchange=TWSE&symbol=2330");

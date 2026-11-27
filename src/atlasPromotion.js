@@ -1,10 +1,11 @@
 export const PROMOTION_METHOD = "deterministic-document-promotion";
 export const PROMOTION_VERSION = "1.1.0";
 export const REGIONAL_RELEVANCE_METHOD = "deterministic-structured-relevance";
-export const REGIONAL_RELEVANCE_VERSION = "1.0.0";
+export const REGIONAL_RELEVANCE_VERSION = "1.1.0";
 
 const DEFAULT_INELIGIBLE_TYPES = new Set(["research", "market_observation"]);
-const SUPPORTED_REGIONS = ["TW", "JP"];
+const EAST_ASIA_REGIONS = ["TW", "JP"];
+const SUPPORTED_REGIONS = [...EAST_ASIA_REGIONS, "US"];
 
 export function evaluateDocumentPromotion(document, evaluatedAt = new Date().toISOString()) {
   const metadata = document?.raw_metadata || {};
@@ -120,14 +121,21 @@ export function deriveRegionalRelevance(event, documents, evaluatedAt = new Date
   for (const location of event.locations || []) {
     const region = normalizeRegion(location.country_code);
     if (!byRegion.has(region)) continue;
-    addEvidence(byRegion.get(region), 1, "event_location_country", {
-      type: "event_location",
+    addEvidence(byRegion.get(region), 1, location.precision === "issuer" ? "subject_location_country" : "event_location_country", {
+      type: location.precision === "issuer" ? "subject_location" : "event_location",
       location_id: location.id || null,
       country_code: region
     });
   }
 
   for (const document of documents || []) {
+    // Only normalized, explicit assertions qualify. Opaque provider country names,
+    // source scopes and topical mentions never establish an affected country.
+    for (const impact of structuredDirectImpacts(document)) {
+      if (byRegion.has(impact.country_code)) {
+        addEvidence(byRegion.get(impact.country_code), 1, "explicit_affected_country", impact);
+      }
+    }
     const scopes = new Set([
       ...(document.source_countries || []).map(normalizeRegion),
       normalizeRegion(document.raw_metadata?.source_scope)
@@ -144,8 +152,9 @@ export function deriveRegionalRelevance(event, documents, evaluatedAt = new Date
   }
 
   const regions = [...byRegion.values()].filter((entry) => entry.score > 0);
-  const memberRegions = regions.map((entry) => entry.region_code);
-  const eastAsiaScore = Math.max(0, ...regions.map((entry) => entry.score));
+  const eastAsia = regions.filter(entry => EAST_ASIA_REGIONS.includes(entry.region_code));
+  const memberRegions = eastAsia.map((entry) => entry.region_code);
+  const eastAsiaScore = Math.max(0, ...eastAsia.map((entry) => entry.score));
   if (eastAsiaScore > 0) {
     regions.push({
       region_code: "EAST_ASIA",
@@ -183,4 +192,58 @@ function addEvidence(entry, score, reason, evidence) {
 function normalizeRegion(value) {
   const region = String(value || "").trim().toUpperCase();
   return SUPPORTED_REGIONS.includes(region) ? region : null;
+}
+
+// Geographic contract stays with the existing RegionalRelevance owner. Reads
+// interpret stored evidence; they do not reclassify or rewrite canonical rows.
+export function countriesForRegions(regions) {
+  return [...new Set(regions.flatMap(region => region === "EAST_ASIA" ? EAST_ASIA_REGIONS : [region]))];
+}
+
+export function isDirectImpactEvidence(evidence) {
+  return evidence?.type === "direct_impact" && /^[A-Z]{2}$/.test(evidence.country_code || "")
+    && typeof evidence.document_id === "string" && Boolean(evidence.document_id)
+    && typeof evidence.source_id === "string" && Boolean(evidence.source_id)
+    && typeof evidence.evidence_ref === "string" && evidence.evidence_ref.trim().length > 0
+    && evidence.evidence_ref.length <= 500;
+}
+
+function structuredDirectImpacts(document) {
+  const impacts = document.raw_metadata?.affected_countries;
+  if (!Array.isArray(impacts)) return [];
+  return impacts.filter(item => item && typeof item === "object" && item.impact === "direct")
+    .map(item => ({ type: "direct_impact", country_code: item.country_code,
+      document_id: document.id, source_id: document.source_id, evidence_ref: item.evidence_ref }))
+    .filter(isDirectImpactEvidence);
+}
+
+export function projectEventGeography(locations, relevance, supportingSources) {
+  const supported = new Map(supportingSources.map(document => [document.id, document.source_id]));
+  const impacts = relevance.flatMap(directImpactEvidenceForRegion)
+    .filter(item => supported.get(item.document_id) === item.source_id);
+  const annotated = locations.map(location => ({ ...location,
+    role: location.precision === "issuer" ? "subject_location" : "event_location" }));
+  const countries = values => [...new Set(values.filter(value => /^[A-Z]{2}$/.test(value || "")))].sort();
+  const affected = countries(impacts.map(item => item.country_code));
+  return {
+    event_locations: annotated.filter(location => location.role === "event_location"),
+    subject_locations: annotated.filter(location => location.role === "subject_location"),
+    event_location_status: annotated.some(location => location.role === "event_location" && location.country_code) ? "known" : "unknown",
+    subject_countries: countries(annotated.filter(location => location.role === "subject_location").map(location => location.country_code)),
+    affected_countries: affected,
+    affected_countries_status: affected.length ? "known" : "unknown",
+    affected_country_evidence: impacts,
+    source_countries: countries(supportingSources.flatMap(document => [...(document.source_countries || []), document.source_scope])),
+    official_source_countries: countries(supportingSources.flatMap(document => document.authority_class === "official"
+      ? [...(document.source_countries || []), document.source_scope] : [])),
+    direct_countries: countries([...locations.map(location => location.country_code), ...affected])
+  };
+}
+
+// Shared by outward projection and the Store's deterministic SQLite predicate.
+// Keep malformed/scalar JSON and Unicode whitespace semantics identical before LIMIT.
+export function directImpactEvidenceForRegion(entry) {
+  if (!(Number(entry.score) > 0) || !Array.isArray(entry.reason_codes)
+      || !entry.reason_codes.includes("explicit_affected_country") || !Array.isArray(entry.evidence)) return [];
+  return entry.evidence.filter(item => isDirectImpactEvidence(item) && item.country_code === entry.region_code);
 }

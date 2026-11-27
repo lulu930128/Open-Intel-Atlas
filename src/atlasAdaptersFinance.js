@@ -3,7 +3,10 @@ import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems } from "./atlasParsers.js";
 import { createIntelDocument, dedupeDocuments } from "./documents/normalize.js";
 
+import { secCompanyMaster } from "./sources/finance/secCompanyMaster.js";
+
 export const financeSources = [
+  secCompanyMaster,
   {
     id: "twse-material-info",
     name: "TWSE Listed Company Material Information",
@@ -43,6 +46,7 @@ export const financeSources = [
     timeoutMs: 15000,
     defaultEnabled: true,
     requiredConfig: ["secUserAgent"],
+    coverage:{capabilities:["company.disclosures"],markets:["NASDAQ","NYSE"],guarantee:"bounded_window",recoverability:"latest_only"},
     run: fetchSecFilings
   },
   {
@@ -168,7 +172,7 @@ export async function fetchTwseMaterialInfo({ source, http, now }) {
   const rows = fetch.data;
   const candidates = rows.map((row) => {
     const title = row["主旨 "] ?? row["主旨"];
-    const observedAt = parseRocTimestamp(row["發言日期"] || row["事實發生日"], row["發言時間"]);
+    const statementAt = parseRocTimestamp(row["發言日期"], row["發言時間"]);
     const factDate = parseRocTimestamp(row["事實發生日"]);
     const companyCode = String(row["公司代號"] || "").trim();
     const companyName = String(row["公司名稱"] || "").trim();
@@ -181,8 +185,8 @@ export async function fetchTwseMaterialInfo({ source, http, now }) {
         canonicalUrl: twseDisclosureUrl(source.homepage, companyCode, row["發言日期"], row["發言時間"]),
         title: companyName ? `${companyName} (${companyCode})：${title}` : title,
         summary: row["說明"],
-        publishedAt: observedAt,
-        observedAt: factDate || observedAt,
+        publishedAt: statementAt,
+        observedAt: statementAt,
         fetchedAt,
         publisher: companyName || "TWSE listed company",
         publisherKey: companyCode ? `twse-company:${companyCode}` : "twse",
@@ -205,7 +209,7 @@ export async function fetchTwseMaterialInfo({ source, http, now }) {
           }],
           clause: row["符合條款"] || null,
           fact_date: factDate,
-          statement_date: observedAt
+          statement_date: statementAt
         }
       },
       fetchedAt
@@ -242,6 +246,7 @@ async function fetchSecFilings({ source, http, config, now }) {
   });
   const fetchedAt = now();
   const documents = parseFeedItems(fetch.data).map((item) => {
+    const cik = item.title.match(/\((\d{1,10})\)\s*\(Filer\)/i)?.[1]?.padStart(10,"0");
     const form = item.categories[0] || item.title.match(/\(([A-Z0-9-]+)\)/)?.[1] || "filing";
     const eligible = /^(8-K|6-K|10-K|10-Q|20-F|40-F)$/i.test(form);
     return createIntelDocument(
@@ -262,8 +267,8 @@ async function fetchSecFilings({ source, http, config, now }) {
         eventKey: item.id ? `sec-filing:${item.id}` : null,
         tags: ["sec", "edgar", form],
         media: item.media,
-        location: { label: "United States", countryCode: "US", precision: "issuer", confidence: 0.6 },
-        rawMetadata: { event_eligible: eligible, form, categories: item.categories }
+        rawMetadata: { event_eligible: eligible, form, categories: item.categories, source_scope:"US",
+          entity_hints:cik?[{name:item.title,role:"issuer",confidence:1,identifier:{namespace:"cik",authority:"SEC",scope:"US",value:cik}}]:[] }
       },
       fetchedAt
     );

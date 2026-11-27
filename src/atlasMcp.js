@@ -1,3 +1,4 @@
+import { macroChangeTypes } from "./macro/changeJournal.js";
 import {
   CapabilityError,
   createAtlasCapabilities
@@ -23,7 +24,7 @@ const COUNTRY_SCHEMA = z.string()
   .trim()
   .regex(/^[a-z]{2}$/i, "country must be an ISO 3166-1 alpha-2 code")
   .transform((country) => country.toUpperCase());
-const PRESENTATION_SCHEMA = z.enum(["global", "east_asia", "taiwan_focus", "japan_focus"]);
+const PRESENTATION_SCHEMA = z.enum(["global", "taiwan_us_focus", "us_focus", "east_asia", "taiwan_focus", "japan_focus"]);
 const VERIFICATION_SCHEMA = z.enum([
   "unverified",
   "single_source",
@@ -44,7 +45,7 @@ const CHANGE_TYPE_SCHEMA = z.enum([
   "event_resolved",
   "story_corrected",
   "story_disputed",
-  "story_retracted"
+  "story_retracted", ...macroChangeTypes
 ]);
 const READ_ONLY_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
@@ -90,11 +91,11 @@ function buildAtlasMcpServer(capabilities) {
   );
 
   const macroFilters = {
-    group: z.string().min(1).max(40).optional(), country: z.literal("US").optional(),
+    group: z.string().min(1).max(40).optional(), country: z.enum(["US","TW"]).optional(),
     limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(2048).optional()
   };
   registerTool(server, "atlas.macro.calendar", {
-    title: "Official macro release calendar", description: "Read official US macro release times, acquisition completeness and observations across BLS, BEA, DOL and Federal Reserve sources. No fetch on reads.",
+    title: "Official macro release calendar", description: "Read official US and Taiwan macro release times, acquisition completeness and observations across BLS, BEA, DOL and Federal Reserve sources. No fetch on reads.",
     inputSchema: z.object({ ...macroFilters, from: z.string().optional(), to: z.string().optional() })
   }, capabilities.macroCalendar);
   registerTool(server, "atlas.macro.release", {
@@ -113,8 +114,15 @@ function buildAtlasMcpServer(capabilities) {
   registerTool(server, "atlas.latest", {
     title: "Latest canonical events",
     description: "Return bounded, compact, canonical events with backend-owned freshness and coverage metadata.",
-    inputSchema: eventFilterSchema({ country: COUNTRY_SCHEMA.optional() })
+    inputSchema: eventFilterSchema({ country: COUNTRY_SCHEMA.optional(),
+      exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().trim().min(1).max(12).optional() })
   }, capabilities.latest);
+
+  registerTool(server, "atlas.stories", {
+    title: "Canonical Story collection",
+    description: "Read canonical Stories using the same geographic, domain and cursor scope as REST.",
+    inputSchema: eventFilterSchema({ status: z.string().trim().min(1).optional() })
+  }, capabilities.stories);
 
   registerTool(server, "atlas.search", {
     title: "Search Atlas",
@@ -146,7 +154,7 @@ function buildAtlasMcpServer(capabilities) {
 
   registerTool(server, "atlas.changes", {
     title: "Read durable change feed",
-    description: "Read ordered Story/Event changes after an opaque cursor; use cursor='now' to start from the current head.",
+    description: "Read ordered Story, Event, official release, revision and calendar changes after an opaque cursor; use cursor='now' to start from the current head.",
     inputSchema: z.object({
       cursor: z.string().optional().describe("Opaque cursor returned by a previous call, or 'now'"),
       domain: DOMAIN_SCHEMA.optional(),
@@ -171,7 +179,7 @@ function buildAtlasMcpServer(capabilities) {
     title: "List canonical companies",
     description: "Return a deterministic cursor-paginated canonical company directory.",
     inputSchema: z.object({
-      market: z.enum(["TWSE", "TPEX"]).optional(),
+      market: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(),
       q: z.string().trim().min(1).max(200).optional(),
       cursor: z.string().trim().min(1).max(2000).optional(),
       limit: boundedLimit(50)
@@ -181,7 +189,7 @@ function buildAtlasMcpServer(capabilities) {
   registerTool(server, "atlas.company.disclosures", {
     title: "Read official company disclosures",
     description: "Read bounded official disclosure Documents with canonical company links and source coverage, including held routine notices.",
-    inputSchema: z.object({ market: z.enum(["TWSE", "TPEX"]).optional(), exchange: z.enum(["TWSE", "TPEX"]).optional(), symbol: z.string().min(4).max(12).optional(), cursor: z.string().max(2000).optional(), limit: boundedLimit(20) })
+    inputSchema: z.object({ market: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().min(1).max(12).optional(), cursor: z.string().max(2000).optional(), limit: boundedLimit(20) })
   }, capabilities.companyDisclosures);
 
   registerTool(server, "atlas.company.get", {
@@ -217,7 +225,7 @@ function buildAtlasMcpServer(capabilities) {
     title: "Get exact stock news",
     description: "Read stock-linked news Documents, preserved attribution and rights, and stock-specific target coverage. Empty results do not prove no news exists.",
     inputSchema: z.object({
-      exchange: z.enum(["TWSE", "TPEX"]), symbol: z.string().trim().regex(/^[A-Za-z0-9]{4,12}$/),
+      exchange: z.enum(["TWSE", "TPEX", "NASDAQ","NYSE"]), symbol: z.string().trim().regex(/^[A-Za-z0-9.-]{1,12}$/),
       cursor: z.string().trim().min(1).max(2000).nullish(), limit: z.number().int().min(1).max(50).default(20)
     })
   }, capabilities.companyNewsStock);
@@ -299,6 +307,14 @@ function jsonResourceContents(uri, payload) {
 function eventFilterSchema(extraShape = {}) {
   return z.object({
     domain: DOMAIN_SCHEMA.optional(),
+    domain_match: z.enum(["primary", "any"]).optional(),
+    region_match: z.enum(["direct", "related"]).optional(),
+    presentation: PRESENTATION_SCHEMA.optional(),
+    country: COUNTRY_SCHEMA.optional(),
+    cursor: z.string().min(1).max(4000).optional(),
+    entity: z.string().trim().min(1).optional(),
+    event_type: z.string().trim().min(1).optional(),
+    lifecycle: z.enum(["emerging", "ongoing", "resolved", "cancelled", "superseded"]).optional(),
     severity: SEVERITY_SCHEMA.optional(),
     verification: VERIFICATION_SCHEMA.optional(),
     q: z.string().trim().min(1).optional(),

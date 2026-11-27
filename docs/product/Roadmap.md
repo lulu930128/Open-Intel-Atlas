@@ -6,7 +6,7 @@ Open Intel Atlas 能在單一可信資料模型上持續蒐集多領域公開資
 
 ## 目前基線
 
-- `已存在（working tree）`：Node.js 原生 HTTP server、33-source registry（26 個預設可啟用；NCDR active CAP、MOFA、MOD、JPCERT、JMA、FDMA、NDL 已通過 bounded source probe，METI 因 compliant Node transport 403 而 fail closed）、canonical `Source → Document → Story → Event` pipeline、schema v5 durable `PromotionDecision`／`RegionalRelevance`、bounded copy reprocess/apply-twice gate、quality-gated regional brief selector、Newsroom 四種 presentation 控制與 visible coverage gaps、Document-owned media policy／projection、SQLite-owned persistent scheduler、durable `story_updates`、bounded catch-up、conditional GET、domain freshness、consumer contract `1.2` profiles、`/api/v1`、loopback read-only MCP、legacy projection、editorial newsroom／map UI 與 contract tests。
+- `已存在（working tree）`：Node.js 原生 HTTP server、38-source registry（30 個預設可啟用；Yahoo Taiwan Stock RSS 因 content usage context 預設 fail closed）、canonical `Source → Document → Story → Event` pipeline、schema v7 Company/Security foundation、source target scheduler/run ledger、Document discovery observations、durable `PromotionDecision`／`RegionalRelevance`、Document-owned media policy、SQLite persistent scheduler、consumer contract `1.2` profiles、`/api/v1`、loopback read-only MCP、stocks page 與 contract tests。
 - `正式 runtime 已採用既有 1.3 基線`：2026-08-30 驗證的 8790 runtime 為 1.3.0、33 sources、schema v5、consumer contract `1.2`；但 working tree 後續新增的 held-evidence fail-closed、brief DB prefilter 與 MCP `atlas.brief.country` 尚未 restart/adopt，source tests 不能當成這批差異的正式 runtime 證據。
 - `進行中`：Operational UI 第一個可用版本已完成 overview、事件／報導 evidence view、domain desks、search、system status 與 regional presentation；source-level desktop／390px isolated browser proof 已通過，正式 runtime UI adoption 仍待執行。Consumer Gateway 已完成 Atlas 端 contract 與 local protocol proof，接著收斂 correction/retraction、OMI/Kuro 實際採用與長期營運能力。
 - `尚未完成`：correction/retraction 完整流程、auth/rate limit、公網部署、OMI/Kuro runtime wiring、backup retention/restore drill 與多節點 scheduler。
@@ -65,6 +65,8 @@ Open Intel Atlas 能在單一可信資料模型上持續蒐集多領域公開資
 4. 定義 change retention、cursor expiry 與 snapshot resync，再考慮 pruning。
 
 ## 近期完成
+
+- `2026-09-06`：Taiwan Company News v1 完成 source-ready 與 isolated product acceptance。schema v7 加入 `source_targets`、`source_target_runs`、`document_observations`；Yahoo 五個 ticker targets 在明確 `personal_noncommercial` context 下各取得 20 筆 observation，形成 90 個 canonical Documents／100 個 Company mentions／0 個 Events。後續加入 `company_news_latest_v1`／Finance Company News lane、rights outward projection，以及由完整 Company master 驅動且預設關閉的 bounded dynamic target registry。REST、MCP、GET read-only 與 TWSE 2330／TPEX 6488 browser DOM 通過；正式 Tray runtime adoption、IR/CNA/其他媒體與 OMI/Kuro adoption仍為獨立 gate。
 
 - `2026-08-30`：完成 Newsroom 領域導覽 v2。首頁改為跨領域摘要與四個固定高度的動態入口，完整事件流、bounded cursor、來源健康、已知缺口與 evidence view 移至 backend registry 驅動的共用 domain 子頁；desktop／390px browser、invalid-domain、事件詳情與分頁 smoke 通過，既有 live runtime 已直接提供新 static frontend。
 - `2026-08-30`：完成 1.3.0 封版前架構收斂的 source-ready gate。Media outward projection 依 current source policy fail closed、保留 Document／Source lineage，並跨 supporting evidence deterministic 選圖；Full Map 改讀 canonical `/api/v1/events`，具 bounded cursor pagination、canonical domain／UTC range、可靠座標與 alpha-2 country association。無 production reference 的舊 runtime island 已移除，legacy compatibility API／database 保留；copied DB、REST、MCP、desktop／390px browser與完整 verify 已通過，正式 runtime adoption 仍是獨立 gate。

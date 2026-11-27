@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="/stocks.css" />
     <link rel="stylesheet" href="/wideNewsroom.css" />
   </head>
-  <body>
+  <body data-atlas-ui="v2">
     <a class="skip-link" href="#main-content">跳到主要內容</a>
     <div class="market-wire">
       <div class="stock-shell market-wire__inner">
@@ -20,7 +20,7 @@
 
     <header class="stock-header">
       <div class="stock-shell stock-header__inner">
-        <a class="stock-wordmark" href="/" aria-label="回到 Open Intel Atlas 首頁"><span>OPEN INTEL</span><strong>ATLAS</strong></a>
+        <a class="stock-wordmark" href="/" aria-label="回到 Open Intel Atlas 首頁"><strong>ATLAS<span class="wordmark__dot">.</span></strong></a>
         <p class="stock-header__mission">公司動態與官方公告<br />閱讀消息，查閱原始證據</p>
         <form class="ticker-search" id="ticker-search" role="search">
           <label><span>市場</span><input name="exchange" value="TWSE" maxlength="12" aria-label="交易所" /></label>
@@ -30,9 +30,17 @@
       </div>
     </header>
 
-    <nav class="atlas-navigation" aria-label="切換新聞領域"><div class="stock-shell">
-      <a href="/">本期摘要</a><a href="/domain.html?domain=politics">政治</a><a href="/domain.html?domain=technology">科技發展</a><a href="/domain.html?domain=finance">金融</a><a href="/domain.html?domain=hazards">氣象與災害</a><a href="/stocks.html" aria-current="page">股票</a><a href="/atlas.html">情報地圖</a><a href="/macro.html">總體數據</a>
-    </div></nav>
+<nav class="desk-nav atlas-navigation" aria-label="主要導覽"><div class="page-shell desk-nav__inner">
+  <a href="/">首頁</a>
+  <a data-domain-nav="politics" href="/domain.html?domain=politics">政治</a>
+  <a data-domain-nav="technology" href="/domain.html?domain=technology">科技</a>
+  <a data-domain-nav="finance" href="/domain.html?domain=finance">金融</a>
+  <a data-domain-nav="hazards" href="/domain.html?domain=hazards">災害</a>
+  <a href="/stocks.html" aria-current="page">股票</a>
+  <a href="/macro.html">經濟</a>
+  <a class="nav-utility" href="/atlas.html">地圖</a>
+  <a href="/?panel=search">搜尋</a><a href="/?panel=data">資料中心</a>
+</div></nav>
 
     <main id="main-content" class="stock-shell">
       <section id="stock-landing" hidden></section>
@@ -44,6 +52,7 @@
       <div class="dossier" id="dossier" hidden>
         <nav class="company-tabs" role="tablist" aria-label="公司情報分類">
           <button type="button" role="tab" id="tab-news" aria-controls="panel-news" aria-selected="true" data-tab="news">最新新聞</button>
+          <button type="button" role="tab" id="tab-disclosures" aria-controls="panel-disclosures" aria-selected="false" tabindex="-1" data-tab="disclosures">官方公告</button>
           <button type="button" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" tabindex="-1" data-tab="events">事件</button>
           <button type="button" role="tab" id="tab-evidence" aria-controls="panel-evidence" aria-selected="false" tabindex="-1" data-tab="evidence">證據</button>
           <button type="button" role="tab" id="tab-company" aria-controls="panel-company" aria-selected="false" tabindex="-1" data-tab="company">公司資料</button>
@@ -61,9 +70,11 @@
             <div id="company-events" class="event-register"></div>
           </section>
 
-          <section class="evidence-desk" id="panel-evidence" role="tabpanel" aria-labelledby="tab-evidence" tabindex="0" hidden>
+          <section class="evidence-desk" id="panel-disclosures" role="tabpanel" aria-labelledby="tab-disclosures" tabindex="0" hidden>
             <header class="section-title"><h2>官方公司公告</h2></header>
             <div id="stock-disclosures"></div>
+          </section>
+          <section class="evidence-desk" id="panel-evidence" role="tabpanel" aria-labelledby="tab-evidence" tabindex="0" hidden>
             <header class="section-title"><p>02 / SOURCE DOCUMENTS</p><h2 id="evidence-title">證據紀錄</h2><span id="document-count">—</span></header>
             <div id="company-documents" class="document-register"></div>
           </section>

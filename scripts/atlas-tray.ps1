@@ -2,6 +2,7 @@
 param(
     [switch]$SelfTest,
     [switch]$NoAutoStart,
+    [switch]$OpenDashboard,
     [ValidateRange(0, 300)]
     [int]$SmokeTestSeconds = 0
 )
@@ -54,6 +55,130 @@ namespace OpenIntelAtlas
             DestroyHandle();
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct JobObjectBasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct JobObjectExtendedLimitInformation
+    {
+        public JobObjectBasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    public sealed class KillOnCloseJob : IDisposable
+    {
+        private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+        private const int JobObjectExtendedLimitInformationClass = 9;
+        private IntPtr handle;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr jobAttributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetInformationJobObject(
+            IntPtr job,
+            int informationClass,
+            IntPtr information,
+            uint informationLength
+        );
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr value);
+
+        public bool IsOpen { get { return handle != IntPtr.Zero; } }
+
+        public KillOnCloseJob()
+        {
+            handle = CreateJobObject(IntPtr.Zero, null);
+            if (handle == IntPtr.Zero)
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not create the Atlas backend job object.");
+            }
+
+            JobObjectExtendedLimitInformation limits = new JobObjectExtendedLimitInformation();
+            limits.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+            int length = Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation));
+            IntPtr buffer = Marshal.AllocHGlobal(length);
+            try
+            {
+                Marshal.StructureToPtr(limits, buffer, false);
+                if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformationClass, buffer, (uint)length))
+                {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not configure the Atlas backend job object.");
+                }
+            }
+            catch
+            {
+                CloseHandle(handle);
+                handle = IntPtr.Zero;
+                throw;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        public void AddProcess(IntPtr processHandle)
+        {
+            if (handle == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException("KillOnCloseJob");
+            }
+            if (!AssignProcessToJobObject(handle, processHandle))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not assign the Atlas backend to the tray job object.");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (handle != IntPtr.Zero)
+            {
+                CloseHandle(handle);
+                handle = IntPtr.Zero;
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        ~KillOnCloseJob()
+        {
+            Dispose();
+        }
+    }
 }
 "@ -ReferencedAssemblies @("System.Windows.Forms")
 }
@@ -61,12 +186,17 @@ namespace OpenIntelAtlas
 $script:AppName = "Open Intel Atlas"
 $script:ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $script:ServerPath = Join-Path $script:ProjectRoot "src\atlasServer.js"
+$script:BackendRunnerPath = Join-Path $PSScriptRoot "run-atlas.ps1"
 $script:EnvPath = Join-Path $script:ProjectRoot ".env"
 $script:IconPath = Join-Path $script:ProjectRoot "manosaba_icon_56x56_under10KB.png"
 $script:LogRoot = Join-Path $script:ProjectRoot "data\logs"
 $script:TrayLogPath = Join-Path $script:LogRoot "atlas-tray.log"
+$script:RuntimeRoot = Join-Path $script:ProjectRoot "data\runtime"
+$script:RecoveryPausePath = Join-Path $script:RuntimeRoot "atlas-tray.paused"
+$script:PortStatePath = Join-Path $script:RuntimeRoot "atlas-port.json"
 $script:MutexName = "Local\OpenIntelAtlasTray"
 $script:ActivationEventName = "Local\OpenIntelAtlasTrayActivate"
+$script:OpenDashboardEventName = "Local\OpenIntelAtlasTrayOpenDashboard"
 $script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:AtlasProcess = $null
 $script:ExpectedStop = $false
@@ -82,10 +212,13 @@ $script:Menu = $null
 $script:Timer = $null
 $script:TaskbarListener = $null
 $script:TrayIcon = $null
+$script:BackendJob = $null
 $script:Mutex = $null
 $script:OwnsMutex = $false
 $script:ActivationEvent = $null
+$script:OpenDashboardEvent = $null
 $script:AutoStart = -not $NoAutoStart
+$script:OpenDashboardWhenHealthy = [bool]$OpenDashboard
 $script:SmokeDeadlineUtc = if ($SmokeTestSeconds -gt 0) { [DateTime]::UtcNow.AddSeconds($SmokeTestSeconds) } else { $null }
 
 function Get-DotEnvValue {
@@ -117,19 +250,60 @@ function Get-DotEnvValue {
     return $null
 }
 
-$configuredPort = Get-DotEnvValue -Name "PORT"
+$configuredPort = [Environment]::GetEnvironmentVariable("PORT", "Process")
+if ([string]::IsNullOrWhiteSpace($configuredPort)) {
+    $configuredPort = Get-DotEnvValue -Name "PORT"
+}
 $portValue = 8790
 $parsedPort = 0
 if ($null -ne $configuredPort -and [int]::TryParse($configuredPort, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
     $portValue = $parsedPort
 }
+$script:ConfiguredPort = $portValue
 $script:Port = $portValue
+$script:PortSelectionReason = "configured"
 $script:BaseUrl = "http://127.0.0.1:$($script:Port)"
 $script:HealthUrl = "$($script:BaseUrl)/api/v1/health"
 
 function Ensure-LogDirectory {
     if (-not (Test-Path -LiteralPath $script:LogRoot -PathType Container)) {
         [void](New-Item -ItemType Directory -Path $script:LogRoot -Force)
+    }
+}
+
+function Ensure-RuntimeDirectory {
+    if (-not (Test-Path -LiteralPath $script:RuntimeRoot -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $script:RuntimeRoot -Force)
+    }
+}
+
+function Set-RecoveryPause {
+    try {
+        Ensure-RuntimeDirectory
+        [System.IO.File]::WriteAllText(
+            $script:RecoveryPausePath,
+            ([DateTimeOffset]::Now.ToString("o") + [Environment]::NewLine),
+            $script:Utf8
+        )
+        Write-TrayLog "Automatic recovery paused by tray exit. path=$($script:RecoveryPausePath)"
+    }
+    catch {
+        Write-TrayLog "Could not persist automatic recovery pause. error=$($_.Exception.Message)" "ERROR"
+        throw
+    }
+}
+
+function Clear-RecoveryPause {
+    if (-not (Test-Path -LiteralPath $script:RecoveryPausePath -PathType Leaf)) {
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $script:RecoveryPausePath -Force
+        Write-TrayLog "Automatic recovery pause cleared. path=$($script:RecoveryPausePath)"
+    }
+    catch {
+        Write-TrayLog "Could not clear automatic recovery pause. error=$($_.Exception.Message)" "ERROR"
+        throw
     }
 }
 
@@ -147,6 +321,168 @@ function Write-TrayLog {
     catch {
         # Logging must never terminate the tray lifecycle.
     }
+}
+
+function Get-AtlasPortAvailability {
+    param([Parameter(Mandatory = $true)][ValidateRange(1, 65535)][int]$Port)
+
+    $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+    try {
+        $probe.Start()
+        return [pscustomobject]@{
+            Port = $Port
+            State = "available"
+            SocketError = $null
+            Error = $null
+        }
+    }
+    catch [System.Net.Sockets.SocketException] {
+        $socketError = $_.Exception.SocketErrorCode.ToString()
+        $state = switch ($socketError) {
+            "AddressAlreadyInUse" { "occupied" }
+            "AccessDenied" { "reserved" }
+            default { "unavailable" }
+        }
+        return [pscustomobject]@{
+            Port = $Port
+            State = $state
+            SocketError = $socketError
+            Error = $_.Exception.Message
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Port = $Port
+            State = "unavailable"
+            SocketError = $null
+            Error = $_.Exception.Message
+        }
+    }
+    finally {
+        try { $probe.Stop() } catch {}
+    }
+}
+
+function Get-AtlasFallbackPorts {
+    $configured = [Environment]::GetEnvironmentVariable("ATLAS_PORT_FALLBACKS", "Process")
+    if ([string]::IsNullOrWhiteSpace($configured)) {
+        $configured = Get-DotEnvValue -Name "ATLAS_PORT_FALLBACKS"
+    }
+
+    $ports = New-Object System.Collections.Generic.List[int]
+    if (-not [string]::IsNullOrWhiteSpace($configured)) {
+        foreach ($entry in ($configured -split '[,;\s]+')) {
+            $candidate = 0
+            if ([int]::TryParse($entry, [ref]$candidate) -and $candidate -ge 1 -and $candidate -le 65535) {
+                if (-not $ports.Contains($candidate)) {
+                    $ports.Add($candidate)
+                }
+            }
+        }
+    }
+
+    if ($ports.Count -eq 0) {
+        foreach ($candidate in 8890..8899) {
+            $ports.Add($candidate)
+        }
+    }
+    return $ports.ToArray()
+}
+
+function Get-PersistedAtlasPort {
+    if (-not (Test-Path -LiteralPath $script:PortStatePath -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $state = Get-Content -LiteralPath $script:PortStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $persistedPort = 0
+        if ([int]::TryParse([string]$state.selected_port, [ref]$persistedPort) -and $persistedPort -ge 1 -and $persistedPort -le 65535) {
+            return $persistedPort
+        }
+    }
+    catch {
+        Write-TrayLog "Ignoring invalid persisted port state. path=$($script:PortStatePath) error=$($_.Exception.Message)" "WARN"
+    }
+    return $null
+}
+
+function Set-AtlasPort {
+    param(
+        [Parameter(Mandatory = $true)][ValidateRange(1, 65535)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [switch]$Persist
+    )
+
+    $script:Port = $Port
+    $script:PortSelectionReason = $Reason
+    $script:BaseUrl = "http://127.0.0.1:$Port"
+    $script:HealthUrl = "$($script:BaseUrl)/api/v1/health"
+
+    if ($Persist) {
+        try {
+            Ensure-RuntimeDirectory
+            $state = [ordered]@{
+                configured_port = $script:ConfiguredPort
+                selected_port = $script:Port
+                reason = $script:PortSelectionReason
+                updated_at = [DateTimeOffset]::Now.ToString("o")
+            }
+            [System.IO.File]::WriteAllText(
+                $script:PortStatePath,
+                (($state | ConvertTo-Json -Depth 3) + [Environment]::NewLine),
+                $script:Utf8
+            )
+        }
+        catch {
+            Write-TrayLog "Could not persist selected Atlas port. path=$($script:PortStatePath) error=$($_.Exception.Message)" "WARN"
+        }
+    }
+}
+
+function Select-AtlasStartupPort {
+    param(
+        [string]$Reason = "startup",
+        [switch]$Persist
+    )
+
+    $persistedPort = Get-PersistedAtlasPort
+    if ($null -ne $persistedPort -and $persistedPort -ne $script:ConfiguredPort) {
+        $persistedState = Get-AtlasPortAvailability -Port $persistedPort
+        if ($persistedState.State -eq "occupied") {
+            Set-AtlasPort -Port $persistedPort -Reason "persisted-occupied" -Persist:$Persist
+            Write-TrayLog "Persisted Atlas port still has a listener; refusing to select another port. configured_port=$($script:ConfiguredPort) persisted_port=$persistedPort reason=$Reason" "WARN"
+            return $persistedState
+        }
+    }
+
+    $configuredState = Get-AtlasPortAvailability -Port $script:ConfiguredPort
+    if ($configuredState.State -eq "available" -or $configuredState.State -eq "occupied") {
+        Set-AtlasPort -Port $script:ConfiguredPort -Reason "configured-$($configuredState.State)" -Persist:$Persist
+        return $configuredState
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[int]
+    if ($null -ne $persistedPort -and $persistedPort -ne $script:ConfiguredPort) {
+        $candidates.Add([int]$persistedPort)
+    }
+    foreach ($candidate in (Get-AtlasFallbackPorts)) {
+        if ($candidate -ne $script:ConfiguredPort -and -not $candidates.Contains($candidate)) {
+            $candidates.Add($candidate)
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        $candidateState = Get-AtlasPortAvailability -Port $candidate
+        if ($candidateState.State -eq "available") {
+            Set-AtlasPort -Port $candidate -Reason "fallback-$($configuredState.State)" -Persist:$Persist
+            Write-TrayLog "Configured port unavailable; selected bounded fallback. configured_port=$($script:ConfiguredPort) configured_state=$($configuredState.State) selected_port=$candidate reason=$Reason" "WARN"
+            return $candidateState
+        }
+    }
+
+    Set-AtlasPort -Port $script:ConfiguredPort -Reason "configured-$($configuredState.State)"
+    Write-TrayLog "No Atlas port is available from the bounded candidate list. configured_port=$($script:ConfiguredPort) configured_state=$($configuredState.State) fallback_ports=$((Get-AtlasFallbackPorts) -join ',') reason=$Reason" "ERROR"
+    return $configuredState
 }
 
 function New-AtlasTrayIcon {
@@ -260,14 +596,16 @@ function Show-TrayMessage {
 
 function Update-MenuOwnership {
     $owned = Test-OwnedAtlasRunning
+    $portState = Get-AtlasPortAvailability -Port $script:Port
+    $portOccupied = $portState.State -eq "occupied"
     if ($null -ne $script:StopItem) {
         $script:StopItem.Enabled = $owned
     }
     if ($null -ne $script:RestartItem) {
-        $script:RestartItem.Enabled = $owned -or -not (Test-AtlasTcpListener)
+        $script:RestartItem.Enabled = $owned -or -not $portOccupied
     }
     if ($null -ne $script:StartItem) {
-        $script:StartItem.Enabled = -not $owned -and -not (Test-AtlasTcpListener)
+        $script:StartItem.Enabled = -not $owned -and -not $portOccupied
     }
 }
 
@@ -279,12 +617,25 @@ function Start-AtlasServer {
         return $true
     }
 
-    if (Test-AtlasTcpListener) {
+    $portState = Get-AtlasPortAvailability -Port $script:Port
+    if ($portState.State -eq "reserved" -or $portState.State -eq "unavailable") {
+        $portState = Select-AtlasStartupPort -Reason $Reason -Persist
+    }
+
+    if ($portState.State -eq "occupied") {
         $health = Get-AtlasHealth
         $text = if ($health.Ok) { "外部執行中（v$($health.Version)）" } else { "Port $($script:Port) 已被外部程序使用" }
         Set-TrayStatus $text
-        Write-TrayLog "Refusing duplicate backend start; port is already in use. port=$($script:Port) healthy=$($health.Ok)" "WARN"
+        Write-TrayLog "Refusing duplicate backend start; port is occupied. port=$($script:Port) state=$($portState.State) socket_error=$($portState.SocketError) healthy=$($health.Ok)" "WARN"
         Show-TrayMessage "Port $($script:Port) 已由其他程序使用；托盤不會接管或停止它。" ([System.Windows.Forms.ToolTipIcon]::Warning) 6000
+        Update-MenuOwnership
+        return $false
+    }
+
+    if ($portState.State -ne "available") {
+        Set-TrayStatus "找不到可用 Port"
+        Write-TrayLog "Backend start blocked because no bounded port candidate is available. port=$($script:Port) state=$($portState.State) socket_error=$($portState.SocketError) error=$($portState.Error)" "ERROR"
+        Show-TrayMessage "設定 Port 與備援 Port 都無法使用，請查看 log。" ([System.Windows.Forms.ToolTipIcon]::Error) 6000
         Update-MenuOwnership
         return $false
     }
@@ -294,39 +645,82 @@ function Start-AtlasServer {
         Write-TrayLog "Backend entrypoint missing. path=$($script:ServerPath)" "ERROR"
         return $false
     }
+    if (-not (Test-Path -LiteralPath $script:BackendRunnerPath -PathType Leaf)) {
+        Set-TrayStatus "找不到後端 launcher"
+        Write-TrayLog "Backend runner missing. path=$($script:BackendRunnerPath)" "ERROR"
+        return $false
+    }
 
-    $node = Get-NodeExecutable
+    [void](Get-NodeExecutable)
     Ensure-LogDirectory
+    Ensure-RuntimeDirectory
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $serverLog = Join-Path $script:LogRoot "atlas-server-$stamp.stdout.log"
     $serverErrorLog = Join-Path $script:LogRoot "atlas-server-$stamp.stderr.log"
-    $nodeArguments = @(
-        "`"--env-file-if-exists=$($script:EnvPath)`"",
-        "`"$($script:ServerPath)`""
-    )
-
+    $startupGatePath = Join-Path $script:RuntimeRoot ("atlas-backend-start-{0}.gate" -f [Guid]::NewGuid().ToString("N"))
+    $process = $null
     try {
-        $process = Start-Process `
-            -FilePath $node `
-            -ArgumentList $nodeArguments `
-            -WorkingDirectory $script:ProjectRoot `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $serverLog `
-            -RedirectStandardError $serverErrorLog `
-            -PassThru
+        $windowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $windowsPowerShell
+        $startInfo.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:BackendRunnerPath)`" -Port $($script:Port) -StartupGatePath `"$startupGatePath`" -StdoutLog `"$serverLog`" -StderrLog `"$serverErrorLog`""
+        $startInfo.WorkingDirectory = $script:ProjectRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $startInfo
+        if (-not $process.Start()) {
+            throw "Backend runner process did not start."
+        }
+        if ($null -eq $script:BackendJob) {
+            throw "Atlas backend job object is not initialized."
+        }
+        try {
+            $script:BackendJob.AddProcess($process.Handle)
+        }
+        catch {
+            $assignmentError = $_.Exception.Message
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill()
+                    [void]$process.WaitForExit(5000)
+                }
+            }
+            catch {
+                Write-TrayLog "New backend cleanup failed after job assignment error. owner_pid=$($process.Id) error=$($_.Exception.Message)" "ERROR"
+            }
+            throw "Backend ownership binding failed. $assignmentError"
+        }
+        [System.IO.File]::WriteAllText($startupGatePath, "go", $script:Utf8)
         $script:AtlasProcess = $process
         $script:ExpectedStop = $false
         $script:RestartDueUtc = $null
         $script:StartedAtUtc = [DateTime]::UtcNow
         $script:LastHealthProbeUtc = [DateTime]::MinValue
-        Write-TrayLog "Backend process started. owner_pid=$($process.Id) reason=$Reason stdout=$serverLog stderr=$serverErrorLog"
-        Set-TrayStatus "啟動中（PID $($process.Id)）"
+        Write-TrayLog "Backend process started. owner_pid=$($process.Id) reason=$Reason ownership=job-kill-on-close port=$($script:Port) port_selection=$($script:PortSelectionReason) stdout=$serverLog stderr=$serverErrorLog"
+        Set-TrayStatus "啟動中（Port $($script:Port)）"
         Update-MenuOwnership
         return $true
     }
     catch {
+        if ($null -ne $process) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill()
+                    [void]$process.WaitForExit(5000)
+                }
+            }
+            catch {}
+            try { $process.Dispose() } catch {}
+        }
+        if (Test-Path -LiteralPath $startupGatePath -PathType Leaf) {
+            Remove-Item -LiteralPath $startupGatePath -Force -ErrorAction SilentlyContinue
+        }
         $script:AtlasProcess = $null
-        Write-TrayLog "Backend start failed. error=$($_.Exception.Message)" "ERROR"
+        $failureLocation = ($_.InvocationInfo.PositionMessage -replace '[\r\n]+', ' ').Trim()
+        $failureStack = ($_.ScriptStackTrace -replace '[\r\n]+', ' ').Trim()
+        Write-TrayLog "Backend start failed. error_type=$($_.Exception.GetType().FullName) error=$($_.Exception.Message) location=$failureLocation stack=$failureStack" "ERROR"
         Set-TrayStatus "啟動失敗"
         Show-TrayMessage "Atlas 後端無法啟動，請查看 log。" ([System.Windows.Forms.ToolTipIcon]::Error) 6000
         return $false
@@ -381,7 +775,7 @@ function Stop-AtlasServer {
 
     if (-not (Test-OwnedAtlasRunning)) {
         Complete-AtlasProcess
-        if (Test-AtlasTcpListener) {
+        if ((Get-AtlasPortAvailability -Port $script:Port).State -eq "occupied") {
             Set-TrayStatus "外部執行中（不由托盤停止）"
             Show-TrayMessage "目前的 Atlas 後端不是由此托盤啟動，因此不會停止它。" ([System.Windows.Forms.ToolTipIcon]::Warning) 6000
         }
@@ -429,7 +823,7 @@ function Restart-AtlasServer {
     if (Test-OwnedAtlasRunning) {
         Stop-AtlasServer -Reason "restart"
     }
-    elseif (Test-AtlasTcpListener) {
+    elseif ((Get-AtlasPortAvailability -Port $script:Port).State -eq "occupied") {
         Show-TrayMessage "Port $($script:Port) 由外部程序使用；托盤不會重啟它。" ([System.Windows.Forms.ToolTipIcon]::Warning) 6000
         return
     }
@@ -440,6 +834,7 @@ function Restart-AtlasServer {
 function Refresh-AtlasStatus {
     $script:LastHealthProbeUtc = [DateTime]::UtcNow
     $health = Get-AtlasHealth
+    $portState = Get-AtlasPortAvailability -Port $script:Port
     $script:LastHealthOk = $health.Ok
     $script:LastHealthVersion = $health.Version
 
@@ -463,11 +858,23 @@ function Refresh-AtlasStatus {
             Set-TrayStatus "程序執行中，API 尚未就緒"
         }
     }
-    elseif (Test-AtlasTcpListener) {
+    elseif ($portState.State -eq "occupied") {
         Set-TrayStatus "Port $($script:Port) 被占用，health 失敗"
+    }
+    elseif ($portState.State -eq "reserved") {
+        Set-TrayStatus "Port $($script:Port) 被 Windows 保留"
+    }
+    elseif ($portState.State -eq "unavailable") {
+        Set-TrayStatus "Port $($script:Port) 無法使用"
     }
     else {
         Set-TrayStatus "已停止"
+    }
+
+    if ($health.Ok -and $script:OpenDashboardWhenHealthy) {
+        $script:OpenDashboardWhenHealthy = $false
+        Write-TrayLog "Opening dashboard after healthy manual-launch request. url=$($script:BaseUrl)"
+        Open-AtlasDashboard
     }
     Update-MenuOwnership
     return $health
@@ -511,13 +918,43 @@ function Restore-TrayIcon {
 }
 
 if ($SelfTest) {
+    $configuredPortState = Get-AtlasPortAvailability -Port $script:ConfiguredPort
+    $selectedPortState = Select-AtlasStartupPort -Reason "self-test"
     $icon = $null
+    $backendJob = $null
+    $jobProbe = $null
     $iconLoaded = $false
+    $backendJobReady = $false
+    $backendJobAssignment = $false
+    $backendJobKillOnClose = $false
     try {
         $icon = New-AtlasTrayIcon
         $iconLoaded = $null -ne $icon
+        $backendJob = New-Object OpenIntelAtlas.KillOnCloseJob
+        $backendJobReady = $backendJob.IsOpen
+        $jobProbe = Start-Process `
+            -FilePath (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe") `
+            -ArgumentList @("-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30") `
+            -WindowStyle Hidden `
+            -PassThru
+        $backendJob.AddProcess($jobProbe.Handle)
+        $backendJobAssignment = $true
+        $backendJob.Dispose()
+        $backendJob = $null
+        $backendJobKillOnClose = $jobProbe.WaitForExit(5000)
     }
     finally {
+        if ($null -ne $backendJob) { $backendJob.Dispose() }
+        if ($null -ne $jobProbe) {
+            try {
+                if (-not $jobProbe.HasExited) {
+                    $jobProbe.Kill()
+                    [void]$jobProbe.WaitForExit(5000)
+                }
+            }
+            catch {}
+            $jobProbe.Dispose()
+        }
         if ($null -ne $icon) { $icon.Dispose() }
     }
 
@@ -529,7 +966,14 @@ if ($SelfTest) {
         node_path = Get-NodeExecutable
         windows_forms_loaded = $null -ne ("System.Windows.Forms.NotifyIcon" -as [type])
         taskbar_listener_loaded = $null -ne ("OpenIntelAtlas.TrayNative" -as [type])
-        port = $script:Port
+        backend_job_ready = $backendJobReady
+        backend_job_assignment = $backendJobAssignment
+        backend_job_kill_on_close = $backendJobKillOnClose
+        configured_port = $script:ConfiguredPort
+        configured_port_state = $configuredPortState.State
+        selected_port = $script:Port
+        selected_port_state = $selectedPortState.State
+        port_selection_reason = $script:PortSelectionReason
         health_url = $script:HealthUrl
     }
     $success = -not ($checks.Values -contains $false)
@@ -547,17 +991,24 @@ catch [System.Threading.AbandonedMutexException] {
 }
 
 if (-not $script:OwnsMutex) {
-    Write-TrayLog "Secondary tray launcher detected; signaling existing instance."
+    $eventName = if ($OpenDashboard) { $script:OpenDashboardEventName } else { $script:ActivationEventName }
+    $signalReason = if ($OpenDashboard) { "manual-open" } else { "activation" }
+    $signaled = $false
+    Write-TrayLog "Secondary tray launcher detected; signaling existing instance. reason=$signalReason event=$eventName"
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         try {
-            $existingEvent = [System.Threading.EventWaitHandle]::OpenExisting($script:ActivationEventName)
+            $existingEvent = [System.Threading.EventWaitHandle]::OpenExisting($eventName)
             [void]$existingEvent.Set()
             $existingEvent.Dispose()
+            $signaled = $true
             break
         }
         catch {
             Start-Sleep -Milliseconds 200
         }
+    }
+    if (-not $signaled) {
+        Write-TrayLog "Could not signal existing tray instance. reason=$signalReason event=$eventName" "ERROR"
     }
     $script:Mutex.Dispose()
     exit 0
@@ -568,10 +1019,19 @@ $script:ActivationEvent = New-Object System.Threading.EventWaitHandle(
     [System.Threading.EventResetMode]::AutoReset,
     $script:ActivationEventName
 )
+$script:OpenDashboardEvent = New-Object System.Threading.EventWaitHandle(
+    $false,
+    [System.Threading.EventResetMode]::AutoReset,
+    $script:OpenDashboardEventName
+)
 
-Write-TrayLog "Tray starting. launcher_pid=$PID project=$($script:ProjectRoot) url=$($script:BaseUrl) icon=$($script:IconPath)"
+Clear-RecoveryPause
+$initialPortState = Select-AtlasStartupPort -Reason "tray-startup" -Persist
+Write-TrayLog "Tray starting. launcher_pid=$PID project=$($script:ProjectRoot) url=$($script:BaseUrl) configured_port=$($script:ConfiguredPort) selected_port=$($script:Port) port_state=$($initialPortState.State) port_selection=$($script:PortSelectionReason) icon=$($script:IconPath)"
 
 try {
+    $script:BackendJob = New-Object OpenIntelAtlas.KillOnCloseJob
+    Write-TrayLog "Backend job object ready. ownership=job-kill-on-close"
     $script:TrayIcon = New-AtlasTrayIcon
     $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
     $script:NotifyIcon.Icon = $script:TrayIcon
@@ -626,6 +1086,13 @@ try {
     $exitItem.Text = "結束托盤並停止後端"
     $exitItem.add_Click({
         if ($script:IsShuttingDown) { return }
+        try {
+            Set-RecoveryPause
+        }
+        catch {
+            Show-TrayMessage "無法暫停自動恢復；為避免托盤立刻重啟，本次不會結束。" ([System.Windows.Forms.ToolTipIcon]::Error) 6000
+            return
+        }
         $script:IsShuttingDown = $true
         Write-TrayLog "Exit requested from tray menu."
         $script:NotifyIcon.Visible = $false
@@ -673,6 +1140,13 @@ try {
             Show-TrayMessage "Atlas 托盤已在執行。"
         }
 
+        if ($script:OpenDashboardEvent.WaitOne(0)) {
+            Restore-TrayIcon -Reason "manual-open"
+            $script:OpenDashboardWhenHealthy = $true
+            Write-TrayLog "Manual dashboard-open request received. url=$($script:BaseUrl)"
+            [void](Refresh-AtlasStatus)
+        }
+
         Complete-AtlasProcess
         if ($null -ne $script:RestartDueUtc -and [DateTime]::UtcNow -ge $script:RestartDueUtc -and -not $script:IsShuttingDown) {
             $script:RestartDueUtc = $null
@@ -709,6 +1183,10 @@ finally {
     if (Test-OwnedAtlasRunning) {
         Stop-AtlasServer -Reason "tray-shutdown"
     }
+    if ($null -ne $script:BackendJob) {
+        $script:BackendJob.Dispose()
+        $script:BackendJob = $null
+    }
     if ($null -ne $script:NotifyIcon) {
         $script:NotifyIcon.Visible = $false
         $script:NotifyIcon.Dispose()
@@ -717,6 +1195,7 @@ finally {
     if ($null -ne $script:TaskbarListener) { $script:TaskbarListener.Dispose() }
     if ($null -ne $script:TrayIcon) { $script:TrayIcon.Dispose() }
     if ($null -ne $script:ActivationEvent) { $script:ActivationEvent.Dispose() }
+    if ($null -ne $script:OpenDashboardEvent) { $script:OpenDashboardEvent.Dispose() }
     if ($script:OwnsMutex -and $null -ne $script:Mutex) { $script:Mutex.ReleaseMutex() }
     if ($null -ne $script:Mutex) { $script:Mutex.Dispose() }
     Write-TrayLog "Tray stopped."

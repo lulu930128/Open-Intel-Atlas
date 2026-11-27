@@ -1,6 +1,8 @@
 import { SOURCE_GROUPS, SOURCE_INDICATORS } from "./sourceIndicators.js";
+import { taiwanGroups, taiwanIndicators } from "./taiwanIndicators.js";
 export const MACRO_GROUP_METADATA = Object.freeze({
   ...SOURCE_GROUPS,
+  ...taiwanGroups,
   cpi: { name: "CPI 消費者物價", source_id: "bls-cpi-release", calendar_source_id: "bls-macro-calendar", host: "www.bls.gov" },
   ppi: { name: "PPI 生產者物價", source_id: "bls-ppi-release", calendar_source_id: "bls-macro-calendar", host: "www.bls.gov" },
   pce: { name: "PCE・個人所得與消費", source_id: "bea-pce-release", calendar_source_id: "bea-pce-calendar", host: "www.bea.gov" }
@@ -22,7 +24,7 @@ const blsIndicators = families.flatMap(([code, group, label, base]) =>
     index_base: transformation === "index" ? base : null, source_id: `bls-${group}-release`,
     official_url: `https://www.bls.gov/${group}/`
   })));
-export const MACRO_INDICATORS = Object.freeze([...SOURCE_INDICATORS, ...blsIndicators, ...[
+export const MACRO_INDICATORS = Object.freeze([...SOURCE_INDICATORS, ...taiwanIndicators, ...blsIndicators, ...[
   ["PCE_HEADLINE", "PCE price index", "inflation", "mom"],
   ["PCE_HEADLINE", "PCE price index", "inflation", "yoy"],
   ["PCE_CORE", "PCE price index excluding food and energy", "inflation", "mom"],

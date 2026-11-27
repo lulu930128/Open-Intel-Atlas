@@ -28,6 +28,9 @@ try {
     now: () => new Date().toISOString()
   });
   const documents = Array.isArray(result.documents) ? result.documents : [];
+  const entities = Array.isArray(result.entities) ? result.entities : [];
+  const relations = Array.isArray(result.relations) ? result.relations : [];
+  const masterItems = Array.isArray(result.master_items) ? result.master_items : [];
   process.stdout.write(`${JSON.stringify({
     mode: "no-write",
     source: {
@@ -45,6 +48,12 @@ try {
       duration_ms: Date.now() - startedAt,
       fetch_count: result.fetches?.length || 0,
       document_count: documents.length,
+      entity_count: entities.length,
+      relation_count: relations.length,
+      master_item_count: masterItems.length,
+      counts: result.counts || null,
+      completeness: result.completeness || null,
+      warnings: result.warnings || [],
       fetches: (result.fetches || []).map((fetch) => ({
         request_url: fetch.request_url,
         http_status: fetch.http_status,
@@ -60,6 +69,12 @@ try {
         event_eligible: document.raw_metadata?.event_eligible === true,
         event_key: document.raw_metadata?.event_key || null,
         location: document.raw_metadata?.location || null
+      })),
+      sample_entities: entities.slice(0, options.sample).map((entity) => ({
+        id: entity.id,
+        type: entity.entity_type,
+        canonical_name: entity.canonical_name,
+        identifiers: entity.identifiers || {}
       }))
     }
   }, null, 2)}\n`);

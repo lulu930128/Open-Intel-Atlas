@@ -38,7 +38,7 @@ async function fetchRelease({ source, http, now }, group) {
   const startedAt = now(), fetches = [], warnings = [];
   // Read summary first, then tables; period mismatch fails closed during an upstream rollout.
   for (const suffix of ["nr0", "t01", ...(group === "ppi" ? ["t03"] : [])]) {
-    try { fetches.push(await http.getText(`https://www.bls.gov/news.release/${group}.${suffix}.htm`, options)); }
+    try { fetches.push(await http.getText(`https://www.bls.gov/news.release/${group}.${suffix}.htm`, {...options,archiveCompleteArtifact:true})); }
     catch (error) {
       if (suffix !== "t03") throw error;
       warnings.push(`index_table_unavailable:${String(error.message).slice(0, 200)}`);

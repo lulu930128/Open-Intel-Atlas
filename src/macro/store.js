@@ -1,5 +1,6 @@
 import { stableId, contentHash } from "../core/utils.js";
 import { MACRO_GROUP_METADATA } from "./indicators.js";
+import { CLAIMS_SCHEDULE_URL } from "./sourceIndicators.js";
 import { buildReleaseId, period, shiftReference, dateOnly } from "./period.js";
 import { releasePeriod, buildRequirements } from "./coverage.js";
 import { displaySemantics } from "./semantics.js";
@@ -21,7 +22,7 @@ function officialUrl(value, metadata) {
 }
 
 // Called only through AtlasStore, inside the ingestion transaction.
-export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fetchedAt, evidenceDocumentId = null, persistedAt = fetchedAt }) {
+export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fetchedAt, evidenceDocumentId = null, persistedAt = fetchedAt, archivedOriginal = false }) {
   timestamp(fetchedAt);
   timestamp(persistedAt);
   if(persistedAt<fetchedAt)throw new TypeError("Persistence precedes acquisition");
@@ -45,10 +46,16 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
       if (sourceId !== metadata?.calendar_source_id) throw new TypeError("Macro calendar ownership mismatch");
       prepareRelease(release);
       timestamp(release.scheduled_at);
-      officialUrl(release.calendar_source_url, metadata);
+      if (release.release_group === "claims" && release.calendar_source_url === CLAIMS_SCHEDULE_URL) {
+        const capture=db.prepare("SELECT request_url FROM raw_fetches WHERE id=? AND source_id=? AND source_run_id=?")
+          .get(rawFetchIds[release.raw_fetch_index],sourceId,runId);
+        if (capture?.request_url !== release.calendar_source_url) throw new TypeError("DOL schedule capture mismatch");
+      } else {
+        officialUrl(release.calendar_source_url, metadata);
+      }
       const before = db.prepare("SELECT scheduled_at FROM macro_releases WHERE id=?").get(release.id);
       db.prepare("UPDATE macro_releases SET scheduled_at=?,calendar_checked_at=? WHERE id=?").run(release.scheduled_at,fetchedAt,release.id);
-      if(![undefined,"official_calendar","regular_meeting_1400_eastern_policy"].includes(release.scheduled_semantics))throw new TypeError("Unknown schedule semantics");
+      if(![undefined,"official_calendar","regular_meeting_1400_eastern_policy","official_meeting_date_asia_taipei"].includes(release.scheduled_semantics))throw new TypeError("Unknown schedule semantics");
       db.prepare("UPDATE macro_releases SET scheduled_semantics=? WHERE id=?").run(release.scheduled_semantics||"official_calendar",release.id);
       if (before?.scheduled_at !== release.scheduled_at) {
         db.prepare(`INSERT INTO macro_calendar_versions(release_id,scheduled_at,observed_at,source_run_id,raw_fetch_id,source_url) VALUES(?,?,?,?,?,?)`)
@@ -67,13 +74,17 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
   timestamp(release.source_published_at);
   if (release.source_published_at > fetchedAt) throw new TypeError("BLS release is still embargoed");
   officialUrl(release.release_url, metadata);
-  if (!["official_embargo_time","official_publication_time"].includes(release.timestamp_semantics)) throw new TypeError("Unknown release timestamp semantics");
+  if (!["official_embargo_time","official_publication_time"].includes(release.timestamp_semantics)
+      && !(metadata.country_code==="TW" && release.timestamp_semantics==="official_date_lower_bound_asia_taipei")) throw new TypeError("Unknown release timestamp semantics");
   const existingRelease = db.prepare("SELECT * FROM macro_releases WHERE id=?").get(release.id);
   if (existingRelease?.source_published_at && release.source_published_at !== existingRelease.source_published_at) throw new TypeError("BLS release timestamp changed; requires reconciliation");
   if(release.effective_at)timestamp(release.effective_at);
   if(release.provider_published_at){timestamp(release.provider_published_at);if(release.provider_published_at>fetchedAt)throw new TypeError("Future provider publication");}
   for(const field of ["effective_at","provider_published_at"])if(existingRelease[field]&&release[field]&&existingRelease[field]!==release[field])throw new TypeError("Release timestamp changed; requires reconciliation");
-  db.prepare(`UPDATE macro_releases SET source_published_at=?,first_observed_at=COALESCE(first_observed_at,?),release_url=?,timestamp_semantics=?,last_checked_at=?,
+  if (archivedOriginal && (!existingRelease?.first_observed_at || existingRelease.release_url !== release.release_url)) {
+    throw new TypeError("Archived observation requires an existing matching official release");
+  }
+  if (!archivedOriginal) db.prepare(`UPDATE macro_releases SET source_published_at=?,first_observed_at=COALESCE(first_observed_at,?),release_url=?,timestamp_semantics=?,last_checked_at=?,
     effective_at=COALESCE(?,effective_at),provider_published_at=COALESCE(?,provider_published_at),persisted_at=COALESCE(persisted_at,?) WHERE id=?`)
     .run(release.source_published_at,fetchedAt,release.release_url,release.timestamp_semantics,fetchedAt,release.effective_at||null,release.provider_published_at||null,persistedAt,release.id);
   if (evidenceDocumentId) db.prepare("UPDATE macro_releases SET evidence_document_id=? WHERE id=?").run(evidenceDocumentId,release.id);
@@ -93,21 +104,24 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
     const key = `${item.indicator_id}|${item.reference_period}`;
     if (baseline.has(key)) throw new TypeError("Duplicate macro observation in batch");
     // Only values actually known before this release may be called the previous vintage.
-    baseline.set(key, db.prepare(`SELECT id FROM macro_observations WHERE indicator_id=? AND reference_period=? AND fetched_at<? ORDER BY sequence DESC LIMIT 1`)
+    baseline.set(key, db.prepare(`SELECT id FROM macro_observations WHERE indicator_id=? AND reference_period=? AND fetched_at<? ORDER BY source_published_at DESC, sequence DESC LIMIT 1`)
       .get(item.indicator_id, shiftReference(p.period_kind,item.reference_period,-1,p), release.source_published_at)?.id || null);
   }
   for (const item of batch.observations) {
-    const prior = db.prepare("SELECT * FROM macro_observations WHERE indicator_id=? AND reference_period=? ORDER BY sequence DESC LIMIT 1")
+    const prior = db.prepare("SELECT * FROM macro_observations WHERE indicator_id=? AND reference_period=? ORDER BY source_published_at DESC, sequence DESC LIMIT 1")
       .get(item.indicator_id, item.reference_period);
     if(prior?.metadata_json){
       const previousDefinition=JSON.parse(prior.metadata_json),definition=catalog.indicators.find(i=>i.id===item.indicator_id);
       if(["unit","transformation","seasonal_adjustment"].some(key=>previousDefinition[key]!==definition[key]))throw new TypeError("Indicator semantics changed; requires a distinct indicator identity");
     }
     // An older report cannot supersede a newer official vintage during backfill or stale CDN reads.
-    if (prior && prior.source_published_at > release.source_published_at) continue;
+    if (!archivedOriginal && prior && prior.source_published_at > release.source_published_at) continue;
+    if (archivedOriginal && db.prepare(`SELECT 1 FROM macro_observations WHERE release_id=? AND indicator_id=? AND reference_period=?`)
+      .get(release.id,item.indicator_id,item.reference_period)) continue;
     let observationId = prior?.id;
     if (!prior || prior.release_id !== release.id || prior.actual !== item.actual || prior.index_base !== (item.index_base || null) || prior.preliminary !== Number(item.preliminary)) {
-      const revision = (prior?.revision_number ?? -1) + 1;
+      const revision = prior ? db.prepare("SELECT MAX(revision_number)+1 AS next FROM macro_observations WHERE indicator_id=? AND reference_period=?")
+        .get(item.indicator_id,item.reference_period).next : 0;
       observationId = stableId("macro", `${item.indicator_id}|${item.reference_period}|${revision}|${release.id}`);
       const previous = prior?.release_id === release.id ? prior.previous_observation_id : baseline.get(`${item.indicator_id}|${item.reference_period}`);
       db.prepare(`INSERT INTO macro_observations(id,indicator_id,reference_period,release_id,actual,index_base,preliminary,revision_number,
@@ -120,7 +134,7 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
       if(!["unknown","routine_revision","benchmark_revision","annual_revision","correction"].includes(reason))throw new TypeError("Invalid revision reason");
       db.prepare(`UPDATE macro_observations SET period_kind=?,period_key=?,period_start=?,period_end=?,week_convention=?,estimate_stage=?,revision_reason=?,metadata_json=?,persisted_at=? WHERE id=?`)
         .run(p.period_kind,p.period_key,p.period_start,p.period_end,p.week_convention,release.release_stage||"not_applicable",reason,
-          JSON.stringify({...indicator,display_semantics:displaySemantics({...indicator,index_base:item.index_base})}),persistedAt,observationId);
+          JSON.stringify({...indicator,...(archivedOriginal ? {acquisition_basis:"reparsed_archived_release"} : {}),display_semantics:displaySemantics({...indicator,index_base:item.index_base})}),persistedAt,observationId);
       insertedCount++;
     }
     db.prepare("INSERT OR IGNORE INTO macro_release_observations(release_id,observation_id) VALUES(?,?)").run(release.id,observationId);
@@ -142,7 +156,16 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
         .run(id,release.id,artifact.artifact_type,artifact.published_at||null,fetchedAt,artifact.source_url,raw.content_hash,rawId,documentId,JSON.stringify(details)).changes);
     }
   }
-  if(batch.decision){
+  if(batch.decision && release.release_group==="tw_cbc"){
+    const d=batch.decision;
+    for (const [id,rate] of [["TW_CBC_DISCOUNT_RATE",d.discount_rate],["TW_CBC_SECURED_RATE",d.secured_rate],["TW_CBC_SHORT_RATE",d.short_rate]])
+      if (!batch.observations.some(o=>o.indicator_id===id && o.actual===rate && o.reference_period===release.reference_period)) throw new TypeError("CBC rate/observation mismatch");
+    const raw=rawFetchIds[d.raw_fetch_index];
+    if (!["hold","cut","hike","change"].includes(d.decision_type) || !db.prepare("SELECT 1 FROM raw_fetches WHERE id=? AND source_run_id=? AND source_id=? AND request_url=?").get(raw,runId,sourceId,d.source_url)) throw new TypeError("Invalid CBC decision lineage");
+    const {raw_fetch_index:_,...fields}=d;
+    const payload=JSON.stringify(fields);
+    insertedCount+=Number(db.prepare("INSERT OR IGNORE INTO macro_policy_decisions(release_id,decision_json,content_hash,observed_at,raw_fetch_id) VALUES(?,?,?,?,?)").run(release.id,payload,contentHash(payload),fetchedAt,raw).changes);
+  } else if(batch.decision){
     const d=batch.decision;
     if(release.release_group!=="fomc"||!["hold","hike","cut"].includes(d.decision_type)||!Number.isFinite(d.target_lower)||!Number.isFinite(d.target_upper)||d.target_lower<0||d.target_upper<d.target_lower||d.target_upper>30)throw new TypeError("Invalid FOMC decision");
     if(d.announced_change_bps!==null&&(!Number.isFinite(d.announced_change_bps)||(d.decision_type==="hold"?d.announced_change_bps!==0:d.decision_type==="hike"?d.announced_change_bps<=0:d.announced_change_bps>=0)))throw new TypeError("Invalid FOMC announced change");
@@ -158,10 +181,13 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
   return { insertedCount, updatedCount: 0 };
 }
 
-export function listMacroReleases(db, { from, to, group, after = "", limit = 50 }) {
-  return db.prepare(`SELECT * FROM macro_releases WHERE COALESCE(scheduled_at,source_published_at)>=? AND COALESCE(scheduled_at,source_published_at)<?
-    AND (? IS NULL OR release_group=?) AND COALESCE(scheduled_at,source_published_at)||'|'||id>?
-    ORDER BY COALESCE(scheduled_at,source_published_at),id LIMIT ?`).all(from,to,group,group,after,limit);
+export function listMacroReleases(db, { from, to, group, country = null, after = "", limit = 50 }) {
+  // A date-only meeting overlaps its full local day. Its stored midnight is an ordering key.
+  return db.prepare(`SELECT * FROM macro_releases WHERE (COALESCE(scheduled_at,source_published_at)>=? OR
+    (scheduled_semantics='official_meeting_date_asia_taipei' AND strftime('%Y-%m-%dT%H:%M:%fZ',scheduled_at,'+1 day')>?))
+    AND COALESCE(scheduled_at,source_published_at)<?
+    AND (? IS NULL OR release_group=?) AND (? IS NULL OR substr(id,1,2)=?) AND COALESCE(scheduled_at,source_published_at)||'|'||id>?
+    ORDER BY COALESCE(scheduled_at,source_published_at),id LIMIT ?`).all(from,from,to,group,group,country,country,after,limit);
 }
 
 export function releaseObservations(db, id, asOf = "9999-12-31T23:59:59.999Z") {
@@ -178,15 +204,19 @@ export function createMacroReader(db) {
     observation: (id) => id ? db.prepare("SELECT * FROM macro_observations WHERE id=?").get(id) || null : null,
     calendarVersions: (id) => db.prepare("SELECT * FROM macro_calendar_versions WHERE release_id=? ORDER BY sequence DESC LIMIT 100").all(id),
     evidenceDocument: (id) => db.prepare("SELECT evidence_document_id FROM macro_releases WHERE id=?").get(id)?.evidence_document_id || null,
-    latestDue: (group, now) => db.prepare("SELECT * FROM macro_releases WHERE release_group=? AND COALESCE(scheduled_at,source_published_at)<=? ORDER BY COALESCE(scheduled_at,source_published_at) DESC,id DESC LIMIT 1").get(group,now) || null,
-    observations({ indicator, period, group, asOf, history, snapshot, before, limit }) {
+    latestDue: (group, now) => db.prepare(`SELECT * FROM macro_releases WHERE release_group=? AND COALESCE(scheduled_at,source_published_at)<=?
+      AND (scheduled_semantics!='official_meeting_date_asia_taipei' OR first_observed_at IS NOT NULL
+        OR strftime('%Y-%m-%dT%H:%M:%fZ',scheduled_at,'+1 day')<=?)
+      ORDER BY COALESCE(scheduled_at,source_published_at) DESC,id DESC LIMIT 1`).get(group,now,now) || null,
+    observations({ indicator, period, group, country = null, asOf, history, snapshot, before, limit }) {
       return db.prepare(`SELECT o.*, f.payload_truncated AS raw_payload_truncated, f.content_hash AS raw_content_hash
         FROM macro_observations o JOIN raw_fetches f ON f.id=o.raw_fetch_id JOIN macro_indicators i ON i.id=o.indicator_id
         WHERE (? IS NULL OR o.indicator_id=?) AND (? IS NULL OR o.reference_period=?) AND (? IS NULL OR i.release_group=?)
-        AND o.fetched_at<=? AND o.sequence<=? AND o.sequence<?
+        AND (? IS NULL OR json_extract(i.metadata_json,'$.country_code')=?) AND o.fetched_at<=? AND o.sequence<=? AND o.sequence<?
         AND (?=1 OR NOT EXISTS(SELECT 1 FROM macro_observations n WHERE n.indicator_id=o.indicator_id AND n.reference_period=o.reference_period
-          AND n.sequence>o.sequence AND n.sequence<=? AND n.fetched_at<=?)) ORDER BY o.sequence DESC LIMIT ?`)
-        .all(indicator,indicator,period,period,group,group,asOf,snapshot,before,history?1:0,snapshot,asOf,limit);
+          AND (n.source_published_at>o.source_published_at OR (n.source_published_at=o.source_published_at AND n.sequence>o.sequence))
+          AND n.sequence<=? AND n.fetched_at<=?)) ORDER BY o.sequence DESC LIMIT ?`)
+        .all(indicator,indicator,period,period,group,group,country,country,asOf,snapshot,before,history?1:0,snapshot,asOf,limit);
     }
   };
 }

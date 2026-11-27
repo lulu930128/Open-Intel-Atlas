@@ -9,6 +9,7 @@ import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
 import { loadConfig } from "../src/config.js";
 import { createMacroCapabilities } from "../src/macro/capabilities.js";
 import { wakeMacroSchedules } from "../src/macro/scheduler.js";
+import { macroChangeRow } from "../src/macro/changeJournal.js";
 import { valueLabel, basisLabel } from "../public/macroModel.js";
 import { DatabaseSync } from "node:sqlite";
 import { migrateMacroV9 } from "../src/macro/schema.js";
@@ -45,6 +46,28 @@ function setup(t,kind="quarter",ids=["GDP"]) {
   }
   return {store,caps,ingest,meta,indicators,source};
 }
+
+test("macro change positions retain prior vintages and repeated observations do not duplicate changes",t=>{
+  const {store,ingest}=setup(t);
+  const read=()=>store.db.prepare("SELECT sequence,producer,evidence_key,change_type FROM atlas_change_sequence ORDER BY sequence").all();
+  ingest();
+  const first=read();
+  assert.ok(first.some(row=>row.change_type==="macro_release_observed"));
+  assert.ok(first.some(row=>row.change_type==="macro_observation_added"));
+  ingest({at:"2026-07-31T12:30:00.000Z",extra:{source_published_at:"2026-07-30T12:30:00.000Z"}});
+  assert.deepEqual(read(),first);
+  ingest({at:"2026-08-01T12:30:00.000Z",extra:{source_published_at:"2026-07-30T12:30:00.000Z"},observations:[{indicator_id:"GDP",reference_period:"2026-Q2",actual:4}]});
+  const changes=read();
+  assert.deepEqual(changes.slice(0,first.length),first);
+  assert.equal(changes.at(-1).change_type,"macro_observation_revised");
+  ingest({key:"2026-Q3",at:"2026-10-30T12:30:00.000Z",observations:[{indicator_id:"GDP",reference_period:"2026-Q2",actual:5}]});
+  const row=store.db.prepare("SELECT * FROM atlas_change_sequence WHERE producer='macro_observations' ORDER BY sequence DESC LIMIT 1").get();
+  const revision=macroChangeRow(store.db,row);
+  assert.equal(revision.reference_period,"2026-Q2");
+  assert.equal(revision.release_reference_period,"2026-Q3");
+  assert.equal(revision.unit,"percent");
+  assert.equal(revision.actual,5);
+});
 
 test("equal GDP estimates remain distinct vintages, third is not final, reads do not write",t=>{
   const {store,caps,ingest}=setup(t);

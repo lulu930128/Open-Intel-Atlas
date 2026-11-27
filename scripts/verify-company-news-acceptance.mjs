@@ -51,7 +51,7 @@ try {
     sqlite_integrity: String(database.prepare("PRAGMA integrity_check").get().integrity_check)
   };
   result.canary_targets = result.targets.filter((target) => REQUIRED_CANARY_TARGETS.has(target.id));
-  result.ok = result.schema_version === 11
+  result.ok = result.schema_version === 13
     && result.canary_targets.length === REQUIRED_CANARY_TARGETS.size
     && result.canary_targets.every((target) => target.last_outcome === "success" && target.last_success_at && target.document_count > 0)
     && result.yahoo_documents > 0

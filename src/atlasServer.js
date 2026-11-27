@@ -1,4 +1,8 @@
+import { createCollection } from "./atlasCollection.js";
+import { startCollectionWorker } from "./atlasCollectionWorker.js";
 import { createServer } from "node:http";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { createStorageStats } from "./atlasStorageStats.js";
 import { sourceFingerprint } from "./atlasSourceFingerprint.js";
 import { createEndpointPublisher } from "./atlasEndpoint.js";
 import { readFile } from "node:fs/promises";
@@ -6,13 +10,10 @@ import { extname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildDispatch } from "./analysis.js";
 import { handleApiError, handleV1Api, sendJson } from "./atlasApi.js";
-import { createCollector, startCollectorScheduler } from "./atlasCollector.js";
 import { createAtlasCapabilities } from "./atlasCapabilities.js";
-import { createHttpClient } from "./atlasHttp.js";
 import { createAtlasMcpEndpoint } from "./atlasMcp.js";
 import { buildSourceRegistry } from "./atlasSourceRegistry.js";
 import { openAtlasStore } from "./atlasStore.js";
-import { createCompanyNewsTargetRegistry } from "./entities/companyNewsTargetRegistry.js";
 import { APP_NAME, APP_VERSION, loadConfig } from "./config.js";
 import { buildDashboardSnapshot } from "./dashboard.js";
 
@@ -24,21 +25,14 @@ export function createAtlasRuntime(options = {}) {
   const endpoint = createEndpointPublisher({ rootDir: config.rootDir, statePath: options.endpointStatePath, version: APP_VERSION, sourceFingerprint: STARTUP_SOURCE_FINGERPRINT });
   const registry = options.registry || buildSourceRegistry(config);
   const store = options.store || openAtlasStore(config.dbPath);
-  store.registerSources(registry.all, clock().toISOString());
-  store.registerSourceTargets(registry.all, clock().toISOString());
-  const targetRegistry = options.targetRegistry || createCompanyNewsTargetRegistry({ store, registry, config, clock });
-  targetRegistry.reconcile();
-  const http = options.http || createHttpClient(config.http);
-  const collector = options.collector || createCollector({
-    store,
-    registry,
-    http,
-    config,
-    clock,
-    afterPersist: ({ sourceResult }) => Array.isArray(sourceResult.master_items) ? targetRegistry.reconcile() : null
-  });
-  const scheduler = options.scheduler || startCollectorScheduler({ collector, registry, store, config, clock });
-  const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock };
+  const {collector,scheduler,http,targetRegistry} = options.collection || createCollection({config,registry,store,clock,options});
+  const storageStats = createStorageStats(store, config.collector.pollMs);
+  const lag = monitorEventLoopDelay();
+  const loopDelay = () => lag.count ? {
+    samples: lag.count, p50_ms: lag.percentile(50) / 1e6, p95_ms: lag.percentile(95) / 1e6,
+    p99_ms: lag.percentile(99) / 1e6, max_ms: lag.max / 1e6
+  } : null;
+  const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock, storageStats, loopDelay };
   context.capabilities = options.capabilities || createAtlasCapabilities(context);
   context.mcp = options.mcp || createAtlasMcpEndpoint(context);
 
@@ -69,6 +63,8 @@ export function createAtlasRuntime(options = {}) {
     ...context,
     server,
     async listen() {
+      storageStats.initialize();
+      lag.enable();
       await new Promise((resolveListen, reject) => {
         server.once("error", reject);
         server.listen(config.port, config.host, () => {
@@ -88,6 +84,8 @@ export function createAtlasRuntime(options = {}) {
       if (closed) return;
       closed = true;
       endpoint.stop();
+      lag.disable();
+      await storageStats.close();
       await scheduler.stop();
       if (server.listening) await new Promise((resolveClose) => server.close(resolveClose));
       await context.mcp.close();
@@ -104,7 +102,7 @@ async function handleLegacyApi(request, response, requestUrl, context) {
   }
 
   if (requestUrl.pathname === "/api/health") {
-    const stats = context.store.getStats();
+    const stats = context.storageStats.read();
     const { db_file: _dbFile, ...storage } = stats;
     sendJson(response, { ok: true, name: APP_NAME, version: APP_VERSION, now: context.clock().toISOString(), storage });
     return true;
@@ -322,14 +320,17 @@ function contentType(filePath) {
 
 async function main() {
   const config = loadConfig();
-  const runtime = createAtlasRuntime({ config, endpointStatePath: config.endpointStatePath });
+  const collection = await startCollectionWorker();
+  const store = openAtlasStore(config.dbPath, { readOnly: true });
+  const runtime = createAtlasRuntime({ config, store, collection, endpointStatePath: config.endpointStatePath });
   const shutdown = async (signal) => {
     console.log(`[atlas] received ${signal}; shutting down`);
     await runtime.close();
   };
   process.once("SIGINT", () => void shutdown("SIGINT"));
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
-  const address = await runtime.listen();
+  let address;
+  try { address = await runtime.listen(); } catch (error) { await runtime.close(); throw error; }
   const host = typeof address === "object" && address ? address.address : runtime.config.host;
   const port = typeof address === "object" && address ? address.port : runtime.config.port;
   console.log(`${APP_NAME} ${APP_VERSION} listening on http://${host}:${port}`);

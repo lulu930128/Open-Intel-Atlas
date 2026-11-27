@@ -201,11 +201,15 @@ test("Company News API aggregates companies, exposes rights, and remains a read-
   assert.equal(envelope.coverage.enabled_targets, 5);
   assert.equal(envelope.coverage.eligible_targets, 6);
   assert.equal(envelope.coverage.target_mode, "canary");
-  assert.equal(envelope.freshness.status, "current");
+  assert.equal(envelope.freshness.status, "partial");
+  assert.equal(envelope.coverage.recent_success_targets, 5);
+  assert.equal(envelope.coverage.current_targets, 2);
+  assert.equal(envelope.coverage.no_data_targets, 3);
+  assert.equal(envelope.coverage.request_count, 5);
   const commaMarkets = await json(`${baseUrl}/api/v1/company-news?market=TWSE,TPEX&limit=1`);
   assert.equal(commaMarkets.profile, "company_news_latest_v1");
 
-  const invalid = await fetch(`${baseUrl}/api/v1/company-news?market=NYSE`);
+  const invalid = await fetch(`${baseUrl}/api/v1/company-news?market=UNSUPPORTED`);
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).error.code, "invalid_market");
 
@@ -220,6 +224,12 @@ test("Company News API aggregates companies, exposes rights, and remains a read-
   assert.equal(stock.data[0].rights.requires_unmodified_display, true);
   assert.equal(stock.coverage.scope, "stock");
   assert.equal(stock.coverage.target_count, 1);
+  assert.equal(stock.coverage.target_attempt_count, 1, "canary metrics use canonical target ID even before persisted links exist");
+  assert.equal(stock.coverage.request_count, 1);
+  const snapshot = await json(`${baseUrl}/api/v1/stocks/TWSE/2330`);
+  assert.equal(snapshot.coverage.general_news.target_attempt_count, 1);
+  assert.equal(snapshot.coverage.general_news.request_count, 1);
+  assert.equal(snapshot.coverage.general_news.status, stock.freshness.status);
   const unrelated = await json(`${baseUrl}/api/v1/stocks/TWSE/2454/news`);
   assert.equal(unrelated.data.length, 0);
   const uncovered = await json(`${baseUrl}/api/v1/stocks/TWSE/1101/news`);
@@ -227,7 +237,9 @@ test("Company News API aggregates companies, exposes rights, and remains a read-
   assert.equal(uncovered.coverage.target_count, 0);
   const tpex = await json(`${baseUrl}/api/v1/stocks/TPEX/6488/news`);
   assert.equal(tpex.stock.symbol, "6488");
-  assert.equal(tpex.freshness.status, "current");
+  assert.equal(tpex.freshness.status, "missing");
+  assert.equal(tpex.coverage.recent_success_targets, 1);
+  assert.equal(tpex.coverage.current_targets, 0);
   for (const [path, status] of [["NYSE/2330/news", 400], ["TWSE/9999/news", 404], ["TWSE/2330/news?cursor=bad", 400]]) {
     assert.equal((await fetch(`${baseUrl}/api/v1/stocks/${path}`)).status, status);
   }
@@ -400,7 +412,7 @@ test("target collector isolates one 429 and persists observations per target", a
   }
 });
 
-test("successful empty target run becomes current without fabricating last match", async () => {
+test("successful empty target run records fetch success without fabricating current content", async () => {
   const root = mkdtempSync(join(tmpdir(), "atlas-company-news-empty-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" });
@@ -470,6 +482,106 @@ test("exact canonical URL dedupe preserves the first Document owner and both dis
     store.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("full-master activation reclaims overdue legacy dates while preserving cadence and issuer backoff", async t => {
+  const config=loadConfig({ATLAS_AUTO_COLLECT:"false",ATLAS_CONTENT_USAGE_CONTEXT:"personal_noncommercial",
+    ATLAS_COMPANY_NEWS_TARGET_MODE:"master_all",ATLAS_DB_PATH:":memory:"});
+  const registry=buildSourceRegistry(config);
+  const runtime=createAtlasRuntime({config,registry,clock:()=>new Date(NOW),store:openAtlasStore(":memory:"),endpointStatePath:null});
+  t.after(()=>runtime.close());
+  seedMaster(runtime.store,registry.get("twse-company-master"),"TWSE",["1101","1102","1103"]);
+  seedMaster(runtime.store,registry.get("tpex-company-master"),"TPEX",["8069"]);
+  runtime.targetRegistry.reconcile();
+  const future="2026-09-07T09:00:00.000Z",old="2026-08-01T10:00:00.000Z";
+  const shift=runtime.store.db.prepare("UPDATE source_targets SET next_due_at=?,last_attempt_at=?,backoff_until=? WHERE identifier_value=?");
+  shift.run(future,old,null,"1101");
+  shift.run(future,NOW,null,"1102");
+  shift.run(future,old,future,"1103");
+  runtime.targetRegistry.reconcile();
+  const due=runtime.store.db.prepare("SELECT next_due_at FROM source_targets WHERE identifier_value=?");
+  assert.equal(due.get("1101").next_due_at,NOW);
+  assert.equal(due.get("1102").next_due_at,future);
+  assert.equal(due.get("1103").next_due_at,future);
+});
+
+for (const maxActive of [25, 50, 100]) test(`bounded ${maxActive}-target offline batch preserves priority, rotation, request cap and coverage`, async t => {
+  let time = NOW;
+  let requests = 0, active = 0, peak = 0;
+  const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial",
+    ATLAS_COMPANY_NEWS_TARGET_MODE: "master_bounded", ATLAS_COMPANY_NEWS_MAX_ACTIVE_TARGETS: String(maxActive),
+    ATLAS_COMPANY_NEWS_PRIORITY_TARGETS: "TWSE:2303,TWSE:9999", ATLAS_DB_PATH: ":memory:" });
+  const runtime = createAtlasRuntime({ config, store: openAtlasStore(":memory:"), clock: () => new Date(time), http: {
+    async getText(url) {
+      requests++; active++; peak = Math.max(peak, active);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      const ticker = new URL(url).searchParams.get("s");
+      if (ticker === "2454") { const error = new Error("bounded 429"); error.status = 429; throw error; }
+      if (ticker === "2317") return { ...feedFetch(ticker, null), status: 304 };
+      if (ticker === "3035") return feedFetch("unrelated", "https://tw.stock.yahoo.com/news/unrelated-batch");
+      return feedFetch(ticker, `https://tw.stock.yahoo.com/news/batch-${ticker}`);
+    }
+  } });
+  t.after(() => runtime.close());
+  seedMaster(runtime.store, runtime.registry.get("twse-company-master"), "TWSE", ["2330", "2317", "2454", "3035", "2303", ...Array.from({ length: 120 }, (_, i) => String(4000 + i))]);
+  seedMaster(runtime.store, runtime.registry.get("tpex-company-master"), "TPEX", ["6488"]);
+  const initial = runtime.targetRegistry.reconcile();
+  assert.equal(initial.enabled_count, maxActive);
+  assert.deepEqual(initial.priority_targets, ["yahoo-tw-stock-news:TWSE:2303"]);
+  assert.deepEqual(initial.unselected_priority_targets, ["yahoo-tw-stock-news:TWSE:9999"]);
+  const enabled = () => runtime.store.listSourceTargets("yahoo-tw-stock-news").filter(target => target.enabled).map(target => target.id);
+  const first = enabled();
+  assert.deepEqual((runtime.targetRegistry.reconcile(), enabled()), first, "same-day selection is stable");
+  for (let batch = 0; batch < Math.ceil(maxActive / 5); batch++) {
+    const before = requests;
+    await runtime.collector.runSource("yahoo-tw-stock-news");
+    assert.ok(requests - before <= 5);
+  }
+  assert.equal(requests, maxActive);
+  assert.equal(peak, 1);
+  assert.equal(runtime.capabilities.companyNewsStock({ exchange: "TWSE", symbol: "2303" }).data.length, 1);
+  let prepares = 0;
+  const original = runtime.store.db.prepare.bind(runtime.store.db);
+  runtime.store.db.prepare = (...args) => { prepares++; return original(...args); };
+  const started = performance.now();
+  const coverage = runtime.store.getCompanyNewsCoverage(["TWSE", "TPEX"], time);
+  const duration = performance.now() - started;
+  runtime.store.db.prepare = original;
+  assert.ok(prepares <= 8, `coverage uses ${prepares} SQL preparations, independent of target count`);
+  assert.equal(coverage.coverage.registered_targets, 126);
+  assert.equal(coverage.coverage.enabled_targets, maxActive);
+  assert.equal(coverage.coverage.current_targets, maxActive - 3);
+  assert.equal(coverage.coverage.recent_success_targets, maxActive - 1);
+  assert.equal(coverage.coverage.no_data_targets, 1);
+  assert.equal(coverage.coverage.failed_targets, 1);
+  assert.equal(coverage.coverage.request_count, requests);
+  const feedStates = new Map(coverage.coverage.target_coverage.map(target => [target.query_scope, target]));
+  assert.equal(feedStates.get("TWSE:2317").last_feed_status, "not_modified");
+  assert.equal(feedStates.get("TWSE:3035").last_feed_status, "unrelated");
+  assert.equal(feedStates.get("TWSE:2454").status, "failed");
+  const exact = runtime.capabilities.companyNewsStock({ exchange: "TWSE", symbol: "2303" });
+  const snapshot = runtime.capabilities.companySnapshot({ exchange: "TWSE", symbol: "2303" });
+  assert.equal(snapshot.coverage.general_news.status, exact.freshness.status);
+  assert.equal(snapshot.coverage.general_news.current_targets, exact.coverage.current_targets);
+  for (const symbol of ["2317", "2454", "3035"]) {
+    const news = runtime.capabilities.companyNewsStock({ exchange: "TWSE", symbol });
+    const company = runtime.capabilities.companySnapshot({ exchange: "TWSE", symbol });
+    assert.equal(company.coverage.general_news.status, news.freshness.status);
+    assert.equal(company.coverage.general_news.recent_success_targets, news.coverage.recent_success_targets);
+  }
+  time = "2026-09-07T10:00:00.000Z";
+  // The existing collector path reconciles a new UTC day without a second scheduler.
+  await runtime.collector.runSource("yahoo-tw-stock-news");
+  assert.notDeepEqual(enabled(), first);
+  for (const id of ["TWSE:2330", "TWSE:2317", "TWSE:2454", "TWSE:3035", "TPEX:6488", "TWSE:2303"]) assert.ok(enabled().includes(`yahoo-tw-stock-news:${id}`));
+  t.diagnostic(JSON.stringify({ maxActive, requests_before_rotation: maxActive, peak_concurrency: peak, coverage_sql_prepares: prepares, coverage_ms: Number(duration.toFixed(2)) }));
+});
+
+test("priority config rejects malformed scope and keeps canary mode opt-in", () => {
+  assert.deepEqual(loadConfig({ ATLAS_COMPANY_NEWS_PRIORITY_TARGETS: "twse:2303,TWSE:2303" }).companyNewsTargets.priorityTargets, ["TWSE:2303"]);
+  assert.throws(() => loadConfig({ ATLAS_COMPANY_NEWS_PRIORITY_TARGETS: "2303" }), /PRIORITY_TARGETS/);
+  assert.equal(loadConfig({}).companyNewsTargets.mode, "canary");
 });
 
 function feedFetch(ticker, link) {

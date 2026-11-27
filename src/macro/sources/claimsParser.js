@@ -1,7 +1,43 @@
-import { bounded,release,observation,number } from "./officialParsing.js";
+import { bounded,release,observation,number,rows,text } from "./officialParsing.js";
 import { easternTimestamp,monthNumber } from "../time.js";
-import { period,shiftReference } from "../period.js";
+import { buildReleaseId,period,shiftReference } from "../period.js";
+import { CLAIMS_SCHEDULE_URL } from "../sourceIndicators.js";
 export const CLAIMS_URL="https://www.dol.gov/ui/data.pdf";
+
+export function upcomingClaimsCalendar(html, latest, rawIndex) {
+  const schedule = bounded(html).match(/Publication Schedule:([\s\S]*?<\/table>)/i)?.[1];
+  if (!schedule || !/published each week on Thursday morning at 8:30am EST/i.test(text(schedule))) {
+    throw new Error("DOL publication rule changed");
+  }
+  const table = rows(schedule);
+  if (table.shift()?.join("|") !== "Release Date|Release Time") throw new Error("DOL exception table missing");
+  const days = 86400000;
+  const exceptions = new Map();
+  for (const [date,clock] of table) {
+    const match=/^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), [A-Za-z]+ \d{1,2}, 20\d{2}$/.exec(date);
+    if (!match || !/^\d{1,2}:\d{2} [AP]M E[SD]T$/.test(clock)) throw new Error("Unrecognized DOL holiday row");
+    const actual = easternTimestamp(date,clock);
+    const day = new Date(actual.slice(0,10));
+    if (new Intl.DateTimeFormat("en-US",{weekday:"long",timeZone:"UTC"}).format(day)!==match[1]) throw new Error("DOL holiday weekday mismatch");
+    // The weekly substitution belongs to the dated reporting week, whose regular release is Thursday.
+    const regular = day.getTime() + (4-(day.getUTCDay() || 7))*days;
+    if (exceptions.has(regular)) throw new Error("Duplicate DOL holiday row");
+    exceptions.set(regular,actual);
+  }
+  if (!exceptions.size) throw new Error("DOL exception coverage horizon unavailable");
+  // Use the last explicitly covered holiday week as the evidence boundary.
+  const last = Math.max(...exceptions.keys());
+  const formatter = new Intl.DateTimeFormat("en-US",{month:"long",day:"numeric",year:"numeric",timeZone:"UTC"});
+  const future = [];
+  for (let week = Date.parse(latest.reference_period) + 7*days; week + 5*days <= last; week += 7*days) {
+    const thursday=week+5*days;
+    const scheduled=exceptions.get(thursday) || easternTimestamp(formatter.format(thursday),"8:30 AM");
+    const key=new Date(week).toISOString().slice(0,10);
+    future.push({id:buildReleaseId("US","claims","week",key),release_group:"claims",period_kind:"week",reference_period:key,week_convention:"ending_saturday",
+      scheduled_at:scheduled,calendar_source_url:CLAIMS_SCHEDULE_URL,raw_fetch_index:rawIndex});
+  }
+  return future;
+}
 function week(text,published){
   const m=text.match(/^([A-Za-z]+) (\d{1,2})$/);if(!m)throw new TypeError("Invalid claims week");
   const year=Number(published.slice(0,4));

@@ -2,7 +2,8 @@ export const LANDING_VIEWS = ["overview", "news", "disclosures", "directory"];
 
 export function landingState(search) {
   const params = new URLSearchParams(search);
-  const market = params.get("market")?.toUpperCase() === "TPEX" ? "TPEX" : "TWSE";
+  const requestedMarket = params.get("market")?.toUpperCase();
+  const market = ["TWSE","TPEX","NASDAQ","NYSE"].includes(requestedMarket) ? requestedMarket : "TWSE";
   const query = (params.get("q") || "").trim().slice(0, 200);
   const requested = params.get("view");
   const view = LANDING_VIEWS.includes(requested) ? requested : query ? "directory" : "overview";

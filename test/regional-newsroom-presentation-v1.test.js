@@ -51,7 +51,7 @@ test("首頁以 backend brief 同時驅動 Hero、Live Desk 與可見 coverage g
   assert.match(index, /id="brief-lens-options"/);
   assert.match(index, /name="presentation" value="east_asia"/);
   assert.match(index, /id="brief-lens-status"[^>]*aria-live="polite"/);
-  assert.match(newsroom, /buildBriefPath\(state\.presentation\)/);
+  assert.match(newsroom, /buildBriefPath\(scope\)/);
   assert.match(newsroom, /const highlights = briefHighlights\(state\.briefEnvelope\)/);
   assert.doesNotMatch(newsroom, /\|\| highlight \|\| events\[0\]/);
   assert.match(css, /\.brief-lens__options input:focus-visible \+ span/);

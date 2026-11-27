@@ -1,7 +1,9 @@
 import { clamp, stableId, summarize } from "./core/utils.js";
 import { primaryDomain as choosePrimaryDomain } from "./atlasClassification.js";
+import { documentNewsTime } from "./documents/time.js";
 import {
   deriveRegionalRelevance,
+  isCompanyDisclosure,
   promotionAllowsEventCreation,
   promotionAllowsEvidenceAttachment,
   promotionAllowsEvidenceSupport
@@ -63,8 +65,10 @@ export function deriveEventForStory(store, storyId, now = new Date().toISOString
   const eventType = representative.event_type_candidate || inferEventType(representative, primaryDomain);
   const severity = triggers.map(deriveSeverity).sort((left, right) => SEVERITY_ORDER[right] - SEVERITY_ORDER[left])[0] || "low";
   const confidence = confidenceScore(supportingDocuments, independentKeys.size, hasOfficial);
-  const firstSeen = minTimestamp(triggers.map((document) => document.observed_at || document.published_at || document.fetched_at)) || now;
-  const lastUpdated = maxTimestamp(documents.map((document) => document.observed_at || document.published_at || document.fetched_at)) || now;
+  // Use the shared Story update clock. Event occurrence may legitimately be in
+  // the future; neither that fact time nor a repeated fetch is a news update.
+  const firstSeen = minTimestamp(triggers.map(documentNewsTime)) || now;
+  const lastUpdated = maxTimestamp(documents.map(documentNewsTime)) || now;
   const canonicalStoryEntities = store.getStoryEntities?.(storyId) || [];
   const legacyEntities = extractLegacyNonCompanyEntities(triggers);
   const entities = mergeEventEntities(canonicalStoryEntities, legacyEntities);
@@ -89,7 +93,8 @@ export function deriveEventForStory(store, storyId, now = new Date().toISOString
     verification_status: verification,
     event_severity: severity,
     confidence,
-    occurred_at: representative.observed_at || representative.published_at || firstSeen,
+    occurred_at: (isCompanyDisclosure(representative) && representative.raw_metadata?.fact_date)
+      || representative.observed_at || representative.published_at || firstSeen,
     first_seen_at: firstSeen,
     last_updated_at: lastUpdated,
     geo_scope: location?.geometry_type === "point" ? "local" : location?.country_code ? "country" : "global",

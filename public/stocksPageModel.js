@@ -38,7 +38,7 @@ export function primaryListing(snapshot, exchange, symbol) {
   ) || (snapshot?.relations || []).find((relation) => relation.relation_type === "listed_as") || null;
 }
 
-export const COMPANY_TABS = ["news", "events", "evidence", "company"];
+export const COMPANY_TABS = ["news", "disclosures", "events", "evidence", "company"];
 
 export function stockTab(search) {
   const value = new URLSearchParams(search).get("tab");

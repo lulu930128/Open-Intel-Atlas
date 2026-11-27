@@ -14,12 +14,16 @@ export function parseEmployment(html){
   function add(id,value,column,ref=key,extra={}){const n=number(value);if(n===null){warnings.push(`missing_value:US_${id}:${ref}`);return;}observations.push(observation(id,ref,n,URL,column,0,extra));}
   const nfp=body.match(/Total nonfarm payroll employment (increased|decreased|rose|fell|declined) by ([\d,]+) in ([A-Za-z]+)/i);
   if(nfp&&monthNumber(nfp[3])===Number(key.slice(5)))add("NFP_CHANGE",String(number(nfp[2])*(/decreased|fell|declined/i.test(nfp[1])?-1:1)),"nonfarm payroll change",key,{preliminary:true});
-  else if(/Total nonfarm payroll employment (?:was |remained )?unchanged in /i.test(body))add("NFP_CHANGE","0","nonfarm payroll unchanged",key,{preliminary:true});
-  else warnings.push("missing_value:US_NFP_CHANGE");
-  add("UNEMPLOYMENT_RATE",body.match(/(?:The |the )?unemployment rate (?:was |remained )?(?:unchanged|changed little|held steady|edged up|edged down|rose|fell|increased|decreased|declined)(?: at| to)? (\d+(?:\.\d+)?) percent/i)?.[1],"household unemployment rate");
-  add("PARTICIPATION_RATE",body.match(/labor force participation rate [^.]*?(?:at|to) (\d+(?:\.\d+)?) percent/i)?.[1],"labor force participation rate");
-  const earnings=body.match(/average hourly earnings for all employees on private nonfarm payrolls (rose|increased|fell|decreased|declined) by [\d.]+ cents, or (\d+(?:\.\d+)?) percent, to \$(\d+(?:\.\d+)?)[.] Over the year, average hourly earnings have (increased|decreased) by (\d+(?:\.\d+)?) percent/i);
-  if(earnings){add("AHE_MOM",String(Number(earnings[2])*(/fell|decreased|declined/i.test(earnings[1])?-1:1)),"average hourly earnings monthly percent",key,{preliminary:true});add("AHE_LEVEL",earnings[3],"average hourly earnings dollars per hour",key,{preliminary:true});add("AHE_YOY",String(Number(earnings[5])*(earnings[4]==="decreased"?-1:1)),"average hourly earnings annual percent",key,{preliminary:true});}
+  else {
+    const little=body.match(/Total nonfarm payroll employment changed little in ([A-Za-z]+) \(([+-][\d,]+)\)/i);
+    if(little && monthNumber(little[1])===Number(key.slice(5)))add("NFP_CHANGE",little[2],"nonfarm payroll change",key,{preliminary:true});
+    else if(/Total nonfarm payroll employment (?:was |remained )?unchanged in [A-Za-z]+[.,]/i.test(body))add("NFP_CHANGE","0","nonfarm payroll unchanged",key,{preliminary:true});
+    else warnings.push("missing_value:US_NFP_CHANGE");
+  }
+  add("UNEMPLOYMENT_RATE",body.match(/(?:The |the )?unemployment rate (?:was |remained )?(?:unchanged|changed little|held steady|edged up|edged down|rose|fell|increased|decreased|declined)(?: at| to)? (\d+(?:\.\d+)?) percent/i)?.[1] ?? body.match(/Both nonfarm payroll employment \([+-][\d,]+\) and the unemployment rate \((\d+(?:\.\d+)?) percent\) changed little in /i)?.[1],"household unemployment rate");
+  add("PARTICIPATION_RATE",body.match(/labor force participation rate,?\s+(?:[^.]*?\s+)?(?:at|to) (\d+(?:\.\d+)?) percent/i)?.[1],"labor force participation rate");
+  const earnings=body.match(/average hourly earnings for all employees on private nonfarm payrolls (rose|increased|fell|decreased|declined|edged up|edged down) by [\d.]+ cents, or (\d+(?:\.\d+)?) percent, to \$(\d+(?:\.\d+)?)[.] Over the (?:past 12 months|year), average hourly earnings have (increased|decreased) by (\d+(?:\.\d+)?) percent/i);
+  if(earnings){add("AHE_MOM",String(Number(earnings[2])*(/fell|decreased|declined|edged down/i.test(earnings[1])?-1:1)),"average hourly earnings monthly percent",key,{preliminary:true});add("AHE_LEVEL",earnings[3],"average hourly earnings dollars per hour",key,{preliminary:true});add("AHE_YOY",String(Number(earnings[5])*(earnings[4]==="decreased"?-1:1)),"average hourly earnings annual percent",key,{preliminary:true});}
   else warnings.push("missing_earnings_paragraph");
   add("AVERAGE_WEEKLY_HOURS",body.match(/average workweek for all employees on private nonfarm payrolls .{0,120}?(?:to|at) (\d+(?:\.\d+)?) hours/i)?.[1],"average weekly hours",key,{preliminary:true});
   for(const m of body.matchAll(/(?:change in total nonfarm payroll employment|change) for ([A-Za-z]+) was revised (?:up|down) by [\d,]+, from [+-]?[\d,]+ to ([+-]?[\d,]+)/gi)){

@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   appendUniqueEvents,
+  buildCompanyNewsPath,
   buildDomainEventsPath,
   domainAvailability,
   selectDomain
@@ -56,6 +57,16 @@ test("domain event query 使用 bounded v1 cursor", () => {
   assert.throws(() => buildDomainEventsPath("not valid"), /canonical domain id/);
 });
 
+test("company news query 使用固定台灣市場與 bounded limit", () => {
+  const path = buildCompanyNewsPath({ markets: ["TPEX", "TWSE", "TWSE", "NYSE"], cursor: "next page", limit: 999 });
+  const url = new URL(path, "http://atlas.test");
+  assert.equal(url.pathname, "/api/v1/company-news");
+  assert.deepEqual(url.searchParams.getAll("market"), ["TPEX", "TWSE"]);
+  assert.equal(url.searchParams.get("cursor"), "next page");
+  assert.equal(url.searchParams.get("limit"), "50");
+  assert.throws(() => buildCompanyNewsPath({ markets: ["NYSE"] }), /supported company news market/);
+});
+
 test("domain pagination 會去重並遵守 client cap", () => {
   const current = [{ id: "event-1" }, { id: "event-2" }];
   const incoming = [{ id: "event-2" }, { id: "event-3" }, { title: "missing id" }];
@@ -91,7 +102,11 @@ test("首頁摘要與共用 domain 子頁使用分層導覽", () => {
 
   assert.match(domainHtml, /src="\/domain\.js"/);
   assert.match(domainHtml, /id="domain-load-more"/);
+  assert.match(domainHtml, /id="company-news-section"/);
+  assert.match(domainHtml, /COMPANY NEWS \/ BEST EFFORT/);
   assert.match(domainClient, /buildDomainEventsPath/);
+  assert.match(domainClient, /buildCompanyNewsPath/);
+  assert.match(domainClient, /source_attribution/);
   assert.match(newsroom, /import \{ verificationLabel \} from "\.\/verificationLabels\.js"/);
   assert.match(domainClient, /import \{ verificationLabel \} from "\.\/verificationLabels\.js"/);
   assert.doesNotMatch(newsroom, /const VERIFICATION_LABELS/);

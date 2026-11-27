@@ -86,6 +86,13 @@ test("Company REST and MCP share one snapshot capability", async (t) => {
   runtime.store.saveDocumentPromotionDecision(document.id, { ...document.promotion_decision, status: "promoted", eligible: true, version: "1.0.0" });
   const storyId = runtime.store.db.prepare("SELECT story_id FROM story_documents WHERE document_id = ?").get(document.id).story_id;
   const oldEvent = rebuildEventForStory(runtime.store, storyId, now);
+  const eventParams = { exchange: "TWSE", symbol: "2330", limit: 1 };
+  const stockEvents = await json(`${baseUrl}/api/v1/events?exchange=TWSE&symbol=2330&profile=latest_events_v1&limit=1`);
+  assert.deepEqual(stockEvents.data.map(event => event.id), [oldEvent.id]);
+  assert.equal(stockEvents.query.stock.security_id, "security:twse:2330");
+  assert.deepEqual((await mcpRequest(baseUrl, "atlas.latest", eventParams)).result.structuredContent.data, stockEvents.data);
+  assert.equal((await fetch(`${baseUrl}/api/v1/events?symbol=2330`)).status, 400);
+  assert.equal((await fetch(`${baseUrl}/api/v1/events?exchange=TPEX&symbol=2330`)).status, 404);
   const evidenceCount = runtime.store.db.prepare("SELECT COUNT(*) count FROM event_evidence").get().count;
   const result = applyClassificationConvergence(runtime.store, { evaluatedAt: now });
   assert.equal(result.held_events, 1);

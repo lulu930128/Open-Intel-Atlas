@@ -16,7 +16,7 @@ export function buildDomainEventsPath(domainId, options = {}) {
   const domain = cleanText(domainId);
   if (!/^[a-z][a-z0-9_-]{1,63}$/.test(domain)) throw new Error("A canonical domain id is required");
   const limit = clampInteger(options.limit, 1, 200, DOMAIN_PAGE_LIMIT);
-  return buildEventsPath({ domain, limit, cursor: options.cursor, presentation: options.presentation });
+  return buildEventsPath({ ...options, domain, limit });
 }
 
 export function buildCompanyNewsPath(options = {}) {

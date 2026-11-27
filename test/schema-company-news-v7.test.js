@@ -11,12 +11,12 @@ import { openAtlasStore } from "../src/atlasStore.js";
 
 test("schema v7 creates target scheduling and document observation ledgers", () => {
   withStore((store) => {
-    assert.equal(SCHEMA_VERSION, 11);
+    assert.equal(SCHEMA_VERSION, 13);
     const tables = new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
     for (const table of ["source_targets", "source_target_runs", "document_observations"]) {
       assert.ok(tables.has(table), `${table} should exist`);
     }
-    assert.equal(store.db.prepare("SELECT MAX(version) version FROM schema_migrations").get().version, 11);
+    assert.equal(store.db.prepare("SELECT MAX(version) version FROM schema_migrations").get().version, 13);
   });
 });
 

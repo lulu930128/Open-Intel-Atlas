@@ -33,6 +33,13 @@ export function validateFomcArtifact(html,item,meeting){
   const body=text(bounded(html));officialUrl(item.source_url,host);
   if(!item.source_url.includes(meeting.reference_period.replaceAll("-","")))throw new TypeError("Artifact meeting mismatch");
   const labels={minutes:/Minutes of the Federal Open Market Committee/i,sep:/Projection Materials|Summary of Economic Projections/i,press_conference:/Press Conference/i};
+  if(item.artifact_type==="press_conference" && /\/fomcpresconf\d{8}\.htm$/.test(item.source_url)) {
+    const heading=text(html.match(/<h3[^>]*>([^<]*FOMC Meeting)<\/h3>/i)?.[1] || "");
+    const date=new Date(meeting.reference_period+"T12:00:00Z");
+    const month=date.toLocaleDateString("en-US",{month:"long",timeZone:"UTC"});
+    if(heading.startsWith(month+" ") && heading.endsWith(date.getUTCDate()+", "+date.getUTCFullYear()+" FOMC Meeting")
+        && /<video\b[^>]*data-video-id="\d+"/i.test(html.replace(/<!--[\s\S]*?-->/g,""))) return;
+  }
   if(!labels[item.artifact_type]?.test(body))throw new TypeError("Unknown FOMC artifact content");
 }
 export function parseFomc(statementHtml,noteHtml,meeting){

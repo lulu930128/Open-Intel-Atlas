@@ -21,13 +21,27 @@ export function macroNextDue(store, group, now, normalNextDue) {
   return new Date(next).toISOString();
 }
 
+export function pendingWatchReleases(store, group, now) {
+  const policy = watchPolicy(store, group);
+  const time = Date.parse(now);
+  const releases = store.listMacroReleases({
+    from: new Date(time - policy.after_ms).toISOString(),
+    to: new Date(time + policy.before_ms + 1).toISOString(),
+    group, limit: -1
+  });
+  return releases.filter(release => {
+    const scheduled = Date.parse(release.scheduled_at);
+    return Number.isFinite(scheduled) && time <= scheduled + policy.after_ms
+      && releaseCoverage(release, store.getMacroReleaseObservations(release.id)).status !== "complete";
+  });
+}
+
 export function wakeMacroSchedules(store, registry, now) {
   for (const source of registry.enabled.filter((s) => s.macroGroup)) {
     const state = store.getScheduleState(source.id);
     if(state) {
-      const policy=watchPolicy(store,source.macroGroup),time=Date.parse(now);
-      for(const release of store.listMacroReleases({from:new Date(time-policy.after_ms).toISOString(),to:new Date(time+policy.before_ms+1).toISOString(),group:source.macroGroup,limit:100})) {
-        if(!release.scheduled_at||releaseCoverage(release,store.getMacroReleaseObservations(release.id)).status==="complete")continue;
+      const policy=watchPolicy(store,source.macroGroup);
+      for(const release of pendingWatchReleases(store,source.macroGroup,now)) {
         if(store.db.prepare("SELECT 1 FROM macro_watch_windows WHERE release_id=? AND scheduled_at=?").get(release.id,release.scheduled_at))continue;
         const health=store.listSources().find(s=>s.id===source.id)?.health||{};
         store.db.prepare("INSERT OR IGNORE INTO macro_watch_windows(release_id,scheduled_at,source_id,watch_started_at,health_before_json,schedule_before_json) VALUES(?,?,?,?,?,?)")

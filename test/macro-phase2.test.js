@@ -42,5 +42,5 @@ test("BEA collector preserves lineage and failure facts; REST/MCP reads match wi
 });
 test("Macro presentation retains zero and missing, escapes text and rejects unsafe links",()=>{
   assert.equal(valueLabel(0,"percent"),"0%");assert.equal(valueLabel(null,"percent"),"未取得");assert.equal(valueLabel(NaN,"percent"),"未取得");assert.equal(sourceLink("javascript:alert(1)"),"未提供");assert.equal(escapeHtml("<script>"),"&lt;script&gt;");
-  const index=readFileSync(new URL("../public/index.html",import.meta.url),"utf8");assert.match(index,/data-open-status>資料說明<\/button><a href="\/macro.html">總體數據/);
+  const index=readFileSync(new URL("../public/index.html",import.meta.url),"utf8");assert.match(index,/<a[^>]*href="\/macro\.html"[^>]*>[^<]+<\/a>/);
 });

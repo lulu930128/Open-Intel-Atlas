@@ -264,7 +264,7 @@ function materialDocument(source, row, exchange, fetchedAt) {
   const companyName = text(tpex ? row.CompanyName : row["公司名稱"]);
   const title = text(row["主旨 "] ?? row["主旨"]);
   if (!companyCode || !title) return null;
-  const observedAt = parseRocTimestamp(row["發言日期"] || row.Date || row["事實發生日"], row["發言時間"]);
+  const statementAt = parseRocTimestamp(row["發言日期"] || row.Date, row["發言時間"]);
   const factDate = parseRocTimestamp(row["事實發生日"]);
   const externalId = `${companyCode}:${row["發言日期"] || row.Date || ""}:${row["發言時間"] || ""}:${title}`;
   return createIntelDocument(source, {
@@ -272,8 +272,8 @@ function materialDocument(source, row, exchange, fetchedAt) {
     canonicalUrl: disclosureUrl(source.homepage, companyCode, row["發言日期"] || row.Date, row["發言時間"]),
     title: companyName ? `${companyName} (${companyCode})：${title}` : title,
     summary: row["說明"],
-    publishedAt: observedAt,
-    observedAt: factDate || observedAt,
+    publishedAt: statementAt,
+    observedAt: statementAt,
     fetchedAt,
     publisher: companyName || `${exchange} company`,
     publisherKey: `${exchange.toLowerCase()}-company:${companyCode}`,
@@ -296,7 +296,7 @@ function materialDocument(source, row, exchange, fetchedAt) {
       }],
       clause: row["符合條款"] || null,
       fact_date: factDate,
-      statement_date: observedAt
+      statement_date: statementAt
     }
   }, fetchedAt);
 }

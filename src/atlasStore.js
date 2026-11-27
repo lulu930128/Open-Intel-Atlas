@@ -1,32 +1,41 @@
 import { randomUUID } from "node:crypto";
+import { createRawArchive } from "./rawArchive.js";
 import { saveMacroBatch, listMacroReleases, releaseObservations, createMacroReader } from "./macro/store.js";
 import { MACRO_GROUP_METADATA, MACRO_INDICATORS } from "./macro/indicators.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { boundedJson, parseJson, redactUrl, stableId } from "./core/utils.js";
-import { initializeAtlasSchema, SCHEMA_VERSION } from "./atlasSchema.js";
+import { macroChangeRow } from "./macro/changeJournal.js";
+import { initializeAtlasSchema } from "./atlasSchema.js";
 import { publicSourceDefinition } from "./atlasSourceRegistry.js";
 import { applyEffectiveMediaPolicy, selectRepresentativeMedia } from "./documents/media.js";
-import { evaluateDocumentPromotion } from "./atlasPromotion.js";
+import { evaluateDocumentPromotion, countriesForRegions, projectEventGeography, directImpactEvidenceForRegion } from "./atlasPromotion.js";
 import { withDocumentClassification } from "./atlasClassification.js";
 import { isRetractableNewsHint, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
+import { documentNewsTime, DOCUMENT_NEWS_TIME_SQL } from "./documents/time.js";
 
-const REGIONAL_RELEVANCE_CODES = new Set(["TW", "JP", "EAST_ASIA"]);
+const REGIONAL_RELEVANCE_CODES = new Set(["TW", "JP", "US", "EAST_ASIA"]);
 
 export function openAtlasStore(dbPath, { readOnly = false, macroCatalog = null } = {}) {
   if (!readOnly) mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath, { readOnly });
   if (!readOnly) initializeAtlasSchema(db);
   const store = new AtlasStore(db, dbPath);
+  if (!readOnly) store.rawArchive = createRawArchive(db);
   store.macroCatalog = macroCatalog || { groups: MACRO_GROUP_METADATA, indicators: MACRO_INDICATORS };
   return store;
 }
 
 class AtlasStore {
   constructor(db, dbPath) {
+    db.function("atlas_direct_impact_evidence", { deterministic: true }, (region, score, reasons, evidence) =>
+      JSON.stringify(directImpactEvidenceForRegion({ region_code: region, score,
+        reason_codes: parseJson(reasons, null), evidence: parseJson(evidence, null) })));
     this.db = db;
     this.dbPath = dbPath;
+    this.rawFetchTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_fetch_records'").get()
+      ? "raw_fetch_records" : "raw_fetches";
     this.transactionDepth = 0;
     this.macro = createMacroReader(db);
   }
@@ -302,6 +311,10 @@ class AtlasStore {
         next_due_at = CASE
           WHEN excluded.enabled = 0 THEN NULL
           WHEN source_targets.enabled = 0 THEN excluded.next_due_at
+          WHEN ? AND (source_targets.last_attempt_at IS NULL OR
+              julianday(source_targets.last_attempt_at) + excluded.cadence_ms / 86400000.0 <= julianday(excluded.updated_at))
+            AND (source_targets.backoff_until IS NULL OR source_targets.backoff_until <= excluded.updated_at)
+            THEN min(coalesce(source_targets.next_due_at,excluded.next_due_at),excluded.next_due_at)
           ELSE source_targets.next_due_at
         END,
         policy_json = excluded.policy_json,
@@ -311,6 +324,8 @@ class AtlasStore {
     this.transaction(() => {
       for (const [index, candidate] of candidates.entries()) {
         const isEnabled = source.enabled && enabledIds.has(candidate.id);
+        const priority = options.priorityIds?.indexOf(candidate.id) ?? -1;
+        const cadence = Math.max(60_000, Number(options.cadenceMs || source.cadenceMs));
         if (isEnabled) enabled += 1;
         statement.run(
           candidate.id,
@@ -323,19 +338,20 @@ class AtlasStore {
           candidate.identifier.value,
           candidate.request_key,
           isEnabled ? 1 : 0,
-          1000 + index,
-          Math.max(60_000, Number(options.cadenceMs || source.cadenceMs)),
+          priority >= 0 ? 100 + priority : options.fullMaster ? 1000 : 1000 + index,
+          cadence,
           isEnabled ? now : null,
           boundedJson({
             target_origin: "canonical_master",
-            selection_reason: "bounded_daily_rotation",
+            selection_reason: priority >= 0 ? "configured_priority" : options.fullMaster ? "complete_master" : "bounded_daily_rotation",
             usage_context: "personal_noncommercial",
             query_scope: `${candidate.identifier.authority}:${candidate.identifier.value}`,
             master_snapshot_id: candidate.snapshot_id,
             master_snapshot_ids: options.snapshotIds || {}
           }, 8000),
           now,
-          now
+          now,
+          options.fullMaster ? 1 : 0
         );
       }
       const existing = this.db.prepare(`
@@ -411,7 +427,21 @@ class AtlasStore {
     });
   }
 
+  settleInterruptedTargetRuns() {
+    // The parent receipt is authoritative. A historical interruption provides no
+    // evidence of a completed target fetch and must leave its retry due.
+    return this.db.prepare(`
+      UPDATE source_target_runs AS child SET status = 'failed',
+        finished_at = parent.finished_at, error_type = 'ProcessInterrupted', error_message = parent.error_message
+      FROM source_runs AS parent
+      WHERE child.source_run_id = parent.id AND child.status = 'running'
+        AND parent.status = 'failed' AND parent.error_type = 'ProcessInterrupted'
+        AND parent.finished_at IS NOT NULL
+    `).run().changes;
+  }
+
   initializeScheduleState(sources, options = {}) {
+    this.settleInterruptedTargetRuns();
     const now = options.now || new Date().toISOString();
     const collectOnStart = options.collectOnStart !== false;
     const selectState = this.db.prepare("SELECT * FROM source_schedule_state WHERE source_id = ?");
@@ -481,7 +511,7 @@ class AtlasStore {
           AND (ss.lease_expires_at IS NULL OR ss.lease_expires_at <= ?)
         ORDER BY ss.next_due_at, ss.source_id LIMIT ?
       `)
-      .all(now, now, Math.max(1, Math.min(100, Number(limit) || 20)))
+      .all(now, now, Math.max(1, Number(limit) || 20))
       .map(scheduleRow);
   }
 
@@ -557,14 +587,15 @@ class AtlasStore {
     return result.changes > 0;
   }
 
-  recoverExpiredSchedules(now = new Date().toISOString()) {
+  recoverExpiredSchedules(now = new Date().toISOString(), liveOwner = null, activeSources = []) {
     const expired = this.db
       .prepare(`
         SELECT ss.source_id, ss.lease_owner, ss.consecutive_failures, s.cadence_ms
         FROM source_schedule_state ss JOIN sources s ON s.id = ss.source_id
         WHERE ss.lease_owner IS NOT NULL AND ss.lease_expires_at <= ?
       `)
-      .all(now);
+      .all(now)
+      .filter(entry => entry.lease_owner !== liveOwner || !activeSources.includes(entry.source_id));
     if (expired.length === 0) return [];
 
     this.transaction(() => {
@@ -585,6 +616,7 @@ class AtlasStore {
         failRun.run(now, entry.source_id, entry.lease_owner);
         release.run(failures, nextDueAt, nextDueAt, now, entry.source_id, entry.lease_owner);
       }
+      this.settleInterruptedTargetRuns();
     });
     return expired.map((entry) => entry.source_id);
   }
@@ -598,13 +630,13 @@ class AtlasStore {
       .run(now, owner).changes;
   }
 
-  getHttpValidator(sourceId, requestUrl) {
+  getHttpValidator(sourceId, requestUrl, successfulOnly = false) {
     const row = this.db
       .prepare(`
         SELECT rf.etag, rf.last_modified FROM raw_fetches rf
-        JOIN source_runs sr ON sr.id = rf.source_run_id
+        CROSS JOIN source_runs sr ON sr.id = rf.source_run_id
         WHERE rf.source_id = ? AND rf.request_url = ?
-          AND sr.status IN ('success', 'partial')
+          AND ${successfulOnly ? "sr.status = 'success'" : "sr.status IN ('success', 'partial')"}
           AND (rf.etag IS NOT NULL OR rf.last_modified IS NOT NULL)
         ORDER BY rf.fetched_at DESC LIMIT 1
       `)
@@ -678,30 +710,34 @@ class AtlasStore {
 
   saveRawFetches(runId, sourceId, fetches, fetchedAt = new Date().toISOString()) {
     const statement = this.db.prepare(`
-      INSERT OR REPLACE INTO raw_fetches (
+      INSERT INTO raw_fetch_records (
         id, source_run_id, source_id, fetched_at, request_url, http_status,
-        content_type, etag, last_modified, content_hash, payload_text, payload_truncated
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        content_type, etag, last_modified, content_hash, payload_digest, payload_truncated
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
     `);
     const ids = [];
-    for (const fetch of fetches || []) {
-      statement.run(
-        fetch.id,
-        runId,
-        sourceId,
-        fetchedAt,
-        fetch.request_url,
-        fetch.http_status,
-        fetch.content_type,
-        fetch.etag,
-        fetch.last_modified,
-        fetch.content_hash,
-        fetch.payload_text,
-        fetch.payload_truncated
-      );
-      ids.push(fetch.id);
-    }
-    return ids;
+    return this.transaction(() => {
+      for (const fetch of fetches || []) {
+        const existing = this.db.prepare("SELECT source_run_id FROM raw_fetch_records WHERE id=?").get(fetch.id);
+        const id = existing && existing.source_run_id !== runId ? stableId("raw", `${fetch.id}|${runId}`) : fetch.id;
+        statement.run(
+          id,
+          runId,
+          sourceId,
+          fetchedAt,
+          fetch.request_url,
+          fetch.http_status,
+          fetch.content_type,
+          fetch.etag,
+          fetch.last_modified,
+          fetch.content_hash,
+          this.rawArchive.intern(fetch.payload_text == null ? null : Buffer.from(fetch.payload_text, "utf8")),
+          fetch.payload_truncated
+        );
+        ids.push(id);
+      }
+      return ids;
+    });
   }
 
   ingestEntityMaster({ entities = [], relations = [], sourceId, sourceRunId, rawFetchIds = [], completeness = {}, warnings = [] }, now) {
@@ -881,12 +917,12 @@ class AtlasStore {
     });
   }
 
-  beginEntityResolutionRun(documentId, now = new Date().toISOString()) {
+  beginEntityResolutionRun(documentId, now = new Date().toISOString(), version = "1.0.0") {
     const id = `resolution:${randomUUID()}`;
     this.db.prepare(`
       INSERT INTO entity_resolution_runs (id, method, version, input_scope, started_at)
-      VALUES (?, 'structured-identifier-then-exact-name', '1.0.0', ?, ?)
-    `).run(id, `document:${documentId}`, now);
+      VALUES (?, 'structured-identifier-then-exact-name', ?, ?, ?)
+    `).run(id, version, `document:${documentId}`, now);
     return id;
   }
 
@@ -1309,7 +1345,8 @@ class AtlasStore {
           representative_document_id, created_at, updated_at
         ) VALUES (?, ?, 'emerging', ?, ?, 0, 0, ?, ?, ?, ?, ?)
       `)
-      .run(id, document.title, document.observed_at || now, document.observed_at || now, method, version, document.id, now, now);
+      .run(id, document.title, documentNewsTime(document) || now, documentNewsTime(document) || now,
+        method, version, document.id, now, now);
     return id;
   }
 
@@ -1330,8 +1367,8 @@ class AtlasStore {
       .prepare(`
         SELECT COUNT(*) AS document_count,
                COUNT(DISTINCT d.publisher_key) AS independent_source_count,
-               MIN(COALESCE(d.observed_at, d.published_at, d.fetched_at)) AS first_seen_at,
-               MAX(COALESCE(d.observed_at, d.published_at, d.fetched_at)) AS last_seen_at
+               MIN(${DOCUMENT_NEWS_TIME_SQL}) AS first_seen_at,
+               MAX(${DOCUMENT_NEWS_TIME_SQL}) AS last_seen_at
         FROM story_documents sd JOIN documents d ON d.id = sd.document_id
         WHERE sd.story_id = ?
       `)
@@ -1663,7 +1700,16 @@ class AtlasStore {
     const clauses = ["1 = 1"];
     const values = [];
     const regions = Array.isArray(filters.relevance_regions) ? filters.relevance_regions : [];
-    if (regions.length) {
+    let matchingEvents;
+    const eventScoped = (filters.domain && filters.domain_match === "primary") || (regions.length && filters.region_match === "direct")
+      || ["country", "entity", "event_type", "severity", "lifecycle", "verification"].some(key => filters[key]);
+    if (eventScoped) {
+      const eventClauses = ["es.story_id = s.id", "e.publication_status = 'published'"];
+      appendEventFilters(eventClauses, values, filters, regions);
+      matchingEvents = { where: eventClauses.join(" AND "), values: [...values] };
+      clauses.push(`EXISTS (SELECT 1 FROM event_stories es JOIN events e ON e.id = es.event_id
+        WHERE ${eventClauses.join(" AND ")})`);
+    } else if (regions.length) {
       clauses.push(`EXISTS (SELECT 1 FROM event_stories es
         JOIN event_regional_relevance rr ON rr.event_id = es.event_id
         WHERE es.story_id = s.id AND rr.score > 0
@@ -1672,7 +1718,8 @@ class AtlasStore {
       values.push(...regions);
       if (filters.domain) values.push(filters.domain);
     }
-    if (filters.domain) {
+    // Preserve legacy Document/Story classification when no Event scope is requested.
+    if (filters.domain && !eventScoped) {
       clauses.push("EXISTS (SELECT 1 FROM story_documents sd2 JOIN document_domains dd ON dd.document_id = sd2.document_id WHERE sd2.story_id = s.id AND dd.domain = ?)");
       values.push(filters.domain);
     }
@@ -1708,7 +1755,26 @@ class AtlasStore {
       `)
       .all(...values, limit + 1);
     const mediaByStory = this.representativeMediaForStories(rows.slice(0, limit).map((row) => row.id));
-    return page(rows, limit, (row) => storyRow(row, mediaByStory.get(row.id) || null), "last_seen_at");
+    const eventContext = new Map();
+    return page(rows, limit, (row) => {
+      const story = storyRow(row, mediaByStory.get(row.id) || null);
+      if (matchingEvents) {
+        const matches = this.db.prepare(`SELECT e.id,e.primary_domain,
+          (SELECT json_group_array(json_object('region_code',rr.region_code,'score',rr.score,
+            'reason_codes',json(rr.reason_codes_json),'evidence',json(rr.evidence_json),
+            'method',rr.method,'version',rr.version,'evaluated_at',rr.evaluated_at))
+            FROM event_regional_relevance rr WHERE rr.event_id=e.id) AS regional_relevance_json
+          FROM stories s JOIN event_stories es ON es.story_id=s.id
+          JOIN events e ON e.id=es.event_id WHERE s.id=? AND ${matchingEvents.where}
+          ORDER BY e.last_updated_at DESC,e.id DESC LIMIT 21`).all(row.id, ...matchingEvents.values);
+        story.event_matches = { truncated: matches.length > 20, items: matches.slice(0,20).map(event => {
+          if (!eventContext.has(event.id)) eventContext.set(event.id, { id: event.id, primary_domain: event.primary_domain,
+            ...this.eventRegionalContext(event.id, parseJson(event.regional_relevance_json, [])) });
+          return eventContext.get(event.id);
+        }) };
+      }
+      return story;
+    }, "last_seen_at");
   }
 
   getStory(storyId) {
@@ -1750,11 +1816,11 @@ class AtlasStore {
       clauses.push("change_type = ?");
       values.push(filters.change_type);
     }
-    const bounds = this.db.prepare("SELECT MIN(sequence) AS min_sequence, MAX(sequence) AS head_sequence FROM story_updates").get();
+    const bounds = this.db.prepare("SELECT (SELECT MIN(sequence) FROM atlas_change_sequence) AS min_sequence, (SELECT MAX(sequence) FROM atlas_change_sequence) AS head_sequence").get();
     const headSequence = Number(bounds.head_sequence || 0);
     const rows = this.db
       .prepare(`
-        SELECT * FROM story_updates
+        SELECT * FROM atlas_change_sequence
         WHERE ${clauses.join(" AND ")}
         ORDER BY sequence ASC
         LIMIT ?
@@ -1764,7 +1830,9 @@ class AtlasStore {
     const selected = rows.slice(0, limit);
     const nextSequence = hasMore ? Number(selected.at(-1)?.sequence || afterSequence) : headSequence;
     return {
-      items: selected.map(storyUpdateRow),
+      items: selected.map(row => row.producer === "story_updates"
+        ? { ...storyUpdateRow(this.db.prepare("SELECT * FROM story_updates WHERE id=?").get(row.evidence_key)), sequence: row.sequence }
+        : macroChangeRow(this.db, row)),
       after_sequence: afterSequence,
       next_sequence: nextSequence,
       min_sequence: Number(bounds.min_sequence || 0),
@@ -1787,39 +1855,7 @@ class AtlasStore {
     const clauses = ["e.publication_status = 'published'"];
     const values = [];
     const relevanceRegions = Array.isArray(filters.relevance_regions) ? filters.relevance_regions : [];
-    if (filters.domain) {
-      clauses.push("EXISTS (SELECT 1 FROM event_domains ed WHERE ed.event_id = e.id AND ed.domain = ?)");
-      values.push(filters.domain);
-    }
-    for (const [field, column] of [
-      ["event_type", "e.event_type"],
-      ["severity", "e.event_severity"],
-      ["verification", "e.verification_status"],
-      ["lifecycle", "e.lifecycle"]
-    ]) {
-      if (filters[field]) {
-        clauses.push(`${column} = ?`);
-        values.push(filters[field]);
-      }
-    }
-    for (const [field, column] of [
-      ["exclude_lifecycles", "e.lifecycle"],
-      ["exclude_verifications", "e.verification_status"]
-    ]) {
-      const excluded = [...new Set((Array.isArray(filters[field]) ? filters[field] : []).filter(Boolean))];
-      if (excluded.length > 0) {
-        clauses.push(`${column} NOT IN (${excluded.map(() => "?").join(", ")})`);
-        values.push(...excluded);
-      }
-    }
-    if (filters.country) {
-      clauses.push("EXISTS (SELECT 1 FROM event_locations el2 WHERE el2.event_id = e.id AND el2.country_code = ?)");
-      values.push(filters.country.toUpperCase());
-    }
-    if (filters.entity) {
-      clauses.push("EXISTS (SELECT 1 FROM event_entities ee JOIN entities en ON en.id = ee.entity_id WHERE ee.event_id = e.id AND (en.id = ? OR en.canonical_name LIKE ?))");
-      values.push(filters.entity, `%${filters.entity}%`);
-    }
+    appendEventFilters(clauses, values, filters, relevanceRegions);
     if (filters.from) {
       clauses.push("e.last_updated_at >= ?");
       values.push(filters.from);
@@ -1832,20 +1868,11 @@ class AtlasStore {
       clauses.push("(e.title LIKE ? OR e.summary LIKE ?)");
       values.push(`%${filters.q}%`, `%${filters.q}%`);
     }
-    if (relevanceRegions.length > 0) {
-      clauses.push(`EXISTS (
-        SELECT 1 FROM event_regional_relevance rr_filter
-        WHERE rr_filter.event_id = e.id
-          AND rr_filter.region_code IN (${relevanceRegions.map(() => "?").join(", ")})
-          AND rr_filter.score > 0
-      )`);
-      values.push(...relevanceRegions);
-    }
     if (cursor) {
       clauses.push("(e.last_updated_at < ? OR (e.last_updated_at = ? AND e.id < ?))");
       values.push(cursor.time, cursor.time, cursor.id);
     }
-    const relevanceRanked = relevanceRegions.length > 0 && filters.order !== "latest";
+    const relevanceRanked = relevanceRegions.length > 0 && filters.order !== "latest" && filters.region_match !== "direct";
     const regionalOrder = relevanceRanked
       ? `(SELECT MAX(rr_order.score) FROM event_regional_relevance rr_order
           WHERE rr_order.event_id = e.id
@@ -2109,21 +2136,26 @@ class AtlasStore {
     ];
     const values = [documentType, capability];
     const marketPlaceholders = selectedMarkets.map(() => "?").join(", ");
-    clauses.push(documentType === "financial_release" ? `EXISTS (SELECT 1 FROM json_each(s.coverage_json, '$.markets') market WHERE upper(market.value) IN (${marketPlaceholders}))` : `EXISTS (
+    const exactMarket = `EXISTS (SELECT 1 FROM json_each(s.coverage_json, '$.markets') market WHERE upper(market.value) IN (${marketPlaceholders}))`;
+    const listedMarket = `EXISTS (
       SELECT 1
       FROM document_entity_mentions mention
       JOIN entities mentioned ON mentioned.id = mention.entity_id
       JOIN entity_relations relation ON relation.relation_type = 'listed_as' AND relation.status = 'active'
         AND ((mentioned.entity_type = 'company' AND relation.from_entity_id = mentioned.id)
           OR (mentioned.entity_type = 'security' AND relation.to_entity_id = mentioned.id))
-      JOIN entity_identifiers ticker ON ticker.entity_id = relation.to_entity_id
+      CROSS JOIN entity_identifiers ticker INDEXED BY idx_entity_identifiers_entity ON ticker.entity_id = relation.to_entity_id
         AND ticker.namespace = 'ticker' AND ticker.status = 'active'
       WHERE mention.document_id = d.id AND upper(ticker.scope) IN (${marketPlaceholders})
-    )`);
+    )`;
+    if (documentType === "financial_release") {
+      clauses.push(`((s.id != 'sec-current-filings' AND ${exactMarket}) OR (s.id = 'sec-current-filings' AND ${listedMarket}))`);
+      values.push(...selectedMarkets);
+    } else clauses.push(listedMarket);
     values.push(...selectedMarkets);
     if (filters.security_id && filters.company_id) {
-      clauses.push(`EXISTS (SELECT 1 FROM document_entity_mentions exact_mention
-        WHERE exact_mention.document_id = d.id AND exact_mention.entity_id IN (?, ?))`);
+      clauses.push(`d.id IN (SELECT exact_mention.document_id FROM document_entity_mentions exact_mention
+        WHERE exact_mention.entity_id IN (?, ?))`);
       values.push(filters.security_id, filters.company_id);
     }
     if (filters.before_time && filters.before_id) {
@@ -2158,19 +2190,84 @@ class AtlasStore {
     };
   }
 
-  getCompanyNewsCoverage(markets = ["TWSE", "TPEX"], now = new Date().toISOString()) {
+  getCompanyNewsCoverage(markets = ["TWSE", "TPEX"], now = new Date().toISOString(), stock = {}) {
     const selectedMarkets = [...new Set(markets.map(normalizeMarket).filter(Boolean))];
     const source = this.db.prepare("SELECT enabled, disabled_reason, coverage_json FROM sources WHERE id = 'yahoo-tw-stock-news'").get();
-    const targets = source ? this.listSourceTargets("yahoo-tw-stock-news").filter((target) => selectedMarkets.includes(normalizeMarket(target.identifier.scope))) : [];
+    const identityRows = this.db.prepare(`SELECT ticker.scope, ticker.normalized_value symbol,
+        MIN(relation.from_entity_id) company_id, MIN(ticker.entity_id) security_id,
+        COUNT(DISTINCT relation.from_entity_id) company_count, COUNT(DISTINCT ticker.entity_id) security_count
+      FROM entity_identifiers ticker JOIN entities security ON security.id = ticker.entity_id AND security.entity_type = 'security'
+      JOIN entity_relations relation ON relation.to_entity_id = security.id AND relation.relation_type = 'listed_as' AND relation.status = 'active'
+      WHERE ticker.namespace = 'ticker' AND ticker.status = 'active' AND upper(ticker.scope) IN ('TWSE', 'TPEX')
+      GROUP BY upper(ticker.scope), ticker.normalized_value`).all();
+    const identities = new Map(identityRows.filter(row => row.company_count === 1 && row.security_count === 1)
+      .map(row => [`${normalizeMarket(row.scope)}:${row.symbol}`, row]));
+    const targets = source ? this.listSourceTargets("yahoo-tw-stock-news").map(target => {
+      const identity = identities.get(`${normalizeMarket(target.identifier.scope)}:${target.identifier.value}`);
+      return { ...target, entity_id: identity?.company_id || null, security_id: identity?.security_id || null };
+    }).filter((target) => selectedMarkets.includes(normalizeMarket(target.identifier.scope))
+      && (!stock.company_id || target.entity_id === stock.company_id)
+      && (!stock.security_id || target.security_id === stock.security_id)) : [];
     const enabledTargets = targets.filter((target) => target.enabled);
-    const currentTargets = enabledTargets.filter((target) => {
+    const recentSuccessTargets = enabledTargets.filter((target) => {
       const success = Date.parse(target.last_success_at || "");
       return Number.isFinite(success) && Math.max(0, Date.parse(now) - success) <= Math.max(60_000, target.cadence_ms) * 2;
     });
+    const scopedTargetIds = stock.company_id || stock.security_id ? targets.map(target => target.id) : null;
+    const scopedEntities = scopedTargetIds && [...new Set(targets.flatMap(target => [target.entity_id, target.security_id]).filter(Boolean))];
+    const articleRows = this.db.prepare(`SELECT mention.entity_id, COUNT(DISTINCT d.id) article_count, MAX(d.published_at) published_at,
+        MAX(CASE WHEN d.published_at IS NOT NULL THEN MAX(0, (julianday(d.fetched_at) - julianday(d.published_at)) * 86400000) END) publication_to_fetch_delay_ms
+      FROM document_entity_mentions mention ${scopedEntities ? "CROSS JOIN" : "JOIN"} documents d ON d.id = mention.document_id
+      WHERE mention.method = 'content_identity_match'
+        ${scopedEntities ? `AND mention.entity_id IN (${scopedEntities.map(() => "?").join(",") || "NULL"})` : ""}
+        AND d.source_id = 'yahoo-tw-stock-news' AND d.document_type = 'news'
+        AND EXISTS (SELECT 1 FROM entity_relations relation WHERE relation.relation_type = 'listed_as' AND relation.status = 'active'
+          AND (relation.from_entity_id = mention.entity_id OR relation.to_entity_id = mention.entity_id))
+      GROUP BY mention.entity_id`).all(...(scopedEntities || []));
+    const articles = new Map(articleRows.map(row => [row.entity_id, row]));
+    const latestRuns = new Map(this.db.prepare(`WITH ranked AS (
+        SELECT run.*, ROW_NUMBER() OVER (PARTITION BY run.source_target_id ORDER BY run.started_at DESC, run.rowid DESC) position
+        FROM source_target_runs run JOIN source_targets target ON target.id = run.source_target_id
+        WHERE target.source_id = 'yahoo-tw-stock-news'
+          ${scopedTargetIds ? `AND run.source_target_id IN (${scopedTargetIds.map(() => "?").join(",") || "NULL"})` : ""}
+      ) SELECT source_target_id, status, http_status, item_count, warnings_json FROM ranked WHERE position = 1`).all(...(scopedTargetIds || []))
+      .map(row => [row.source_target_id, row]));
+    const states = targets.map(target => {
+      const matches = [articles.get(target.entity_id), articles.get(target.security_id)].filter(Boolean);
+      const article = { published_at: latestIso(matches.map(row => row.published_at)),
+        article_count: Math.max(0, ...matches.map(row => row.article_count)),
+        publication_to_fetch_delay_ms: matches.reduce((max, row) => row.publication_to_fetch_delay_ms == null ? max : Math.max(max ?? 0, row.publication_to_fetch_delay_ms), null) };
+      const published = Date.parse(article.published_at || "");
+      const recent = recentSuccessTargets.includes(target);
+      const failed = ["failed", "rate_limited"].includes(target.last_outcome);
+      const run = latestRuns.get(target.id);
+      const runWarnings = parseJson(run?.warnings_json, []);
+      const feedStatus = !run ? "unobserved" : failed ? "failed" : run.http_status === 304 ? "not_modified"
+        : runWarnings.includes("IDENTITY_UNAVAILABLE") ? "identity_unavailable"
+          : runWarnings.includes("NO_ENTITY_MATCH") ? "unrelated" : run.item_count === 0 ? "empty"
+            : runWarnings.some(warning => /^matched_item_count:[1-9]/.test(warning)) ? "matched" : "unknown";
+      const current = target.enabled && recent && !failed && Number.isFinite(published)
+        && published <= Date.parse(now) && Date.parse(now) - published <= Math.max(60_000, target.cadence_ms) * 2;
+      return { id: target.id, query_scope: `${target.identifier.authority}:${target.identifier.value}`,
+        enabled: target.enabled, recent_success: recent, current,
+        no_data: recent && article.article_count === 0 && ["empty", "unrelated"].includes(feedStatus),
+        last_feed_status: feedStatus, failed, matched: article.article_count > 0,
+        status: !target.enabled ? "disabled" : failed ? "failed" : current ? "current" : article.published_at ? "stale" : "missing",
+        last_success_at: target.last_success_at, last_match_at: target.last_match_at,
+        latest_published_at: article.published_at, next_due_at: target.next_due_at,
+        overdue_ms: target.enabled && target.next_due_at ? Math.max(0, Date.parse(now) - Date.parse(target.next_due_at)) : 0,
+        publication_to_fetch_delay_ms: article.publication_to_fetch_delay_ms == null ? null : Math.round(article.publication_to_fetch_delay_ms),
+        selection_reason: target.policy.selection_reason };
+    });
+    const currentTargets = states.filter(target => target.current);
     const failedTargets = enabledTargets.filter((target) => ["failed", "rate_limited"].includes(target.last_outcome));
     const successTimes = enabledTargets.map((target) => Date.parse(target.last_success_at || "")).filter(Number.isFinite);
     const placeholders = selectedMarkets.map(() => "?").join(", ");
-    const eligible = selectedMarkets.length > 0
+    const eligible = stock.company_id ? Number(this.db.prepare(`SELECT COUNT(DISTINCT relation.to_entity_id) count FROM entity_relations relation
+        JOIN entity_identifiers ticker ON ticker.entity_id = relation.to_entity_id AND ticker.namespace = 'ticker' AND ticker.status = 'active'
+        WHERE relation.from_entity_id = ? AND relation.relation_type = 'listed_as' AND relation.status = 'active'
+          AND upper(ticker.scope) IN (${placeholders}) ${stock.security_id ? "AND relation.to_entity_id = ?" : ""}`)
+        .get(stock.company_id, ...selectedMarkets, ...(stock.security_id ? [stock.security_id] : [])).count) : selectedMarkets.length > 0
       ? Number(this.db.prepare(`SELECT COUNT(DISTINCT ticker.entity_id) count
           FROM entity_identifiers ticker
           JOIN entities security ON security.id = ticker.entity_id AND security.entity_type = 'security'
@@ -2186,9 +2283,11 @@ class AtlasStore {
     else if (currentTargets.length === enabledTargets.length && failedTargets.length === 0) status = "current";
     else if (currentTargets.length > 0) status = "partial";
     else if (failedTargets.length === enabledTargets.length && successTimes.length === 0) status = "failed";
-    else if (successTimes.length > 0) status = "stale";
+    else if (states.some(target => target.enabled && target.latest_published_at)) status = "stale";
     else status = "missing";
     const warnings = [];
+    if (enabledTargets.length === 0) warnings.push({ code: "COMPANY_NO_REGISTERED_TARGET", message: "No enabled target in the requested canonical company scope." });
+    if (states.some(target => target.enabled && !target.latest_published_at)) warnings.push({ code: "COMPANY_NO_ENTITY_MATCH", message: "No dated content-identity article observed for one or more enabled targets; this does not prove absence of company news." });
     if (enabledTargets.length < eligible) {
       warnings.push({
         code: "COMPANY_NEWS_TARGET_COVERAGE_LIMITED",
@@ -2198,11 +2297,22 @@ class AtlasStore {
     if (failedTargets.length > 0) {
       warnings.push({ code: "COMPANY_NEWS_TARGET_FAILURE", message: `${failedTargets.length} enabled Company News target(s) are failed or rate limited.` });
     }
+    const runMetrics = this.db.prepare(`SELECT COUNT(*) target_attempt_count,
+        SUM(CASE WHEN run.started_at >= ? THEN 1 ELSE 0 END) target_attempts_24h,
+        AVG(run.duration_ms) average_target_duration_ms,
+        SUM(CASE WHEN warning.value LIKE 'request_count:%' THEN CAST(substr(warning.value, 15) AS INTEGER) ELSE 0 END) request_count
+      FROM source_target_runs run JOIN source_targets target ON target.id = run.source_target_id
+      LEFT JOIN json_each(run.warnings_json) warning ON warning.value LIKE 'request_count:%'
+      WHERE target.source_id = 'yahoo-tw-stock-news' AND target.id IN (${targets.length ? targets.map(() => "?").join(",") : "NULL"})`)
+      .get(new Date(Date.parse(now) - 86400000).toISOString(), ...targets.map(target => target.id));
+    const articleTimes = states.filter(target => target.enabled).map(target => target.latest_published_at);
     return {
       freshness: {
         status,
         as_of: successTimes.length ? new Date(Math.max(...successTimes)).toISOString() : null,
-        data_as_of: successTimes.length ? new Date(Math.max(...successTimes)).toISOString() : null
+        data_as_of: latestIso(articleTimes),
+        basis: "content_identity_article_publication",
+        last_fetch_success_at: successTimes.length ? new Date(Math.max(...successTimes)).toISOString() : null
       },
       coverage: {
         status,
@@ -2213,6 +2323,21 @@ class AtlasStore {
         registered_targets: targets.length,
         enabled_targets: enabledTargets.length,
         current_targets: currentTargets.length,
+        recent_success_targets: recentSuccessTargets.length,
+        no_data_targets: states.filter(target => target.enabled && target.no_data).length,
+        matched_targets: states.filter(target => target.enabled && target.matched).length,
+        target_coverage_ratio: eligible ? enabledTargets.length / eligible : null,
+        current_target_coverage_ratio: eligible ? currentTargets.length / eligible : null,
+        target_coverage: [...states].sort((a, b) => Number(b.enabled) - Number(a.enabled)).slice(0, 100),
+        target_coverage_total: states.length,
+        target_coverage_truncated: states.length > 100,
+        target_attempt_count: Number(runMetrics.target_attempt_count || 0),
+        target_attempts_24h: Number(runMetrics.target_attempts_24h || 0),
+        request_count: Number(runMetrics.request_count || 0),
+        request_count_basis: "instrumented_http_calls; historical_uninstrumented_attempts_excluded",
+        average_target_duration_ms: runMetrics.average_target_duration_ms == null ? null : Math.round(runMetrics.average_target_duration_ms),
+        max_overdue_ms: Math.max(0, ...states.map(target => target.overdue_ms)),
+        max_publication_to_fetch_delay_ms: states.reduce((max, target) => target.publication_to_fetch_delay_ms == null ? max : Math.max(max ?? 0, target.publication_to_fetch_delay_ms), null),
         failed_targets: failedTargets.length,
         last_match_at: latestIso(enabledTargets.map((target) => target.last_match_at))
       },
@@ -2467,11 +2592,11 @@ class AtlasStore {
   getStats() {
     const counts = {};
     for (const table of ["sources", "source_runs", "source_schedule_state", "source_targets", "source_target_runs", "raw_fetches", "documents", "document_observations", "document_promotion_decisions", "document_media", "stories", "story_updates", "events", "event_regional_relevance", "entities"]) {
-      counts[table] = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count || 0);
+      counts[table] = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table === "raw_fetches" ? this.rawFetchTable : table}`).get().count || 0);
     }
     const lastRun = this.db.prepare("SELECT MAX(finished_at) AS value FROM source_runs").get().value || null;
     const latestDocument = this.db.prepare("SELECT MAX(last_seen_at) AS value FROM documents").get().value || null;
-    return { db_file: this.dbPath, schema_version: SCHEMA_VERSION, ...counts, last_source_run_at: lastRun, latest_document_at: latestDocument };
+    return { db_file: this.dbPath, schema_version: this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get().version, ...counts, last_source_run_at: lastRun, latest_document_at: latestDocument };
   }
 
   getDataAsOf(domain = null) {
@@ -2481,10 +2606,11 @@ class AtlasStore {
     return (
       this.db
         .prepare(`
-          SELECT MAX(d.last_seen_at) AS value FROM documents d
-          JOIN document_domains dd ON dd.document_id = d.id WHERE dd.domain = ?
+          SELECT d.last_seen_at AS value FROM documents d
+          WHERE EXISTS (SELECT 1 FROM document_domains dd WHERE dd.document_id=d.id AND dd.domain=?)
+          ORDER BY d.last_seen_at DESC LIMIT 1
         `)
-        .get(domain).value || null
+        .get(domain)?.value || null
     );
   }
 
@@ -2641,8 +2767,27 @@ class AtlasStore {
     return document;
   }
 
+  eventRegionalContext(eventId, relevance) {
+    const locations = this.db.prepare("SELECT * FROM event_locations WHERE event_id = ? ORDER BY is_primary DESC, id").all(eventId).map(locationRow);
+    const supportingSources = this.db.prepare(`SELECT d.id, d.source_id, s.authority_class,
+      s.countries_json, json_extract(d.raw_metadata_json, '$.source_scope') AS source_scope
+      FROM event_evidence ee JOIN documents d ON d.id=ee.document_id JOIN sources s ON s.id=d.source_id
+      WHERE ee.event_id=? AND ee.supports=1`).all(eventId)
+      .map(document => ({ ...document, source_countries: parseJson(document.countries_json, []) }));
+    const geography = projectEventGeography(locations, relevance, supportingSources);
+    return { geography, regional_relevance: relevance.map(entry => ({
+      match: countriesForRegions([entry.region_code]).some(country => geography.direct_countries.includes(country)) ? "direct" : "related",
+      region_code: entry.region_code, score: Number(entry.score),
+      reason_codes: Array.isArray(entry.reason_codes) ? entry.reason_codes : [],
+      evidence: Array.isArray(entry.evidence) ? entry.evidence : [],
+      method: entry.method, version: entry.version, evaluated_at: entry.evaluated_at
+    })) };
+  }
+
   eventRow(row, representativeMedia) {
+    const regional = this.eventRegionalContext(row.id, parseJson(row.regional_relevance_json, []));
     return {
+      ...regional,
       publication_status: row.publication_status || "published",
       publication_reason: row.publication_reason || null,
       id: row.id,
@@ -2673,15 +2818,6 @@ class AtlasStore {
       representative_url: row.representative_url || null,
       representative_media: mediaRow(representativeMedia === undefined ? parseJson(row.representative_media_json) : representativeMedia),
       evidence_ids: parseJson(row.evidence_ids_json, []),
-      regional_relevance: parseJson(row.regional_relevance_json, []).map((entry) => ({
-        region_code: entry.region_code,
-        score: Number(entry.score),
-        reason_codes: Array.isArray(entry.reason_codes) ? entry.reason_codes : [],
-        evidence: Array.isArray(entry.evidence) ? entry.evidence : [],
-        method: entry.method,
-        version: entry.version,
-        evaluated_at: entry.evaluated_at
-      })),
       location: row.location_label
         ? {
             label: row.location_label,
@@ -2689,7 +2825,8 @@ class AtlasStore {
             latitude: row.latitude === null || row.latitude === undefined ? null : Number(row.latitude),
             longitude: row.longitude === null || row.longitude === undefined ? null : Number(row.longitude),
             geometry_type: row.geometry_type,
-            precision: row.precision
+            precision: row.precision,
+            role: row.precision === "issuer" ? "subject_location" : "event_location"
           }
         : null
     };
@@ -3130,6 +3267,7 @@ function locationRow(row) {
     longitude: row.longitude === null ? null : Number(row.longitude),
     geometry: parseJson(row.geometry_json),
     precision: row.precision,
+    role: row.precision === "issuer" ? "subject_location" : "event_location",
     confidence: Number(row.confidence),
     is_primary: Boolean(row.is_primary)
   };
@@ -3168,7 +3306,7 @@ function clampLimit(value) {
 
 function normalizeMarket(value) {
   const market = String(value || "").trim().toUpperCase();
-  return ["TWSE", "TPEX"].includes(market) ? market : null;
+  return ["TWSE", "TPEX", "NASDAQ", "NYSE"].includes(market) ? market : null;
 }
 
 function publicDocumentRights(value) {
@@ -3186,4 +3324,52 @@ function publicDocumentRights(value) {
 function latestIso(values) {
   const times = values.map((value) => Date.parse(value || "")).filter(Number.isFinite);
   return times.length ? new Date(Math.max(...times)).toISOString() : null;
+}
+
+// Shared Event predicate: Stories must satisfy all Event constraints on the same
+// linked Event. Every predicate is applied in SQL before pagination/candidate LIMIT.
+function appendEventFilters(clauses, values, filters, regions) {
+  if (filters.domain) {
+    clauses.push(filters.domain_match === "primary" ? "e.primary_domain = ?"
+      : "EXISTS (SELECT 1 FROM event_domains ed WHERE ed.event_id=e.id AND ed.domain=?)");
+    values.push(filters.domain);
+  }
+  for (const [field, column] of [["event_type","event_type"],["severity","event_severity"],
+    ["verification","verification_status"],["lifecycle","lifecycle"]]) {
+    if (filters[field]) { clauses.push(`e.${column} = ?`); values.push(filters[field]); }
+  }
+  for (const [field,column] of [["exclude_lifecycles","lifecycle"],["exclude_verifications","verification_status"]]) {
+    const excluded = [...new Set((Array.isArray(filters[field]) ? filters[field] : []).filter(Boolean))];
+    if (excluded.length) { clauses.push(`e.${column} NOT IN (${excluded.map(()=>"?").join(",")})`); values.push(...excluded); }
+  }
+  if (filters.country) {
+    clauses.push("EXISTS (SELECT 1 FROM event_locations el2 WHERE el2.event_id=e.id AND el2.country_code=?)");
+    values.push(filters.country.toUpperCase());
+  }
+  if (filters.stock) {
+    clauses.push("EXISTS (SELECT 1 FROM event_entities linked WHERE linked.event_id=e.id AND linked.entity_id IN (?, ?))");
+    values.push(filters.stock.company_id, filters.stock.security_id);
+  }
+  if (filters.entity) {
+    clauses.push("EXISTS (SELECT 1 FROM event_entities ee JOIN entities en ON en.id=ee.entity_id WHERE ee.event_id=e.id AND (en.id=? OR en.canonical_name LIKE ?))");
+    values.push(filters.entity, `%${filters.entity}%`);
+  }
+  if (!regions.length) return; // global is not a demand for a known location.
+  if (filters.region_match !== "direct") {
+    clauses.push(`EXISTS (SELECT 1 FROM event_regional_relevance rr WHERE rr.event_id=e.id
+      AND rr.region_code IN (${regions.map(()=>"?").join(",")}) AND rr.score>0)`);
+    values.push(...regions);
+    return;
+  }
+  const countries = countriesForRegions(regions), placeholders = countries.map(()=>"?").join(",");
+  clauses.push(`(EXISTS (SELECT 1 FROM event_locations direct_location WHERE direct_location.event_id=e.id
+      AND direct_location.country_code IN (${placeholders}))
+    OR EXISTS (SELECT 1 FROM event_regional_relevance rr,
+      json_each(atlas_direct_impact_evidence(rr.region_code,rr.score,rr.reason_codes_json,rr.evidence_json)) evidence
+      JOIN event_evidence support ON support.event_id=rr.event_id
+        AND support.document_id=json_extract(evidence.value,'$.document_id') AND support.supports=1
+      JOIN documents document ON document.id=support.document_id
+        AND document.source_id=json_extract(evidence.value,'$.source_id')
+      WHERE rr.event_id=e.id AND rr.region_code IN (${placeholders})))`);
+  values.push(...countries,...countries);
 }

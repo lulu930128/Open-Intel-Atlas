@@ -1,7 +1,8 @@
+import { countriesForRegions } from "./atlasPromotion.js";
+import { regionsForPresentation } from "./atlasBriefSelector.js";
 import { DOMAIN_IDS } from "./atlasDomains.js";
 
-export function queryState(context, scope = {}) {
-  const allSources = context.store.listSources();
+export function queryState(context, scope = {}, { includeDomains = true, allSources = context.store.listSources() } = {}) {
   const sources = scope.domain ? allSources.filter((source) => source.domains.includes(scope.domain)) : allSources;
   const enabled = sources.filter((source) => source.enabled);
   const counts = {
@@ -49,11 +50,11 @@ export function queryState(context, scope = {}) {
       });
     }
   }
-  const domainCoverage = scope.domain
+  const domainCoverage = scope.domain || !includeDomains
     ? undefined
     : Object.fromEntries(
         [...DOMAIN_IDS].map((domain) => {
-          const state = queryState(context, { domain });
+          const state = queryState(context, { domain }, { allSources });
           return [domain, { freshness: state.freshness, coverage: state.coverage }];
         })
       );
@@ -65,6 +66,18 @@ export function queryState(context, scope = {}) {
     },
     coverage: {
       status: coverageStatus,
+      ...(scope.query ? {
+        scope: "source_registry_health",
+        query_scope: scope.query,
+        filter_coverage: {
+          status: "unknown",
+          reason: "source_health_does_not_measure_matching_event_completeness",
+          region_countries: countriesForRegions(regionsForPresentation(scope.query.presentation)),
+          country_semantics: "event_location_intersection",
+          unknown_location: "not_inferred_from_source",
+          east_asia_scope: ["TW", "JP"]
+        }
+      } : {}),
       expected_sources: enabled.length,
       successful_sources: successful,
       current_sources: counts.current,

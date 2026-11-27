@@ -1,7 +1,11 @@
 import { financeSources } from "./atlasAdaptersFinance.js";
+import { usIssuerNews } from "./sources/finance/usIssuerNews.js";
+import { marketFeeds } from "./sources/finance/marketFeeds.js";
 import { macroSources } from "./macro/sources/usBls.js";
 import { beaSources } from "./macro/sources/usBea.js";
 import { expandedMacroSources } from "./macro/sources/expandedSources.js";
+import { taiwanCalendars } from "./macro/sources/taiwanCalendars.js";
+import { taiwanMacroSources } from "./macro/sources/taiwan.js";
 import { hazardSources } from "./atlasAdaptersHazards.js";
 import { politicsSources } from "./atlasAdaptersPolitics.js";
 import { technologySources } from "./atlasAdaptersTechnology.js";
@@ -10,7 +14,7 @@ import { normalizeSourceMediaPolicy } from "./documents/media.js";
 import { taiwanCompanySources } from "./sources/finance/taiwanCompanies.js";
 import { taiwanCompanyNewsSources } from "./sources/finance/taiwanCompanyNews.js";
 
-const DEFINITIONS = [...politicsSources, ...technologySources, ...financeSources, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources];
+const DEFINITIONS = [...politicsSources, ...technologySources, ...financeSources, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars];
 const CATCHUP_MODES = new Set(["latest_only", "window", "provider_history"]);
 
 export function buildSourceRegistry(config) {

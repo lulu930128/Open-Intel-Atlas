@@ -1,0 +1,47 @@
+/* ATLAS v2 — shared editorial tokens. No external fonts or fabricated imagery. */
+:root {
+  color-scheme: light;
+  --paper: #F8F9FB;
+  --paper-raised: #FFFFFF;
+  --sheet: #FFFFFF;
+  --ink: #17212F;
+  --ink-soft: #667085;
+  --navy: #183B63;
+  --navy-deep: #183B63;
+  --interactive: #2563A6;
+  --signal: #2563A6;
+  --signal-soft: #EDF3FA;
+  --line: #E3E7ED;
+  --line-dark: #C5CDD8;
+  --ok: #32664E;
+  --warn: #B54735;
+  --bad: #B54735;
+  /* Compatibility aliases for the independent Stocks and Map surfaces. */
+  --forest: #183B63;
+  --jade: #667085;
+  --amber: #B54735;
+  --rust: #B54735;
+  --bg: #F8F9FB;
+  --panel: #FFFFFF;
+  --panel-2: #F8F9FB;
+  --panel-3: #EDF3FA;
+  --text: #17212F;
+  --muted: #667085;
+  --accent: #2563A6;
+  --cyan: #2563A6;
+  --green: #32664E;
+  --yellow: #966500;
+  --red: #B54735;
+  --violet: #7258A0;
+  --body: "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+  --display: "Noto Serif TC", "Source Han Serif TC", "PMingLiU", Georgia, serif;
+  --mono: "Segoe UI", "Microsoft JhengHei", sans-serif;
+  --page: 1280px;
+  --gutter: clamp(20px, 4vw, 48px);
+  --radius: 10px;
+  --space-1: 8px;
+  --space-2: 16px;
+  --space-3: 24px;
+  --space-4: 32px;
+  --space-6: 48px;
+}

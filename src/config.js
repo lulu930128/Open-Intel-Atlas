@@ -6,7 +6,7 @@ export const APP_VERSION = "1.4.0";
 
 const MEDIA_USAGE_CONTEXTS = new Set(["unreviewed", "personal_noncommercial"]);
 const CONTENT_USAGE_CONTEXTS = new Set(["unreviewed", "personal_noncommercial"]);
-const COMPANY_NEWS_TARGET_MODES = new Set(["canary", "master_bounded"]);
+const COMPANY_NEWS_TARGET_MODES = new Set(["canary", "master_bounded", "master_all"]);
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
 
@@ -47,6 +47,7 @@ export function loadConfig(env = process.env) {
     companyNewsTargets: {
       mode: readEnum(env.ATLAS_COMPANY_NEWS_TARGET_MODE, COMPANY_NEWS_TARGET_MODES, "canary"),
       maxActive: readInteger(env.ATLAS_COMPANY_NEWS_MAX_ACTIVE_TARGETS, 50, { min: 5, max: 500 }),
+      priorityTargets: readCompanyNewsPriorityTargets(env.ATLAS_COMPANY_NEWS_PRIORITY_TARGETS),
       dynamicCadenceMs: readInteger(env.ATLAS_COMPANY_NEWS_DYNAMIC_CADENCE_MS, 24 * 60 * 60 * 1000, {
         min: 30 * 60 * 1000,
         max: 7 * 24 * 60 * 60 * 1000
@@ -84,6 +85,14 @@ export function loadConfig(env = process.env) {
         .map(([key, value]) => [key, readBoolean(value, true)])
     )
   };
+}
+
+function readCompanyNewsPriorityTargets(value) {
+  const targets = [...new Set(String(value || "").split(",").map(item => item.trim().toUpperCase()).filter(Boolean))];
+  if (targets.length > 500 || targets.some(item => !/^(TWSE|TPEX):[A-Z0-9]{4,12}$/.test(item))) {
+    throw new TypeError("ATLAS_COMPANY_NEWS_PRIORITY_TARGETS requires at most 500 comma-separated TWSE/TPEX:ticker targets");
+  }
+  return targets;
 }
 
 function readMediaUsageContext(value) {

@@ -101,7 +101,7 @@ try {
   const health = await getJson(`${baseUrl}/api/v1/health`);
   expectEqual(errors, "health contract", health.contract_version, CONSUMER_CONTRACT_VERSION);
   expectEqual(errors, "schema version", health.storage?.schema_version, SCHEMA_VERSION);
-  expectEqual(errors, "registered source count", health.storage?.sources, 33);
+  expectEqual(errors, "registered source count", health.storage?.sources, 43);
   expectEqual(errors, "scheduler enabled", health.scheduler?.enabled, false);
 
   const presentations = {};

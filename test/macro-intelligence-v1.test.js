@@ -105,7 +105,7 @@ test("production collector persists official evidence atomically, deduplicates, 
   assert.equal(mom.initial_release_value_verified,false);
   assert.equal(runtime.store.getStats().events,0);
   assert.deepEqual(runtime.store.db.prepare("PRAGMA foreign_key_check").all(),[]);
-  for(const query of ["observations?limit=0","observations?history=1","observations?reference_period=2026-13","calendar?from=2026-02-30&to=2026-03-05","observations?cursor=bad","indicators?country=TW"])
+  for(const query of ["observations?limit=0","observations?history=1","observations?reference_period=2026-13","calendar?from=2026-02-30&to=2026-03-05","observations?cursor=bad","indicators?country=JP"])
     assert.equal((await fetch(`${base}/api/v1/macro/${query}`)).status,400,query);
 });
 
@@ -240,8 +240,8 @@ test("additive macro schema migration is idempotent and preserves existing data"
     const count=store.db.prepare("SELECT COUNT(*) n FROM macro_indicators").get().n;
     initializeAtlasSchema(store.db);
     assert.equal(store.db.prepare("SELECT COUNT(*) n FROM macro_indicators").get().n,count);
-    assert.equal(count,39);
-    assert.equal(store.getStats().schema_version,11);
+    assert.equal(count,MACRO_INDICATORS.length);
+    assert.equal(store.getStats().schema_version,13);
   }finally{store.close();}
 });
 

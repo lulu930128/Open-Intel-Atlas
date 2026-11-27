@@ -3,6 +3,21 @@ import test from "node:test";
 
 import { createSourceResult, sourceFetchResult } from "../src/atlasContracts.js";
 
+import { createHttpClient } from "../src/atlasHttp.js";
+
+test("complete official artifacts retain the PDF trailer and obey the existing transport limit", async () => {
+  const body = Buffer.from("%PDF-1.7\nTest-content\n%%EOF");
+  const url = "data:application/pdf;base64," + body.toString("base64");
+  const client = createHttpClient({maxResponseBytes:body.length,rawPayloadBytes:8,timeoutMs:1000,userAgent:"test"});
+  const prefix = await client.getBytes(url,{retries:0});
+  assert.equal(prefix.payloadTruncated,true);
+  const full = await client.getBytes(url,{archiveCompleteArtifact:true,retries:0});
+  assert.equal(full.payloadTruncated,false);
+  assert.deepEqual(Buffer.from(full.rawPayload.slice(7),"base64"),body);
+  const small = createHttpClient({maxResponseBytes:body.length-1,rawPayloadBytes:8,timeoutMs:1000,userAgent:"test"});
+  await assert.rejects(small.getBytes(url,{archiveCompleteArtifact:true,retries:0}),/exceeds/);
+});
+
 const source = { id: "fixture" };
 const now = "2026-09-06T00:00:00.000Z";
 

@@ -1,3 +1,5 @@
+import { issuerSourceForListing } from "../sources/finance/usIssuerNews.js";
+
 const SLICE_DEFINITIONS = Object.freeze({
   company_master: { capability: "company.master", required: true },
   official_disclosure: { capability: "company.disclosures", required: true },
@@ -16,9 +18,13 @@ export function buildCompanyCoverage(context, entityId) {
 
   for (const [name, definition] of Object.entries(SLICE_DEFINITIONS)) {
     const relevant = sources.filter((source) => isRelevantSource(source, definition.capability, evidence.markets));
-    const slice = name === "general_news"
-      ? evaluateTargetSlice(name, definition, relevant, evidence, now, documentWindowDays)
-      : evaluateSlice(name, definition, relevant, evidence, now, documentWindowDays);
+    const news = name === "general_news" && relevant.some(source => source.id === "yahoo-tw-stock-news")
+      ? context.store.getCompanyNewsCoverage(evidence.markets, new Date(now).toISOString(), { company_id: entityId }) : null;
+    const slice = news ? { ...news.coverage, target_count: news.coverage.enabled_targets,
+      latest_success_at: news.freshness.last_fetch_success_at, latest_published_at: news.freshness.data_as_of,
+      document_count: relevant.reduce((total, source) => total + Number(evidence.document_counts?.[source.id] || 0), 0),
+      warnings: news.warnings } : name === "general_news" ? evaluateTargetSlice(name, definition, relevant, evidence, now, documentWindowDays)
+        : evaluateSlice(name, definition, relevant, evidence, now, documentWindowDays);
     slices[name] = slice;
     warnings.push(...slice.warnings);
   }
@@ -55,21 +61,28 @@ export function buildCompanyCoverage(context, entityId) {
 }
 
 export function buildStockNewsCoverage(context, stock) {
-  const now = context.clock?.().getTime?.() ?? Date.now();
-  const evidence = context.store.getEntityCoverageEvidence(stock.company_id, {
-    documentSince: new Date(now - 30 * 86400_000).toISOString()
-  });
-  evidence.target_states = Object.fromEntries(Object.entries(evidence.target_states).map(([id, targets]) => [
-    id, targets.filter((target) => normalizeMarket(target.identifier.scope) === stock.exchange
-      && target.identifier.value === stock.symbol)
-  ]));
-  const sources = context.store.listSources().filter((source) => isRelevantSource(source, "company.news", [stock.exchange]));
-  const slice = evaluateTargetSlice("general_news", SLICE_DEFINITIONS.general_news, sources, evidence, now, 30);
+  if (["NASDAQ","NYSE"].includes(stock.exchange)) {
+    const sourceId = issuerSourceForListing(stock.exchange, stock.symbol);
+    const source = context.store.listSources().find(s => s.id === sourceId);
+    const lastSuccess = source?.health?.last_success_at || null;
+    const latest = context.store.listCompanyNews({markets:[stock.exchange], ...stock, limit:1}).items[0];
+    const lastPublication = latest?.published_at || null;
+    const now = context.clock?.().getTime() ?? Date.now();
+    const status = !source ? "unknown" : !source.enabled ? "disabled" : !lastSuccess ? "missing"
+      : ["failed","partial","rate_limited"].includes(source.health?.last_fetch_status) ? "partial"
+      : isStale(source,now) ? "stale" : "current";
+    return {freshness:{status,as_of:lastSuccess,data_as_of:lastPublication,last_fetch_success_at:lastSuccess,basis:"issuer_publication"},
+      coverage:{...stock,status,scope:"stock",source_ids:sourceId?[sourceId]:[],markets:[stock.exchange],
+        target_count:source?.enabled?1:0,guarantee:"best_effort",recoverability:"latest_only",
+        absence_interpretation:"unknown_not_observed"},
+      warnings:[{code:"ISSUER_NEWSROOM_ONLY",message:"美股新聞目前來自已接入的公司新聞室。"}]};
+  }
+  const state = context.store.getCompanyNewsCoverage([stock.exchange], (context.clock?.() || new Date()).toISOString(), stock);
   return {
-    freshness: { status: slice.status, as_of: slice.latest_success_at, data_as_of: slice.last_match_at },
-    coverage: { ...slice, scope: "stock", document_count_scope: "company", exchange: stock.exchange, symbol: stock.symbol,
-      company_id: stock.company_id, security_id: stock.security_id, absence_interpretation: "unknown_not_observed" },
-    warnings: slice.warnings
+    ...state,
+    coverage: { ...state.coverage, scope: "stock", target_count: state.coverage.enabled_targets,
+      exchange: stock.exchange, symbol: stock.symbol, company_id: stock.company_id, security_id: stock.security_id,
+      absence_interpretation: "unknown_not_observed" }
   };
 }
 

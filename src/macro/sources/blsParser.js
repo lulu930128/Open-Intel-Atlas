@@ -60,6 +60,8 @@ export function parseBlsRelease({ group, summaryHtml, tableHtml, indexHtml = nul
   const index = group === "ppi" && indexHtml ? table(indexHtml, "ppi_nrtable3") : null;
   if (primary.period !== period || (index && index.period !== period)) throw new TypeError("BLS release/table reference period mismatch");
   const observations = [], warnings = [];
+  const missedSurvey = group === "cpi" && summary.match(/BLS did not collect survey data for ([A-Za-z]+ 20\d{2}) because of a lapse in appropriations/i);
+  const missingBasePeriod = missedSurvey ? referencePeriod(missedSurvey[1]) : null;
   for (const indicator of MACRO_INDICATORS.filter((i) => i.release_group === group)) {
     const selected = group === "ppi" && indicator.transformation === "index" ? index : primary;
     if (!selected) { warnings.push(`missing_table:${indicator.id}`); continue; }
@@ -89,7 +91,9 @@ export function parseBlsRelease({ group, summaryHtml, tableHtml, indexHtml = nul
           || (years.length && years[0][0] !== previousPeriod.slice(0,4))) throw new TypeError(`BLS change interval changed: ${headerId}`);
       }
       const actual = numeric(valueCell);
-      if (actual === null) { warnings.push(`missing_value:${indicator.id}:${ref}`); continue; }
+      if (actual === null) { const reason = missingBasePeriod && (ref === missingBasePeriod || (indicator.transformation === "yoy" && shiftPeriod(ref,-12) === missingBasePeriod))
+          ? "official_survey_not_collected" : "missing_value";
+        warnings.push(`${reason}:${indicator.id}:${ref}`); continue; }
       const baseCell = group === "ppi" && indicator.transformation === "index" ? row.find((c) => c.headers.includes("ppi_nrtable3.h.1.2")) : null;
       observations.push({ indicator_id: indicator.id, reference_period: ref, actual,
         index_base: indicator.transformation === "index" ? baseCell?.value || indicator.index_base || "Nov. 2009=100" : null,

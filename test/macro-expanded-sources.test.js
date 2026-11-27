@@ -9,7 +9,19 @@ import { createSourceResult } from "../src/atlasContracts.js";
 import { processSourceResult } from "../src/atlasPipeline.js";
 import { parseEmployment } from "../src/macro/sources/employmentParser.js";
 import { parseGdp,discoverGdp } from "../src/macro/sources/gdpParser.js";
-import { parseClaims,CLAIMS_URL } from "../src/macro/sources/claimsParser.js";
+import { parseClaims,CLAIMS_URL,upcomingClaimsCalendar } from "../src/macro/sources/claimsParser.js";
+
+test("DOL weekly calendar uses Eastern DST, dated holiday exceptions and the advertised horizon",()=>{
+  const page="<p>Publication Schedule: Published each week on Thursday morning at 8:30am EST.</p><table><tr><th>Release Date</th><th>Release Time</th></tr>"+
+    "<tr><td>Wednesday, November 25, 2026</td><td>8:30 AM EST</td></tr></table>";
+  const releases=upcomingClaimsCalendar(page,{reference_period:"2026-10-17"},1);
+  assert.equal(releases[0].scheduled_at,"2026-10-29T12:30:00.000Z");
+  assert.equal(releases[1].scheduled_at,"2026-11-05T13:30:00.000Z");
+  assert.equal(releases.at(-1).reference_period,"2026-11-21");
+  assert.equal(releases.at(-1).scheduled_at,"2026-11-25T13:30:00.000Z");
+  assert.equal(releases.at(-1).source_published_at,undefined);
+  assert.throws(()=>upcomingClaimsCalendar(page.replace("Thursday morning","Friday morning"),{reference_period:"2026-10-17"},1));
+});
 import { parseFomc,parseFomcCalendar,validateFomcArtifact,FOMC_CALENDAR } from "../src/macro/sources/fomcParser.js";
 const fixture=name=>readFileSync(new URL(`./fixtures/macro-expanded/${name}`,import.meta.url),"utf8");
 const at="2026-09-12T05:00:00.000Z";
@@ -24,6 +36,15 @@ test("official labor summary retains persons, wage units, negative revisions and
   const negative=parseEmployment(fixture("labor.html").replace("employment increased by 162,000","employment decreased by 162,000").replace("to +21,000","to -21,000"));
   assert.equal(negative.observations.find(o=>o.indicator_id==="US_NFP_CHANGE").actual,-162000);
   assert.equal(negative.observations.find(o=>o.indicator_id==="US_NFP_CHANGE"&&o.reference_period==="2026-07").actual,-21000);
+  const little = parseEmployment(fixture("labor.html").replace(/\s+/g, " ")
+    .replace("Total nonfarm payroll employment rose by 162,000 in August", "Total nonfarm payroll employment changed little in August (+29,000)")
+    .replaceAll("unchanged at 4.1 percent", "unchanged at 4.2 percent")
+    .replace(/Total nonfarm payroll employment increased by 162,000 in August, and the unemployment rate was unchanged at 4.2 percent/i,
+      "Both nonfarm payroll employment (+29,000) and the unemployment rate (4.2 percent) changed little in August. Total nonfarm payroll employment changed little in August (+29,000)")
+    .replace("rose by 10 cents", "edged up by 10 cents"));
+  assert.equal(little.observations.find(o=>o.indicator_id==="US_NFP_CHANGE").actual,29000);
+  assert.equal(little.observations.find(o=>o.indicator_id==="US_UNEMPLOYMENT_RATE").actual,4.2);
+  assert.equal(little.observations.find(o=>o.indicator_id==="US_AHE_MOM").actual,0.3);
   const missing=parseEmployment(fixture("labor.html").replace("or 0.3 percent, to $37.75","or — percent, to $37.75"));
   assert.ok(!missing.observations.some(o=>o.indicator_id==="US_AHE_MOM"));assert.ok(missing.warnings.length);
   assert.throws(()=>parseEmployment("<html>Access denied</html>"),/period/);

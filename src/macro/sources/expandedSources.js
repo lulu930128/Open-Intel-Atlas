@@ -2,7 +2,8 @@ import { createSourceResult } from "../../atlasContracts.js";
 import { createIntelDocument } from "../../documents/normalize.js";
 import { parseEmployment,parseEmploymentCalendar } from "./employmentParser.js";
 import { GDP_INDEX,discoverGdp,parseGdp } from "./gdpParser.js";
-import { CLAIMS_URL,parseClaims } from "./claimsParser.js";
+import { CLAIMS_URL,parseClaims,upcomingClaimsCalendar } from "./claimsParser.js";
+import { CLAIMS_SCHEDULE_URL } from "../sourceIndicators.js";
 import { FOMC_CALENDAR,parseFomcCalendar,parseFomc,validateFomcArtifact } from "./fomcParser.js";
 import { extractPdfText } from "./pdfText.js";
 const options={retries:0,timeoutMs:15000,conditional:false,accept:"text/html"};
@@ -24,8 +25,24 @@ async function collect(context,group,calendar){
     else batch=parseEmployment(await get(source.docsUrl));
   }else if(group==="gdp")batch=parseGdp(await get(discoverGdp(await get(GDP_INDEX))),fetches[1].url);
   else if(group==="claims"){
-    const f=await http.getBytes(CLAIMS_URL,{...options,accept:"application/pdf"});fetches.push(f);
+    const f=await http.getBytes(CLAIMS_URL,{...options,accept:"application/pdf",archiveCompleteArtifact:true});fetches.push(f);
     batch=parseClaims(await extractPdfText(f.data,config.providers.macroPdfToTextPath));
+    if (calendar) {
+      try {
+        const page=await get(CLAIMS_SCHEDULE_URL);
+        const future=upcomingClaimsCalendar(page,batch.release,fetches.length-1);
+        batch.calendars.push(...future);
+        if (!future.length) batch.warnings.push("official_claims_schedule_horizon_exhausted");
+      } catch (error) {
+        batch.warnings.push("official_claims_schedule_unavailable:"+error.message);
+      }
+      // The store validates individual calendar batches. Group by publication year without dropping any weeks.
+      const years=Map.groupBy(batch.calendars,row=>row.scheduled_at.slice(0,4));
+      return createSourceResult({source,startedAt,finishedAt:now(),fetches,
+        macroBatch:{kind:"release_set",batches:[...years.values()].map(releases=>({kind:"calendar",releases}))},
+        counts:{processed_item_count:batch.calendars.length},warnings:batch.warnings,
+        completeness:{status:batch.warnings.length?"partial":"complete"}});
+    }
   }else{
     const meetings=parseFomcCalendar(await get(FOMC_CALENDAR),now());
     if(calendar)batch={calendars:meetings,warnings:[]};

@@ -1,3 +1,4 @@
+import { macroChangeTypes } from "./macro/changeJournal.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { createMacroCapabilities } from "./macro/capabilities.js";
 import { queryState } from "./atlasQueryState.js";
@@ -22,6 +23,7 @@ export const PROFILE_DEFINITIONS = Object.freeze([
   profile("story_detail_v1", "Story timeline context with bounded normalized documents and canonical event."),
   profile("evidence_pack_v1", "Expanded event evidence for OMI and analysis consumers."),
   profile("source_status_v1", "Source registry health, freshness, catch-up gaps, and policy metadata."),
+  profile("stories_v1", "Canonical Stories with shared classification scope and evidence."),
   profile("latest_events_v1", "Bounded compact canonical events ordered by latest update."),
   profile("search_results_v1", "Bounded mixed canonical search results."),
   profile("domain_registry_v1", "Backend-owned domain registry for consumer discovery."),
@@ -47,7 +49,7 @@ const CHANGE_TYPES = new Set([
   "event_resolved",
   "story_corrected",
   "story_disputed",
-  "story_retracted"
+  "story_retracted", ...macroChangeTypes
 ]);
 
 export class CapabilityError extends Error {
@@ -64,7 +66,7 @@ export function createAtlasCapabilities(context) {
 
   function envelope(profileId, data, scope = {}, extra = {}) {
     assertProfile(profileId);
-    const state = queryState(context, scope);
+    const state = queryState(context, scope, { includeDomains: false });
     return {
       contract_version: CONSUMER_CONTRACT_VERSION,
       profile: profileId,
@@ -125,7 +127,18 @@ export function createAtlasCapabilities(context) {
   function companyNewsEnvelope(data, markets, extra = {}) {
     const profileId = "company_news_latest_v1";
     assertProfile(profileId);
-    const companyNewsState = context.store.getCompanyNewsCoverage(markets, nowIso());
+    const taiwan = markets.filter(m => ["TWSE","TPEX"].includes(m));
+    const us = markets.filter(m => ["NASDAQ","NYSE"].includes(m));
+    const domestic = taiwan.length ? context.store.getCompanyNewsCoverage(taiwan, nowIso()) : null;
+    const sources = us.length ? context.store.listSources().filter(s => s.coverage?.capabilities?.includes("company.news") &&
+      s.coverage?.markets?.some(m => us.includes(m))) : [];
+    const issuerCoverage = {status:sources.length ? "partial" : "unknown",scope:"issuer_newsrooms",markets:us,
+      guarantee:"best_effort",sources:sources.map(s=>({source_id:s.id,enabled:s.enabled,last_success_at:s.health?.last_success_at || null,
+        last_status:s.health?.last_fetch_status || null}))};
+    const companyNewsState = !us.length ? domestic : {
+      freshness:{status:issuerCoverage.status,data_as_of:data[0]?.published_at || null,basis:"publication"},
+      coverage:{...issuerCoverage,markets,...(domestic?{taiwan:domestic.coverage,us:issuerCoverage}:{})},
+      warnings:[{code:"LIMITED_ISSUER_COVERAGE",message:"美股新聞僅涵蓋已接入的公司來源。"}]};
     const domainState = queryState(context, { domain: "finance" });
     return {
       contract_version: CONSUMER_CONTRACT_VERSION,
@@ -136,7 +149,7 @@ export function createAtlasCapabilities(context) {
       freshness: companyNewsState.freshness,
       coverage: {
         ...companyNewsState.coverage,
-        target_mode: context.config.companyNewsTargets?.mode || "canary"
+        target_mode: taiwan.length ? context.config.companyNewsTargets?.mode || "canary" : "issuer_newsrooms"
       },
       warnings: [...companyNewsState.warnings, ...domainState.warnings],
       domain_state: domainState
@@ -145,36 +158,36 @@ export function createAtlasCapabilities(context) {
 
   // Brief candidates retain relevance ranking. Browsable collections use time/id
   // ordering and bind their cursor to the complete query scope.
+  function exactStock(input) {
+    const exchange = String(input.exchange || "").trim().toUpperCase();
+    const symbol = String(input.symbol || "").trim().toUpperCase();
+    if (!["TWSE", "TPEX", "NASDAQ", "NYSE"].includes(exchange)) throw new CapabilityError(400, "unsupported_exchange", "unsupported stock news exchange");
+    if (!(["NYSE","NASDAQ"].includes(exchange) ? /^[A-Z][A-Z0-9.-]{0,11}$/ : /^[A-Z0-9]{4,12}$/).test(symbol)) throw new CapabilityError(400, "invalid_symbol", "invalid stock symbol");
+    const resolved = context.store.resolveStockNewsIdentity(exchange, symbol);
+    if (resolved.ambiguous) throw new CapabilityError(409, "ambiguous_stock_identity", "stock identity is not unique");
+    if (!resolved.stock) throw new CapabilityError(404, "stock_not_found", "stock identity not found");
+    return resolved.stock;
+  }
+
   function regionalPage(kind, input = {}) {
-    const presentation = validatePresentation(input.presentation);
-    if (!presentation) throw new CapabilityError(400, "invalid_presentation", "Unknown regional presentation");
-    const filters = { ...input, domain: validateDomain(input.domain), limit: clampLimit(input.limit, 50) };
-    const query = { presentation, ordering: "latest", coverage_scope: filters.domain ? "domain" : "global",
-      relationship: kind === "stories" && presentation !== "global" ? "regional_event_stories" : kind };
-    const read = (options) => kind === "events" ? context.store.listEvents(options) : context.store.listStories(options);
-    if (presentation === "global") {
-      // Preserve legacy unscoped pagination, but never accept a regional cursor.
-      if (input.cursor) {
-        try {
-          const parsed = JSON.parse(Buffer.from(String(input.cursor), "base64url").toString("utf8"));
-          if (parsed.kind?.startsWith("regional_")) throw new Error("regional cursor");
-        } catch {
-          throw new CapabilityError(400, "invalid_cursor", "Invalid cursor for global query");
-        }
-      }
-      return { ...read(filters), query };
+    const filters = { ...input, ...classificationFilters(input), limit: clampLimit(input.limit, 50) };
+    const query = classificationQuery(filters, kind, "latest");
+    if (kind === "events" && (input.exchange || input.symbol)) {
+      filters.stock = exactStock(input);
+      const { exchange, symbol, company_id, security_id } = filters.stock;
+      query.stock = { exchange, symbol, company_id, security_id };
     }
-    const scope = { kind: `regional_${kind}_v1`, presentation };
-    for (const key of ["domain", "country", "entity", "event_type", "severity", "lifecycle", "verification", "status", "q", "from", "to"]) {
-      scope[key] = filters[key] || null;
-    }
+    const scope = { kind: `regional_${kind}_v2`, ...query };
     if (input.cursor && (typeof input.cursor !== "string" || input.cursor.length > 4000)) {
       throw new CapabilityError(400, "invalid_cursor", "Cursor must be a bounded string");
     }
+    // Old unscoped tokens cannot prove filter identity. IDs/order remain unchanged;
+    // callers with an older token restart pagination to obtain a scoped token.
     const position = decodeScopedCursor(input.cursor, scope, ["time", "id"]);
     if (position && !Number.isFinite(Date.parse(position.time))) throw new CapabilityError(400, "invalid_cursor", "Invalid cursor time");
-    const result = read({ ...filters, relevance_regions: regionsForPresentation(presentation), order: "latest",
-      cursor: position ? Buffer.from(JSON.stringify(position)).toString("base64url") : undefined });
+    const options = { ...filters, relevance_regions: regionsForPresentation(filters.presentation), order: "latest",
+      cursor: position ? Buffer.from(JSON.stringify(position)).toString("base64url") : undefined };
+    const result = kind === "events" ? context.store.listEvents(options) : context.store.listStories(options);
     const next = result.next_cursor ? JSON.parse(Buffer.from(result.next_cursor, "base64url").toString("utf8")) : null;
     return { ...result, next_cursor: encodeScopedCursor(scope, next), query };
   }
@@ -183,6 +196,11 @@ export function createAtlasCapabilities(context) {
     ...createMacroCapabilities(context, CapabilityError),
     eventsPage(input = {}) { return regionalPage("events", input); },
     storiesPage(input = {}) { return regionalPage("stories", input); },
+    stories(input = {}) {
+      const result = regionalPage("stories", input);
+      return envelope("stories_v1", result.items, { domain: input.domain, query: result.query },
+        { query: result.query, pagination: { next_cursor: result.next_cursor, count: result.items.length } });
+    },
     profiles() {
       return {
         contract_version: CONSUMER_CONTRACT_VERSION,
@@ -209,7 +227,7 @@ export function createAtlasCapabilities(context) {
       return envelope(
         "latest_events_v1",
         result.items.map(projectCompactEvent),
-        { domain },
+        { domain, query: result.query },
         { query: result.query, pagination: { next_cursor: result.next_cursor, count: result.items.length } }
       );
     },
@@ -251,10 +269,9 @@ export function createAtlasCapabilities(context) {
       const domain = validateDomain(input.domain);
       const country = validateCountry(input.country);
       const limit = clampLimit(input.limit, 12);
-      const presentation = validatePresentation(input.presentation);
-      if (!presentation) {
-        throw new CapabilityError(400, "invalid_presentation", `presentation must be one of: ${PRESENTATION_PROFILES.join(", ")}`);
-      }
+      const classification = classificationFilters(input);
+      const { presentation } = classification;
+      const query = classificationQuery({ ...input, ...classification }, "events", "brief_rank");
       const profileId = input.profile || "brief_compact_v1";
       if (!["brief_compact_v1", "evidence_pack_v1"].includes(profileId)) {
         throw new CapabilityError(400, "invalid_profile", "brief profile must be brief_compact_v1 or evidence_pack_v1");
@@ -265,9 +282,10 @@ export function createAtlasCapabilities(context) {
       const candidateFilters = {
         ...input,
         ...policy,
+        ...classification,
         domain,
         country,
-        from: laterTimestamp(input.from, policy.from),
+        from: laterTimestamp(classification.from, policy.from),
         cursor: undefined,
         limit: candidateLimit
       };
@@ -277,7 +295,7 @@ export function createAtlasCapabilities(context) {
             ...candidateFilters,
             regions: regionsForPresentation(presentation)
           }).items;
-      const selected = selectBriefEvents(candidates, { presentation, limit, now });
+      const selected = selectBriefEvents(candidates, { ...classification, limit, now });
       const summaries = selected.events;
       const events = profileId === "evidence_pack_v1"
         ? summaries.map((event) => context.store.getEvent(event.id) || event)
@@ -287,7 +305,7 @@ export function createAtlasCapabilities(context) {
         profileId === "evidence_pack_v1"
           ? { event_count: events.length, selection: selected.selection, events: events.map(projectEvidenceEvent) }
           : buildCompactBrief(events, sources, selected.selection, now);
-      return envelope(profileId, data, { domain });
+      return envelope(profileId, data, { domain, query }, { query });
     },
 
     changes(input = {}) {
@@ -339,7 +357,7 @@ export function createAtlasCapabilities(context) {
       if (input.exchange || input.symbol) {
         const exchange = String(input.exchange || "").trim().toUpperCase();
         const symbol = String(input.symbol || "").trim().toUpperCase();
-        if (!["TWSE", "TPEX"].includes(exchange) || !/^[A-Z0-9]{4,12}$/.test(symbol)) throw new CapabilityError(400, "invalid_stock_locator", "disclosures require a supported exchange and symbol");
+        if (!["TWSE","TPEX","NASDAQ","NYSE"].includes(exchange) || !(["NYSE","NASDAQ"].includes(exchange) ? /^[A-Z][A-Z0-9.-]{0,11}$/ : /^[A-Z0-9]{4,12}$/).test(symbol)) throw new CapabilityError(400, "invalid_stock_locator", "disclosures require a supported exchange and symbol");
         const resolved = context.store.resolveStockNewsIdentity(exchange, symbol);
         if (resolved.ambiguous) throw new CapabilityError(409, "ambiguous_stock_identity", "stock identity is not unique");
         if (!resolved.stock) throw new CapabilityError(404, "stock_not_found", "stock identity not found");
@@ -383,6 +401,9 @@ export function createAtlasCapabilities(context) {
         before_time: cursor?.time,
         before_id: cursor?.id
       });
+      if (result.items.some(item => item.rights?.usage_context !== context.config.contentUsageContext)) {
+        throw new CapabilityError(403, "content_usage_not_allowed", "Stored news rights do not permit the configured usage context");
+      }
       const items = result.items.map((item) => ({ ...projectDocument(item), companies: item.companies || [] }));
       const page = boundJsonItems(items, COMPANY_NEWS_BYTE_BUDGET);
       const last = page.items.at(-1);
@@ -403,14 +424,8 @@ export function createAtlasCapabilities(context) {
     companyNewsStock(input = {}) {
       const profile = "company_news_stock_v1";
       if (input.profile && input.profile !== profile) throw new CapabilityError(400, "invalid_profile", "invalid stock news profile");
-      const exchange = String(input.exchange || "").trim().toUpperCase();
-      const symbol = String(input.symbol || "").trim().toUpperCase();
-      if (!["TWSE", "TPEX"].includes(exchange)) throw new CapabilityError(400, "unsupported_exchange", "stock news supports TWSE and TPEX");
-      if (!/^[A-Z0-9]{4,12}$/.test(symbol)) throw new CapabilityError(400, "invalid_symbol", "invalid stock symbol");
-      const resolved = context.store.resolveStockNewsIdentity(exchange, symbol);
-      if (resolved.ambiguous) throw new CapabilityError(409, "ambiguous_stock_identity", "stock identity is not unique");
-      if (!resolved.stock) throw new CapabilityError(404, "stock_not_found", "stock identity not found");
-      const stock = resolved.stock;
+      const stock = exactStock(input);
+      const { exchange, symbol } = stock;
       const scope = { kind: profile, exchange, symbol, security_id: stock.security_id, company_id: stock.company_id };
       if (input.cursor != null && (typeof input.cursor !== "string" || input.cursor.length > 2000)) {
         throw new CapabilityError(400, "invalid_cursor", "stock news cursor must be a bounded string");
@@ -603,7 +618,7 @@ function decodeScopedCursor(value, scope, positionFields) {
     if (positionFields.some((field) => typeof parsed?.[field] !== "string" || !parsed[field])) throw new Error("position missing");
     return Object.fromEntries(positionFields.map((field) => [field, parsed[field]]));
   } catch {
-    throw new CapabilityError(400, "invalid_cursor", "cursor is invalid or belongs to a different company query");
+    throw new CapabilityError(400, "invalid_cursor", "cursor is invalid or belongs to a different query scope");
   }
 }
 
@@ -674,9 +689,9 @@ function validateCompanyNewsMarkets(value) {
     .filter(Boolean);
   const markets = requested.length > 0 ? requested : ["TWSE", "TPEX"];
   const normalized = [...new Set(markets.map((market) => String(market).trim().toUpperCase()))].sort();
-  const invalid = normalized.filter((market) => !["TWSE", "TPEX"].includes(market));
+  const invalid = normalized.filter((market) => !["TWSE", "TPEX", "NASDAQ", "NYSE"].includes(market));
   if (invalid.length > 0) {
-    throw new CapabilityError(400, "invalid_market", "company news market must be TWSE or TPEX");
+    throw new CapabilityError(400, "invalid_market", "unsupported company news market");
   }
   return normalized;
 }
@@ -708,6 +723,9 @@ function projectCompactEvent(event) {
     event_type: event.event_type,
     domain: event.primary_domain,
     primary_domain: event.primary_domain,
+    domains: event.domains || [],
+    secondary_domains: (event.domains || []).filter(entry => entry.domain !== event.primary_domain).map(entry => entry.domain),
+    geography: event.geography,
     publication_status: event.publication_status || "published",
     publication_reason: event.publication_reason || null,
     lifecycle: event.lifecycle,
@@ -846,4 +864,36 @@ function projectMedia(media) {
     policy_version: media.policy_version,
     policy_reason: media.policy_reason
   };
+}
+
+function classificationFilters(input) {
+  const presentation = validatePresentation(input.presentation);
+  if (!presentation) throw new CapabilityError(400, "invalid_presentation", `presentation must be one of: ${PRESENTATION_PROFILES.join(", ")}`);
+  const region_match = input.region_match ?? "related";
+  const domain_match = input.domain_match ?? "any";
+  if (!["direct", "related"].includes(region_match)) throw new CapabilityError(400, "invalid_region_match", "region_match must be direct or related");
+  if (!["primary", "any"].includes(domain_match)) throw new CapabilityError(400, "invalid_domain_match", "domain_match must be primary or any");
+  return { presentation, region_match, domain_match, domain: validateDomain(input.domain), country: validateCountry(input.country),
+    from: normalizeQueryTimestamp(input.from, "from"), to: normalizeQueryTimestamp(input.to, "to") };
+}
+
+function classificationQuery(filters, kind, ordering) {
+  const query = { presentation: filters.presentation, region_match: filters.region_match,
+    domain_match: filters.domain_match, ordering, coverage_scope: filters.domain ? "domain" : "global",
+    relationship: kind === "stories" && (filters.presentation !== "global" || (filters.domain && filters.domain_match === "primary") || filters.country)
+      ? "matching_event_stories" : kind };
+  for (const key of ["domain", "country", "entity", "event_type", "severity", "lifecycle", "verification", "status", "q", "from", "to"]) {
+    query[key] = filters[key] || null;
+  }
+  return query;
+}
+
+function normalizeQueryTimestamp(value, field) {
+  if (value === undefined || value === null || value === "") return undefined;
+  const text = String(value).trim();
+  const timestamp = /^\d{4}-\d{2}-\d{2}$/.test(text)
+    ? `${text}${field === "to" ? "T23:59:59.999Z" : "T00:00:00.000Z"}` : text;
+  const milliseconds = Date.parse(timestamp);
+  if (!Number.isFinite(milliseconds)) throw new CapabilityError(400, "invalid_date", `${field} must be a valid timestamp`);
+  return new Date(milliseconds).toISOString();
 }
