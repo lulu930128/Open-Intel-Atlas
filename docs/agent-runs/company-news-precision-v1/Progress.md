@@ -24,7 +24,7 @@
 - 正式離線 backup / apply：91 篇、84 Story 關聯；重跑 0 變更。
 - QA 發現鴻海等唯一兩字別名被過度排除，補正後重新備份並更新 25 篇／25 Story；最終重跑 0 變更。
 - 正式原始備份：.tmp/company-news-precision/formal-before.sqlite；短別名修正前備份 formal-before-alias.sqlite。
-- dry-run / copied / formal before-after 報告留在本目錄；含 exact provenance，不作為 source registry。
+- dry-run、副本與正式修復的原始報告含逐筆 provenance，保存在執行端本機。上列數字摘自這些報告。
 - 文件、原文、discovery observations 均未刪除；歷史 last_match 重算使用原始 target run 時間，不使用修復時間。
 
 ## Runtime / MCP
