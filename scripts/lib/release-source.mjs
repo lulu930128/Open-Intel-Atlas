@@ -1,0 +1,85 @@
+import { execFileSync } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { join, relative } from "node:path";
+import { rootInputs, sourceFiles, sourceRoots } from "./repository-files.mjs";
+
+// Files reached from outside the module graph (scheduled tasks, worker forks,
+// web entry points and published commands) must survive even a clean deletion.
+export const requiredEntries = [
+  ...rootInputs,
+  "scripts/atlas-scheduled.pyw", "scripts/atlas-tray-recovery.ps1", "scripts/atlas-tray.ps1",
+  "scripts/install-atlas-logon-task.ps1", "scripts/start-atlas-tray.vbs", "scripts/run-atlas.ps1",
+  "src/atlasServer.js", "src/atlasSearchReader.js", "src/atlasSearchWorker.js",
+  "src/atlasCollectionWorker.js", "src/newsroom/editionWorker.js",
+  "public/index.html", "public/domain.html", "public/stocks.html", "public/macro.html",
+  "public/atlas.html", "public/atlas/world-countries-lite.geojson"
+];
+
+const protectedPath = /(?:^|\/)(?:node_modules|data|logs|\.tmp|temp|__pycache__)(?:\/|$)|(?:^|\/)\.env(?:\.|$)|\.(?:db|sqlite3?|pyc|log)(?:-(?:wal|shm|journal))?$/i;
+const governed = path => rootInputs.includes(path) || sourceRoots.includes(path.split("/")[0]);
+
+function git(root, args, input) {
+  return execFileSync("git", args, { cwd: root, input, windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+}
+
+export function gitManifest(output) {
+  const manifest = new Map();
+  for (const record of output.split("\0").filter(Boolean)) {
+    const match = /^(100644|100755) (?:blob ([a-f0-9]+)|([a-f0-9]+) 0)\t([^\r\n\t]+)$/.exec(record);
+    if (!match) throw new Error("Release contains a link, unresolved entry or unsupported Git path");
+    const [, , head, staged, file] = match;
+    if (file !== ".env.example" && protectedPath.test(file)) throw new Error("Private or generated path in Git: " + file);
+    if (governed(file)) manifest.set(file, staged || head);
+  }
+  return manifest;
+}
+
+export function compareSource(expected, actual, required = requiredEntries) {
+  const errors = [];
+  for (const file of required) if (!expected.has(file)) errors.push("Missing release entry: " + file);
+  for (const [file, object] of expected) {
+    if (!actual.has(file)) errors.push("Missing on disk: " + file);
+    else if (actual.get(file) !== object) errors.push("Content differs: " + file);
+  }
+  for (const file of actual.keys()) {
+    if (!expected.has(file)) errors.push("Outside Git snapshot: " + file);
+  }
+  return errors;
+}
+
+// Read Git's actual clean-filtered object IDs in one process. No writes to the
+// index or object store, and no reliance on status, mtime or assume-unchanged.
+function diskManifest(root, expected) {
+  const paths = sourceFiles(root);
+  for (const file of rootInputs) {
+    const stat = lstatSync(join(root, file), { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error("Unexpected release input: " + file);
+    if (stat) paths.push(file);
+  }
+  const disk = new Map(paths.map(path => [path, null]));
+  // Unknown files are reported by name only. Never pass their contents to Git.
+  const known = paths.filter(file => expected.has(file));
+  if (known.length) {
+    const hashes = git(root, ["hash-object", "--stdin-paths"], known.join("\n") + "\n").trim().split(/\r?\n/);
+    if (hashes.length !== known.length) throw new Error("Incomplete Git object readback");
+    known.forEach((path, i) => disk.set(path, hashes[i]));
+  }
+  return disk;
+}
+
+export function verifySource(root, staged = false) {
+  const gitRoot = git(root, ["rev-parse", "--show-toplevel"]).trim();
+  if (relative(realpathSync(root), realpathSync(gitRoot))) throw new Error("Run source verification in the owning checkout");
+  const oid = () => git(root, ["rev-parse", "--verify", "HEAD"]).trim();
+  const commit = oid();
+  const snapshot = () => gitManifest(git(root, staged
+    ? ["ls-files", "--stage", "-z"]
+    : ["ls-tree", "-r", "--full-tree", "-z", commit]));
+  const expected = snapshot();
+  const disk = diskManifest(root, expected);
+  const errors = compareSource(expected, disk);
+  if (staged) errors.push(...compareSource(expected, snapshot()));
+  if (oid() !== commit) errors.push("HEAD changed during source verification");
+  if (errors.length) throw new Error(errors.join("\n"));
+  return { snapshot: staged ? "index" : "HEAD", commit, checked_files: disk.size };
+}

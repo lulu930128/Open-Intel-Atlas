@@ -3,25 +3,21 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
 import { createVerificationDirectory } from "./lib/verification-output.mjs";
-import { CONSUMER_CONTRACT_VERSION } from "../src/atlasCapabilities.js";
+import { CONSUMER_CONTRACT_VERSION } from "../src/contracts/consumer.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { SCHEMA_VERSION } from "../src/atlasSchema.js";
 import { loadConfig } from "../src/config.js";
+import {
+  REGIONAL_PRESENTATIONS as PRESENTATIONS, ENABLED_REGIONAL_SOURCE_IDS, DISABLED_REGIONAL_SOURCE_IDS
+} from "./lib/formal-regional-acceptance.mjs";
 
-const PRESENTATIONS = ["global", "east_asia", "taiwan_focus", "japan_focus"];
 const COUNTRY_PRESENTATION_CASES = [
   { country: "JP", presentation: "global" },
   { country: "US", presentation: "japan_focus" }
 ];
 const REGIONAL_SOURCES = [
-  { id: "tw-mofa-press-releases", expectedEnabled: true },
-  { id: "tw-ncdr-active-cap-alerts", expectedEnabled: true },
-  { id: "jp-mod-news", expectedEnabled: true },
-  { id: "jp-jpcert-alerts", expectedEnabled: true },
-  { id: "jp-jma-eqvol", expectedEnabled: true },
-  { id: "jp-fdma-disaster-info", expectedEnabled: true },
-  { id: "jp-ndl-diet-minutes", expectedEnabled: true },
-  { id: "jp-meti-latest", expectedEnabled: false }
+  ...ENABLED_REGIONAL_SOURCE_IDS.map(id => ({ id, expectedEnabled: true })),
+  ...DISABLED_REGIONAL_SOURCE_IDS.map(id => ({ id, expectedEnabled: false }))
 ];
 const sourcePath = resolve(parseSourcePath(process.argv.slice(2)));
 
@@ -62,7 +58,9 @@ try {
 
   expectEqual(errors, "health contract", health.contract_version, CONSUMER_CONTRACT_VERSION);
   expectEqual(errors, "schema version", health.storage?.schema_version, SCHEMA_VERSION);
-  expectEqual(errors, "registered source count", health.storage?.sources, 43);
+  expectEqual(errors, "registered source count", health.storage?.sources, runtime.registry.all.length);
+  expectJsonEqual(errors, "registered source IDs", sources.map(source => source.id).sort(),
+    runtime.registry.all.map(source => source.id).sort());
   expectEqual(errors, "scheduler enabled", health.scheduler?.enabled, false);
   expectEqual(errors, "profile contract", profileEnvelope.contract_version, CONSUMER_CONTRACT_VERSION);
 

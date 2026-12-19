@@ -1,3 +1,7 @@
+import { APP_VERSION } from "../../src/config.js";
+import { CONSUMER_CONTRACT_VERSION } from "../../src/contracts/consumer.js";
+import { SCHEMA_VERSION } from "../../src/atlasSchema.js";
+
 export const REGIONAL_PRESENTATIONS = ["global", "east_asia", "taiwan_focus", "japan_focus"];
 export const ENABLED_REGIONAL_SOURCE_IDS = [
   "tw-mofa-press-releases",
@@ -13,9 +17,9 @@ export const DISABLED_REGIONAL_SOURCE_IDS = ["jp-meti-latest"];
 export function evaluateFormalRuntime({ health, sources, presentations }) {
   const errors = [];
   if (health?.ok !== true) errors.push("health did not report ok=true");
-  if (health?.version !== "1.4.0") errors.push(`expected runtime version 1.4.0, received ${health?.version ?? "missing"}`);
-  if (health?.contract_version !== "1.2") errors.push(`expected consumer contract 1.2, received ${health?.contract_version ?? "missing"}`);
-  if (health?.storage?.schema_version !== 13) errors.push(`expected schema 13, received ${health?.storage?.schema_version ?? "missing"}`);
+  if (health?.version !== APP_VERSION) errors.push(`expected runtime version ${APP_VERSION}, received ${health?.version ?? "missing"}`);
+  if (health?.contract_version !== CONSUMER_CONTRACT_VERSION) errors.push(`expected consumer contract ${CONSUMER_CONTRACT_VERSION}, received ${health?.contract_version ?? "missing"}`);
+  if (health?.storage?.schema_version !== SCHEMA_VERSION) errors.push(`expected schema ${SCHEMA_VERSION}, received ${health?.storage?.schema_version ?? "missing"}`);
   if (health?.storage?.sources !== sources?.length) errors.push(`registered source count differs from the source registry, received ${health?.storage?.sources ?? "missing"}`);
   if (health?.scheduler?.enabled !== true) errors.push("formal scheduler is not enabled");
 
@@ -35,8 +39,8 @@ export function evaluateFormalRuntime({ health, sources, presentations }) {
     const result = presentations?.[presentation];
     if (!result) errors.push(`missing ${presentation} REST/MCP result`);
     else {
-      if (result.rest_contract !== "1.2") errors.push(`${presentation} REST contract is not 1.2`);
-      if (result.mcp_contract !== "1.2") errors.push(`${presentation} MCP contract is not 1.2`);
+      if (result.rest_contract !== CONSUMER_CONTRACT_VERSION) errors.push(`${presentation} REST contract is not ${CONSUMER_CONTRACT_VERSION}`);
+      if (result.mcp_contract !== CONSUMER_CONTRACT_VERSION) errors.push(`${presentation} MCP contract is not ${CONSUMER_CONTRACT_VERSION}`);
       if (result.rest_presentation !== presentation) errors.push(`${presentation} REST selection did not preserve presentation`);
       if (result.mcp_presentation !== presentation) errors.push(`${presentation} MCP selection did not preserve presentation`);
       if (result.parity !== true) errors.push(`${presentation} REST/MCP ordered IDs or coverage gaps differ`);

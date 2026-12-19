@@ -3,21 +3,14 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
 import { createVerificationDirectory } from "./lib/verification-output.mjs";
-import { CONSUMER_CONTRACT_VERSION } from "../src/atlasCapabilities.js";
+import { CONSUMER_CONTRACT_VERSION } from "../src/contracts/consumer.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { SCHEMA_VERSION } from "../src/atlasSchema.js";
 import { loadConfig } from "../src/config.js";
+import {
+  REGIONAL_PRESENTATIONS as PRESENTATIONS, ENABLED_REGIONAL_SOURCE_IDS as LIVE_SOURCE_IDS
+} from "./lib/formal-regional-acceptance.mjs";
 
-const PRESENTATIONS = ["global", "east_asia", "taiwan_focus", "japan_focus"];
-const LIVE_SOURCE_IDS = [
-  "tw-mofa-press-releases",
-  "tw-ncdr-active-cap-alerts",
-  "jp-mod-news",
-  "jp-jpcert-alerts",
-  "jp-jma-eqvol",
-  "jp-fdma-disaster-info",
-  "jp-ndl-diet-minutes"
-];
 const sourcePath = resolve(parseSourcePath(process.argv.slice(2)));
 
 if (!existsSync(sourcePath)) fail(`Atlas database does not exist: ${sourcePath}`);
@@ -103,7 +96,7 @@ try {
   const health = await getJson(`${baseUrl}/api/v1/health`);
   expectEqual(errors, "health contract", health.contract_version, CONSUMER_CONTRACT_VERSION);
   expectEqual(errors, "schema version", health.storage?.schema_version, SCHEMA_VERSION);
-  expectEqual(errors, "registered source count", health.storage?.sources, 43);
+  expectEqual(errors, "registered source count", health.storage?.sources, runtime.registry.all.length);
   expectEqual(errors, "scheduler enabled", health.scheduler?.enabled, false);
 
   const presentations = {};
