@@ -8,7 +8,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$windowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 $existingRecovery = Get-ScheduledTask -TaskName $RecoveryTaskName -ErrorAction SilentlyContinue
 
@@ -31,11 +30,15 @@ if ($Uninstall) {
     exit 0
 }
 
-$runner = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "atlas-tray.ps1")).Path
-$recoveryRunner = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "atlas-tray-recovery.ps1")).Path
-$projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
-$pausePath = Join-Path $projectRoot "data\runtime\atlas-tray.paused"
-$recoveryLogPath = Join-Path $projectRoot "data\logs\atlas-tray-recovery.log"
+$runner = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "atlas-scheduled.pyw")).Path
+foreach ($file in @("atlas-tray.ps1", "atlas-tray-recovery.ps1")) {
+    [void](Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $file))
+}
+$pythonw = (Get-Command -Name pythonw.exe -CommandType Application -ErrorAction Stop |
+    Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1).Source
+if (-not $pythonw -or $TaskName -match '[\x00-\x1f"\\*?\[\]]' -or [string]::IsNullOrWhiteSpace($TaskName)) {
+    throw "A local pythonw.exe and a literal task name are required."
+}
 
 if (($existing -or $existingRecovery) -and -not $Force) {
     throw "One or more Atlas scheduled tasks already exist. Re-run with -Force only if you intend to replace their definitions."
@@ -43,8 +46,8 @@ if (($existing -or $existingRecovery) -and -not $Force) {
 
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-$arguments = "-NoLogo -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`""
-$action = New-ScheduledTaskAction -Execute $windowsPowerShell -Argument $arguments -WorkingDirectory (Split-Path -Parent $runner)
+$arguments = '-I -B -S "' + $runner + '" tray'
+$action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $PSScriptRoot
 $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
@@ -58,8 +61,8 @@ $settings = New-ScheduledTaskSettingsSet `
 $task = New-ScheduledTask -Action $action -Trigger $logonTrigger -Principal $principal -Settings $settings `
     -Description "Run the Open Intel Atlas tray at user logon; the tray owns the local backend lifecycle."
 
-$recoveryArguments = "-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$recoveryRunner`" -TaskName `"$TaskName`" -PausePath `"$pausePath`" -LogPath `"$recoveryLogPath`""
-$recoveryAction = New-ScheduledTaskAction -Execute $windowsPowerShell -Argument $recoveryArguments -WorkingDirectory (Split-Path -Parent $recoveryRunner)
+$recoveryArguments = '-I -B -S "' + $runner + '" recovery "' + $TaskName + '"'
+$recoveryAction = New-ScheduledTaskAction -Execute $pythonw -Argument $recoveryArguments -WorkingDirectory $PSScriptRoot
 $recoveryTrigger = New-ScheduledTaskTrigger `
     -Once `
     -At ((Get-Date).AddMinutes(1)) `

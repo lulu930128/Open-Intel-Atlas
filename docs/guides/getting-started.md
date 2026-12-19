@@ -4,7 +4,7 @@
 
 - Node.js 24 以上；儲存使用內建的 `node:sqlite`。
 - npm 與 Git。
-- Windows 托盤流程另外需要 Windows PowerShell；直接 Node 啟動與托盤管理是不同入口。
+- Windows 托盤使用 Windows PowerShell。選用登入自啟和復原排程時，另需本機的 Python 3 `pythonw.exe`。無須安裝 Python 套件。
 
 先確認既有工具，不需要重複安裝：
 
@@ -76,5 +76,9 @@ wscript.exe .\scripts\start-atlas-tray.vbs
 ```
 
 Tray 提供開啟頁面、啟停、重啟與狀態檢查，只管理自己建立的程序。登入自啟動屬選用系統變更，先閱讀 [install-atlas-logon-task.ps1](../../scripts/install-atlas-logon-task.ps1) 的參數與行為，再自行決定是否安裝。
+
+登入自啟和每分鐘復原共用[無主控台入口](../../scripts/atlas-scheduled.pyw)。安裝時記下本機 `pythonw.exe` 的完整路徑，跳過 WindowsApps 的商店別名。入口以 `CREATE_NO_WINDOW` 啟動既有的 PowerShell 腳本，等候它結束並傳回退出碼。Windows Terminal 可能在 PowerShell 處理 `-WindowStyle Hidden` 前就跳到前景，因此兩項排程都使用這個入口。手動啟動的 VBS 和原 Tray 所有權維持原狀。
+
+可用 `Get-ScheduledTask -TaskName 'Open Intel Atlas','Open Intel Atlas Recovery'` 檢查兩項操作，以及 `Get-ScheduledTaskInfo` 檢查上次結果。正常狀態下主工作持續執行，復原檢查短暫執行後回到待命。從托盤選單主動退出會暫停復原。更動 Python 安裝位置後，請核對兩項排程使用的路徑。
 
 資料保存、更新與故障排查見[維運指南](operations.md)。
