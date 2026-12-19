@@ -8,3 +8,7 @@ data/runtime/
 logs/
 *.log
 /.tmp/
+/temp/
+/data/backups/
+__pycache__/
+*.pyc

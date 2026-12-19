@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 import { createIntelDocument, dedupeDocuments } from "../src/documents/normalize.js";
@@ -39,7 +39,7 @@ test("同來源重複文件會在寫入前去重", () => {
 });
 
 test("collector、canonical store、v1 API 與舊前端相容層可端到端運作", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-test-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-test-"));
   const dbPath = join(tempRoot, "atlas.sqlite");
   const source = fixtureSource();
   const registry = {

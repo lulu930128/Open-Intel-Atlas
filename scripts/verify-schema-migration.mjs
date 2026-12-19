@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { SCHEMA_VERSION } from "../src/atlasSchema.js";
 
@@ -11,7 +12,7 @@ if (!existsSync(sourcePath)) {
   fail(`Atlas database does not exist: ${sourcePath}`);
 }
 
-const temporaryDirectory = mkdtempSync(join(tmpdir(), "open-intel-atlas-migration-"));
+const temporaryDirectory = createVerificationDirectory("migration");
 const copyPath = join(temporaryDirectory, "atlas.sqlite");
 let sourceDatabase = null;
 let snapshotDatabase = null;
@@ -20,7 +21,7 @@ let migratedStore = null;
 try {
   sourceDatabase = new DatabaseSync(sourcePath, { readOnly: true });
   sourceDatabase.exec("PRAGMA query_only = ON");
-  const copiedPages = await backup(sourceDatabase, copyPath);
+  const copiedPages = await backupVerificationDatabase(sourceDatabase, copyPath);
   sourceDatabase.close();
   sourceDatabase = null;
 

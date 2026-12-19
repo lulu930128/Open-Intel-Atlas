@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { applyClassificationConvergence } from "../src/atlasReprocess.js";
 
 const sourcePath = resolve(process.argv[2] || "data/db/atlas.sqlite");
-const directory = mkdtempSync(join(tmpdir(), "atlas-classification-copy-"));
+const directory = createVerificationDirectory("classification-copy");
 const copyPath = join(directory, "atlas.sqlite");
 const source = new DatabaseSync(sourcePath, { readOnly: true });
-try { source.exec("PRAGMA query_only = ON"); await backup(source, copyPath); } finally { source.close(); }
+try { source.exec("PRAGMA query_only = ON"); await backupVerificationDatabase(source, copyPath); } finally { source.close(); }
 const store = openAtlasStore(copyPath);
 const lineage = () => Object.fromEntries(["documents", "stories", "events", "event_evidence", "document_observations"].map((name) => [name, Number(store.db.prepare(`SELECT COUNT(*) count FROM ${name}`).get().count)]));
 const preservedPayload = () => createHash("sha256").update(JSON.stringify(store.db.prepare("SELECT id, title, summary, raw_metadata_json, published_at, observed_at, fetched_at, first_seen_at, last_seen_at FROM documents ORDER BY id").all())).digest("hex");

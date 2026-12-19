@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -67,7 +67,7 @@ test("active official identifier 只在 authority + scope 內唯一", () => {
 });
 
 test("v5-style aliases additive migration 保留資料並補 normalized provenance 欄位", () => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-entity-v6-migration-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-entity-v6-migration-"));
   const path = join(root, "atlas.sqlite");
   let store = openAtlasStore(path);
   const now = "2026-08-30T00:00:00.000Z";
@@ -108,7 +108,7 @@ function columnNames(store, table) {
 }
 
 function withStore(run) {
-  const root = mkdtempSync(join(tmpdir(), "atlas-entity-v6-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-entity-v6-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   try {
     run(store);

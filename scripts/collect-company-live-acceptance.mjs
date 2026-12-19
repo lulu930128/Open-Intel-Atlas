@@ -1,6 +1,4 @@
-import { existsSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { newVerificationDatabase } from "./lib/verification-backup.mjs";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { loadConfig } from "../src/config.js";
 
@@ -12,15 +10,12 @@ const SOURCE_IDS = Object.freeze([
   "tpex-material-info"
 ]);
 
-const root = fileURLToPath(new URL("..", import.meta.url));
-const databasePath = resolve(root, process.argv[2] || "data/runtime/company-live-acceptance/atlas.sqlite");
-const relativePath = relative(root, databasePath);
-
-if (relativePath.startsWith(`..${sep}`) || relativePath === ".." || relativePath === "") {
-  fail("Acceptance database must be a new file below the repository root.");
-}
-if (existsSync(databasePath)) {
-  fail(`Refusing to overwrite an existing acceptance database: ${databasePath}`);
+let databasePath;
+try {
+  databasePath = newVerificationDatabase("company-live-acceptance", process.argv[2]);
+} catch (error) {
+  console.error("Cannot create acceptance database:", error.message);
+  process.exit(2);
 }
 
 const config = loadConfig({
@@ -29,7 +24,8 @@ const config = loadConfig({
   ATLAS_COLLECT_ON_START: "false",
   ATLAS_DB_PATH: databasePath
 });
-const runtime = createAtlasRuntime({ config });
+config.endpointStatePath = null;
+const runtime = createAtlasRuntime({ config, endpointStatePath: null });
 const results = [];
 
 try {
@@ -47,9 +43,4 @@ try {
   if (failures.length > 0) process.exitCode = 1;
 } finally {
   await runtime.close();
-}
-
-function fail(message) {
-  process.stderr.write(`${message}\n`);
-  process.exit(2);
 }

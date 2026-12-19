@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startEditionReader } from "../src/newsroom/editionWorker.js";
@@ -52,7 +52,7 @@ test("精選執行緒建立失敗仍立即回退，重試失敗後能關閉", as
 // are replaced. No database, listener, tray, model or source is started.
 test("正式入口半途失敗會釋放已取得的資源並以非零狀態退出", () => {
   const entry = new URL("../src/atlasServer.js", import.meta.url).href;
-  const root = mkdtempSync(join(tmpdir(), "atlas-startup-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-startup-"));
   const { SystemDrive, ProgramData, SystemRoot, TEMP, TMP, TMPDIR, PROJECT_TEST_TEMP } = process.env;
   for (const stage of ["store", "runtime"]) {
     const child = spawnSync(process.execPath, ["--input-type=module"], {

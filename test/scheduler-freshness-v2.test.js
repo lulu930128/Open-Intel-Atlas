@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -367,7 +367,7 @@ function fixtureRegistry(sources) {
 }
 
 function withTempDatabase(callback) {
-  const directory = mkdtempSync(join(tmpdir(), "atlas-scheduler-test-"));
+  const directory = mkdtempSync(join(verificationRoot(), "atlas-scheduler-test-"));
   try {
     return callback(join(directory, "atlas.sqlite"));
   } finally {
@@ -387,7 +387,7 @@ function withTempStore(callback) {
 }
 
 async function withTempStoreAsync(callback) {
-  const directory = mkdtempSync(join(tmpdir(), "atlas-scheduler-test-"));
+  const directory = mkdtempSync(join(verificationRoot(), "atlas-scheduler-test-"));
   const store = openAtlasStore(join(directory, "atlas.sqlite"));
   try {
     return await callback(store);

@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 import { deriveRegionalRelevance, evaluateDocumentPromotion } from "../src/atlasPromotion.js";
 import { planRegionalReprocess } from "../src/atlasReprocess.js";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
@@ -12,7 +13,7 @@ const options = parseArguments(process.argv.slice(2));
 const sourcePath = resolve(options.sourceDb);
 if (!existsSync(sourcePath)) fail(`Atlas database does not exist: ${sourcePath}`);
 
-const temporaryDirectory = mkdtempSync(join(tmpdir(), "open-intel-atlas-reprocess-audit-"));
+const temporaryDirectory = createVerificationDirectory("reprocess-audit");
 const copyPath = join(temporaryDirectory, "atlas.sqlite");
 const evaluatedAt = new Date().toISOString();
 let sourceDatabase = null;
@@ -21,7 +22,7 @@ let store = null;
 try {
   sourceDatabase = new DatabaseSync(sourcePath, { readOnly: true });
   sourceDatabase.exec("PRAGMA query_only = ON");
-  const copiedPages = await backup(sourceDatabase, copyPath);
+  const copiedPages = await backupVerificationDatabase(sourceDatabase, copyPath);
   sourceDatabase.close();
   sourceDatabase = null;
 

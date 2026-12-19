@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,7 +14,7 @@ import { createIntelDocument } from "../src/documents/normalize.js";
 
 const clock = () => new Date("2026-10-30T00:00:00.000Z");
 async function fixture(t, readerOptions = {}) {
-  const dbPath = join(mkdtempSync(join(tmpdir(), "atlas-search-")), "atlas.sqlite");
+  const dbPath = join(mkdtempSync(join(verificationRoot(), "atlas-search-")), "atlas.sqlite");
   const config = loadConfig({ ATLAS_DB_PATH: dbPath, ATLAS_AUTO_COLLECT: "false" });
   config.port = 0;
   const source = {
@@ -284,7 +284,7 @@ test("排隊使用原始時限，取消及關機不會留下等待者或重疊�
 });
 
 test("讀取不可共用的記憶體資料庫或缺少的檔案會回報 503，不建立新檔", async () => {
-  const missing = join(mkdtempSync(join(tmpdir(), "atlas-search-missing-")), "missing.sqlite");
+  const missing = join(mkdtempSync(join(verificationRoot(), "atlas-search-missing-")), "missing.sqlite");
   for (const dbPath of [":memory:", missing]) {
     const reader = createSearchReader({ dbPath });
     try {

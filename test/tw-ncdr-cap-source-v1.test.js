@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -80,7 +80,7 @@ test("NCDR feed 移除 Public Domain 宣告時 fail closed", async () => {
 });
 
 test("NCDR isolated store 重跑冪等，只建立 TW relevance、不建立假 location", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-tw-ncdr-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-tw-ncdr-"));
   const config = loadConfig({
     ...process.env,
     ATLAS_AUTO_COLLECT: "false",

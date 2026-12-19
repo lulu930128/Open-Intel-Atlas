@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -15,7 +15,7 @@ import { createIntelDocument } from "../src/documents/normalize.js";
 const NOW = "2026-08-30T12:00:00.000Z";
 
 test("bounded regional reprocess 在 schema-only copy apply-twice 保持冪等且不改 event country", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-reprocess-test-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-reprocess-test-"));
   const config = loadConfig({
     ...process.env,
     ATLAS_AUTO_COLLECT: "false",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, copyFileSync, renameSync, existsSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -12,7 +12,7 @@ import { loadConfig } from "../src/config.js";
 import { createCollector } from "../src/atlasCollector.js";
 
 test("offline stage, retry, missing and wrong archive, byte parity and rollback", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "ola-split-"));
+  const dir = mkdtempSync(join(verificationRoot(), "ola-split-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   const path = name => join(dir, name);
   const snapshot = path("snapshot.sqlite"), work = path("stage"), main = path("main.sqlite"), raw = path("raw.sqlite");

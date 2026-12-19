@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -37,7 +37,7 @@ test("Yahoo targets are one source with five independently scheduled targets", (
 });
 
 function withStore(run) {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-v7-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-v7-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   try {
     run(store);

@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 // Exercise the wrapper with two harmless scripts. Do not register tasks,
 // start another tray, touch production data or depend on a visible desktop.
 test("Windows 登入及復原入口不配置主控台，傳回既有工作退出碼", { skip: process.platform !== "win32" }, t => {
-  const { SystemRoot, Path, ProgramData, PROJECT_TEST_TEMP } = process.env;
+  const { SystemRoot, Path, ProgramData } = process.env;
   const system = join(SystemRoot, "System32");
-  const root = mkdtempSync(join(PROJECT_TEST_TEMP || tmpdir(), "atlas scheduled "));
+  const root = mkdtempSync(join(verificationRoot(), "atlas scheduled "));
   const env = {
     SystemRoot, WINDIR: SystemRoot, SystemDrive: SystemRoot.slice(0, 2),
     ProgramData: ProgramData && !ProgramData.includes("%") ? ProgramData : join(dirname(SystemRoot), "ProgramData"),

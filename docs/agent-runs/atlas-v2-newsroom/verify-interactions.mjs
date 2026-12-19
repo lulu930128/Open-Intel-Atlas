@@ -1,5 +1,9 @@
 // Run from the repository root. Optional argument: file URL of an existing Playwright module.
-const { chromium } = await import(process.argv[2] || "playwright");
+import { createVerificationDirectory } from "../../../scripts/lib/verification-output.mjs";
+const dir = createVerificationDirectory("atlas-v2-interactions");
+for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
+console.log("Verification output", dir);
+const { chromium } = await import(process.argv.slice(2).find(arg => !arg.startsWith("--")) || "playwright");
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 const browser = await chromium.launch({headless:true});
@@ -26,16 +30,16 @@ for(const width of [1440,390]) {
  assert.deepEqual(await page.evaluate(()=>{const ids=[...document.querySelectorAll('[id]')].map(e=>e.id); return ids.filter((id,i)=>ids.indexOf(id)!==i);}),[]);
  await page.locator('nav [data-open-status]').click(); await page.waitForSelector('#status-dialog[open]');
  assert.ok((await page.locator('#status-content').innerText()).includes('已知來源缺口'));
- await page.screenshot({path:`.tmp/atlas-v2-proof/status-${width}.png`}); await dialogCheck('#status-dialog');
+ await page.screenshot({path:`${dir}/status-${width}.png`}); await dialogCheck('#status-dialog');
  await page.keyboard.press('/'); await page.waitForSelector('#search-dialog[open]');
  await page.waitForFunction(()=>document.querySelector('#newsroom-search-input')===document.activeElement);
  await page.locator('#newsroom-search-input').fill('2330'); await page.locator('#search-form button').click();
  await page.waitForFunction(()=>document.querySelector('#search-results').textContent.includes('2330') && !document.querySelector('#search-results').textContent.includes('搜尋中'));
  assert.ok(await page.locator('#search-results a[href*="stocks.html"]').count());
- await page.screenshot({path:`.tmp/atlas-v2-proof/search-${width}.png`}); await dialogCheck('#search-dialog');
+ await page.screenshot({path:`${dir}/search-${width}.png`}); await dialogCheck('#search-dialog');
  await page.locator('#latest-stories [data-detail-id]').first().click();
  await page.waitForSelector('#detail-dialog .evidence-record a');
- await page.screenshot({path:`.tmp/atlas-v2-proof/story-detail-${width}.png`}); await dialogCheck('#detail-dialog');
+ await page.screenshot({path:`${dir}/story-detail-${width}.png`}); await dialogCheck('#detail-dialog');
  for(const region of ['east_asia','taiwan_focus','japan_focus','global']) {
    await page.locator(`label:has(input[value="${region}"])`).click();
    await page.waitForSelector('#lead-story[aria-busy="false"]');
@@ -90,4 +94,4 @@ for(const width of [1440,390]) {
 }
 assert.deepEqual(errors,[]); assert.deepEqual(failures,[]);
 console.log(JSON.stringify({results,errors,failures},null,2));
-} finally {writeFileSync(`.tmp/atlas-v2-proof/${process.argv.includes('--home-only') ? 'home-interactions' : 'interactions'}.json`,JSON.stringify({results,errors,failures},null,2)); await browser.close();}
+} finally {writeFileSync(`${dir}/${process.argv.includes('--home-only') ? 'home-interactions' : 'interactions'}.json`,JSON.stringify({results,errors,failures},null,2)); await browser.close();}

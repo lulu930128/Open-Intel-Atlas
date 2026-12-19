@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { createLocalSummaries, summarizeReports, validSummary } from "../src/newsroom/localSummaries.js";
 import { startEditionReader } from "../src/newsroom/editionWorker.js";
@@ -209,7 +209,7 @@ test("已整合的事件帶出同一事件各家原連結，保持查證狀態�
 });
 
 test("正式讀取模式用唯讀工作執行緒預備精選，同版請求共用快照並可正常關閉", async t => {
-  const dbPath = join(mkdtempSync(join(tmpdir(), "edition-")), "test.sqlite");
+  const dbPath = join(mkdtempSync(join(verificationRoot(), "edition-")), "test.sqlite");
   openAtlasStore(dbPath).close();
   const service = startEditionReader({ dbPath, contentUsageContext: "unreviewed", newsroomModel: null });
   t.after(() => service.close());

@@ -6,7 +6,7 @@ const roots = ["src", "public", "scripts", "test"];
 const files = roots.flatMap((root) => (existsSync(root) ? walk(root) : [])).filter((file) => extname(file) === ".js" || extname(file) === ".mjs");
 
 for (const file of files) {
-  const result = spawnSync(process.execPath, ["--check", file], { stdio: "inherit" });
+  const result = spawnSync(process.execPath, ["--check", file], { stdio: "inherit", windowsHide: true });
   if (result.status !== 0) process.exit(result.status || 1);
 }
 

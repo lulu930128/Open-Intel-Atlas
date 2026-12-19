@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -98,7 +98,7 @@ function fixtureSource() {
 }
 
 function withStore(run) {
-  const root = mkdtempSync(join(tmpdir(), "atlas-entity-pipeline-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-entity-pipeline-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   try {
     run(store);

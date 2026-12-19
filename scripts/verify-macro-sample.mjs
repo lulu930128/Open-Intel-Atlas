@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { createHttpClient } from "../src/atlasHttp.js";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
@@ -11,11 +11,15 @@ if (process.argv.length !== 3 || process.argv[2] !== "--live") {
   console.error("Usage: node scripts/verify-macro-sample.mjs --live (7 bounded BLS requests; temporary SQLite only)");
   process.exit(1);
 }
-const dir = mkdtempSync(join(tmpdir(), "atlas-macro-live-"));
-const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_COLLECT_ON_START: "false", ATLAS_DB_PATH: join(dir,"atlas.sqlite"), HOST:"127.0.0.1",
+const directory = createVerificationDirectory("macro-v1-live");
+const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_COLLECT_ON_START: "false", ATLAS_DB_PATH: join(directory,"atlas.sqlite"), HOST:"127.0.0.1",
+  ATLAS_ENDPOINT_STATE_PATH:join(directory,"atlas-endpoint.json"),
   SOURCE_BLS_MACRO_CALENDAR_ENABLED:"true", SOURCE_BLS_CPI_RELEASE_ENABLED:"true", SOURCE_BLS_PPI_RELEASE_ENABLED:"true" });
 config.port = 0;
-const all = buildSourceRegistry(config).all.filter((source) => source.id.startsWith("bls-"));
+// Only the CPI/PPI calendar and release tables fit this seven-request sample.
+const sources = buildSourceRegistry(config);
+const all = ["bls-macro-calendar","bls-cpi-release","bls-ppi-release"].map(id => sources.get(id));
+assert.ok(all.every(source => source?.enabled), "BLS CPI/PPI sample sources must be enabled");
 const registry = { all, enabled: all, get: (id) => all.find((s) => s.id === id) };
 const upstream = createHttpClient(config.http), captured = new Map();
 let replay = false, requestCount = 0;
@@ -27,7 +31,7 @@ const http = { async getText(url, options) {
   captured.set(String(url), result);
   return result;
 } };
-const runtime = createAtlasRuntime({ config, registry, http });
+const runtime = createAtlasRuntime({ config, registry, http, endpointStatePath: config.endpointStatePath });
 const report = { checked_at:new Date().toISOString(), proof_kind:"isolated_live_sample", production_adopted:false, release_window_latency_verified:false, runs:[] };
 try {
   for (const source of all) {
@@ -66,11 +70,7 @@ try {
   process.exitCode=1;
 } finally {
   await runtime.close();
-  // Only remove the exact directory returned by mkdtemp, after checking its parent.
-  assert.equal(resolve(dir,".."),resolve(tmpdir()));
-  rmSync(dir,{recursive:true,force:true});
-  const output=resolve(".tmp/macro-v1-live-proof.json");
-  mkdirSync(resolve(".tmp"),{recursive:true});
-  writeFileSync(output,JSON.stringify(report,null,2)+"\n");
+  const output=join(directory,"macro-v1-live-proof.json");
+  writeFileSync(output,JSON.stringify(report,null,2)+"\n",{flag:"wx"});
   console.log(JSON.stringify({ok:report.ok,requests:report.request_count,observations:report.observation_count,output,error:report.error},null,2));
 }

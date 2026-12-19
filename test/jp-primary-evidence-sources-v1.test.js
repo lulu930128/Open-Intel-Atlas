@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -138,7 +138,7 @@ test("三來源對 valid empty／unknown shape 如實回傳 0 Documents", async 
 });
 
 test("三來源 isolated store 重跑冪等，FDMA 只有 regional relevance、沒有假 event country", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-jp-primary-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-jp-primary-"));
   const config = loadConfig({
     ...process.env,
     ATLAS_AUTO_COLLECT: "false",

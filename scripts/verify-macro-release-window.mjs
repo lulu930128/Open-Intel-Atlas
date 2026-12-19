@@ -1,19 +1,23 @@
 // Read-only evidence capture. Invoke during a real release window; this does not schedule or fetch providers.
 import {openAtlasStore} from "../src/atlasStore.js";
-import {readFileSync,mkdirSync,writeFileSync} from "node:fs";
-import {resolve,join} from "node:path";
+import {loadConfig} from "../src/config.js";
+import {readFileSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
 import {createHash} from "node:crypto";
 import {MACRO_GROUP_METADATA} from "../src/macro/indicators.js";
 import {releaseCoverage} from "../src/macro/coverage.js";
 import {releaseObservations} from "../src/macro/store.js";
 import {watchPolicy} from "../src/macro/scheduler.js";
 import {macroProjection} from "./lib/macro-parity.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 const id=process.argv[2];
 if(!/^[A-Z]{2}_[A-Z0-9_]+_[A-Za-z0-9_.-]+$/.test(id||"")||id.length>180)throw Error("Usage: node scripts/verify-macro-release-window.mjs RELEASE_ID");
-const endpoint=JSON.parse(readFileSync("data/runtime/atlas-endpoint.json","utf8"));
+const directory=createVerificationDirectory("macro-release-windows");
+const config=loadConfig();
+if(!config.endpointStatePath)throw Error("Release window verification requires a configured Atlas runtime endpoint");
+const endpoint=JSON.parse(readFileSync(config.endpointStatePath,"utf8"));
 const base=new URL(endpoint.base_url);
 if(!["127.0.0.1","localhost","[::1]"].includes(base.hostname))throw Error("Expected loopback endpoint");
-const config=(await import("../src/config.js")).loadConfig();
 const store=openAtlasStore(config.dbPath,{readOnly:true});
 const db=store.db;
 try{
@@ -54,6 +58,6 @@ try{
     rest_projection:macroProjection(rest),mcp_projection:macroProjection(mcp),
     release_window_latency_verified:false,
     limitations:["Watch entry records scheduler evaluation, not lease acquisition; attempts provide separate evidence.","Missing historic watch records remain unknown.","Official embargo timestamp is not independently observed provider publication.","Human review of complete real-window evidence is required before acceptance."]};
-  const dir=resolve("data/runtime/macro-release-windows");mkdirSync(dir,{recursive:true});const output=join(dir,`${id}-${now.replace(/[:.]/g,"-")}.json`);writeFileSync(output,JSON.stringify(report,null,2),{flag:"wx"});
+  const output=join(directory,`${id}-${now.replace(/[:.]/g,"-")}.json`);writeFileSync(output,JSON.stringify(report,null,2),{flag:"wx"});
   console.log(JSON.stringify({output,parity:report.parity,capture_window_status:report.capture_window_status,verified:false}));if(!report.parity)process.exitCode=1;
 }finally{store.close();}

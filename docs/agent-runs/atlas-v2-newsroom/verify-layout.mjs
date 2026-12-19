@@ -1,9 +1,11 @@
 // Run from the repository root. Optional argument: file URL of an existing Playwright module.
-const { chromium } = await import(process.argv[2] || "playwright");
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createVerificationDirectory } from "../../../scripts/lib/verification-output.mjs";
+const dir = createVerificationDirectory("atlas-v2-layout");
+for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
+console.log("Verification output", dir);
+const { chromium } = await import(process.argv.slice(2).find(arg => !arg.startsWith("--")) || "playwright");
+import { writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-const dir = '.tmp/atlas-v2-proof';
-mkdirSync(dir, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext();
 const page = await context.newPage();

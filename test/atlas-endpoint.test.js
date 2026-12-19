@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { loadConfig } from "../src/config.js";
 
 test("readiness publication, isolated opt-in, restart and old shutdown cannot overwrite successor", async () => {
-  const root = await mkdtemp(join(tmpdir(), "atlas-endpoint-"));
+  const root = await mkdtemp(join(verificationRoot(), "atlas-endpoint-"));
   const statePath = join(root, "runtime", "endpoint.json");
   const runtimes = [];
   const start = async (publish) => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -130,7 +130,7 @@ test("JMA decimal-degree 震央座標與 magnitude 保持 provider truth", async
 });
 
 test("日本三來源在 isolated canonical store 重跑保持 idempotent", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-jp-sources-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-jp-sources-"));
   const config = loadConfig({
     ...process.env,
     ATLAS_AUTO_COLLECT: "false",

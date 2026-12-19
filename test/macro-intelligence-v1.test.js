@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { parseBlsCalendar, parseBlsRelease } from "../src/macro/sources/blsParser.js";
 import { easternTimestamp } from "../src/macro/time.js";
@@ -54,7 +54,7 @@ test("official calendar includes reference month and Eastern DST conversion", ()
 });
 
 async function setup(t) {
-  const dir=mkdtempSync(join(tmpdir(),"atlas-macro-"));
+  const dir=mkdtempSync(join(verificationRoot(),"atlas-macro-"));
   const config=loadConfig({ATLAS_AUTO_COLLECT:"false",ATLAS_COLLECT_ON_START:"false",ATLAS_DB_PATH:join(dir,"atlas.sqlite"),HOST:"127.0.0.1",
     SOURCE_BLS_MACRO_CALENDAR_ENABLED:"true",SOURCE_BLS_CPI_RELEASE_ENABLED:"true",SOURCE_BLS_PPI_RELEASE_ENABLED:"true"});
   config.port=0;

@@ -1,7 +1,11 @@
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const databasePath = resolve(process.argv[2] || "data/runtime/company-acceptance-v2/atlas.sqlite");
+if (!process.argv[2]) {
+  console.error("Pass the database_path from collect:company-live-acceptance as the first argument.");
+  process.exit(2);
+}
+const databasePath = resolve(process.argv[2]);
 const database = new DatabaseSync(databasePath, { readOnly: true });
 
 try {

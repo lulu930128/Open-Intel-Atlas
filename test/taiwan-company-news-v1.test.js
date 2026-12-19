@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -146,7 +146,7 @@ test("Yahoo target adapter keeps publisher unknown, structured ticker lineage, a
 });
 
 test("Company News API aggregates companies, exposes rights, and remains a read-only GET", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-api-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-api-"));
   let requestCount = 0;
   const config = loadConfig({
     ATLAS_AUTO_COLLECT: "false",
@@ -265,7 +265,7 @@ test("Company News API aggregates companies, exposes rights, and remains a read-
 });
 
 test("stock news keyset pagination preserves timestamp ties, fallback times and byte bounds", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-stock-news-pages-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-stock-news-pages-"));
   const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_COLLECT_ON_START: "false",
     ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial", ATLAS_DB_PATH: join(root, "atlas.sqlite") });
   const registry = buildSourceRegistry(config);
@@ -311,7 +311,7 @@ test("stock news keyset pagination preserves timestamp ties, fallback times and 
 });
 
 test("bounded master target registry waits for complete inventories and links canonical owners", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-targets-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-targets-"));
   const config = loadConfig({
     ATLAS_AUTO_COLLECT: "false",
     ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial",
@@ -366,7 +366,7 @@ test("Yahoo malformed or non-Yahoo article links fail soft as failed feed items"
 });
 
 test("target collector isolates one 429 and persists observations per target", async () => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-collector-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-collector-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   const config = loadConfig({
     ATLAS_AUTO_COLLECT: "false",
@@ -413,7 +413,7 @@ test("target collector isolates one 429 and persists observations per target", a
 });
 
 test("successful empty target run records fetch success without fabricating current content", async () => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-empty-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-empty-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" });
   const registry = buildSourceRegistry(config);
@@ -443,7 +443,7 @@ test("successful empty target run records fetch success without fabricating curr
 });
 
 test("exact canonical URL dedupe preserves the first Document owner and both discovery observations", () => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-news-cross-source-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-news-cross-source-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" });
   const registry = buildSourceRegistry(config);

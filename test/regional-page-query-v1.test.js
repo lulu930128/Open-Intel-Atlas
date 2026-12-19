@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { createAtlasCapabilities } from "../src/atlasCapabilities.js";
 import { buildDomainUrl, buildEventsPath, withPresentation, companyStockUrl } from "../public/newsroomQueryModel.js";
 import { buildStockNewsPath, stockTab } from "../public/stocksPageModel.js";
 
 test("regional collections filter before LIMIT and paginate by time/id independently of relevance rank", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-regional-page-test-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-regional-page-test-"));
   const store = openAtlasStore(join(root, "atlas.sqlite"));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
   const insert = store.db.prepare(`INSERT INTO events (id,event_type,title,summary,primary_domain,lifecycle,verification_status,event_severity,

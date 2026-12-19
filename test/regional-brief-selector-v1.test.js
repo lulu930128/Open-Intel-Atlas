@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -85,7 +85,7 @@ test("regional brief 將 country 與 quality candidate policy 一起交給 Store
 });
 
 test("Store 在 regional LIMIT 前排除 stale 與不合格狀態，低 relevance 的新事件不會被 250 筆舊資料餓死", (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-brief-prefilter-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-brief-prefilter-"));
   const store = openAtlasStore(join(tempRoot, "atlas.sqlite"));
   t.after(() => {
     store.close();

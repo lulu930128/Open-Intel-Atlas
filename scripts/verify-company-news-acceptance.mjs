@@ -1,7 +1,12 @@
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { SCHEMA_VERSION } from "../src/atlasSchema.js";
 
-const databasePath = resolve(process.argv[2] || "data/runtime/company-news-live-acceptance/atlas.sqlite");
+if (!process.argv[2]) {
+  console.error("Pass the database_path from collect:company-news-live-acceptance as the first argument.");
+  process.exit(2);
+}
+const databasePath = resolve(process.argv[2]);
 const database = new DatabaseSync(databasePath, { readOnly: true });
 const REQUIRED_CANARY_TARGETS = new Set([
   "yahoo-tw-stock-news:TWSE:2330",
@@ -51,7 +56,7 @@ try {
     sqlite_integrity: String(database.prepare("PRAGMA integrity_check").get().integrity_check)
   };
   result.canary_targets = result.targets.filter((target) => REQUIRED_CANARY_TARGETS.has(target.id));
-  result.ok = result.schema_version === 13
+  result.ok = result.schema_version === SCHEMA_VERSION
     && result.canary_targets.length === REQUIRED_CANARY_TARGETS.size
     && result.canary_targets.every((target) => target.last_outcome === "success" && target.last_success_at && target.document_count > 0)
     && result.yahoo_documents > 0

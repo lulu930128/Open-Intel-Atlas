@@ -1,37 +1,44 @@
 // --copy uses an online backup and an isolated, provider-disabled runtime.
 // --formal only reads the current runtime/database; it does not restart or collect.
 import assert from "node:assert/strict";
-import { DatabaseSync, backup } from "node:sqlite";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { loadConfig } from "../src/config.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { sourceFingerprint } from "../src/atlasSourceFingerprint.js";
+import { SCHEMA_VERSION } from "../src/atlasSchema.js";
+import { MACRO_INDICATORS } from "../src/macro/indicators.js";
 import { verifyMacroParity } from "./lib/macro-parity.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
+import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
 
 const mode = process.argv[2];
 assert.ok(["--copy", "--formal"].includes(mode), "Usage: node --env-file-if-exists=.env scripts/verify-macro-closeout.mjs --copy|--formal [legacy-backup.sqlite]");
 const config = loadConfig();
-const output = resolve("data/runtime", `macro-closeout-${mode.slice(2)}-${new Date().toISOString().replace(/[:.]/g,"-")}`);
-mkdirSync(output, { recursive: true });
-const source = new DatabaseSync(config.dbPath, { readOnly: true });
-const report = { mode, ok: false, source_fingerprint: sourceFingerprint(config.rootDir), projections: [], release_window_latency_verified: false };
-let runtime, db = source;
+const directory = createVerificationDirectory(`macro-closeout-${mode.slice(2)}`);
+const scope = { country_code: "US", release_groups: ["cpi","ppi","pce","employment","gdp","claims","fomc"] };
+const report = { mode, scope, ok: false, source_fingerprint: sourceFingerprint(config.rootDir), projections: [], release_window_latency_verified: false };
+let runtime, source;
 try {
+  source = new DatabaseSync(config.dbPath, { readOnly: true });
+  let db = source;
   let base;
   if (mode === "--copy") {
-    const path = join(output, "atlas.sqlite");
-    await backup(source, path);
-    config.dbPath = path; config.port = 0;
+    const path = join(directory, "atlas.sqlite");
+    await backupVerificationDatabase(source, path);
+    config.dbPath = path; config.port = 0; config.host = "127.0.0.1";
+    config.endpointStatePath = join(directory,"atlas-endpoint.json");
     config.collector.schedulerEnabled = false; config.collector.collectOnStart = false;
     // Explicitly inject a scheduler and throwing HTTP surface: reads cannot hide I/O.
-    runtime = createAtlasRuntime({ config, endpointStatePath: null,
+    runtime = createAtlasRuntime({ config, endpointStatePath: config.endpointStatePath,
       scheduler: { async stop() {} },
       http: { async getText() { throw Error("Provider I/O forbidden during closeout"); }, async getBytes() { throw Error("Provider I/O forbidden during closeout"); } }
     });
     db = runtime.store.db;
     base = `http://127.0.0.1:${(await runtime.listen()).port}`;
   } else {
+    assert.ok(config.endpointStatePath, "Formal closeout requires a configured Atlas runtime endpoint");
     const endpoint = JSON.parse(readFileSync(config.endpointStatePath, "utf8"));
     const url = new URL(endpoint.base_url);
     assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
@@ -47,7 +54,7 @@ try {
   report.groups = [];
   const today = new Date().toISOString().slice(0,10);
   const range = { from: today, to: new Date(Date.parse(today)+30*86400000).toISOString().slice(0,10) };
-  for (const group of ["cpi","ppi","pce","employment","gdp","claims","fomc"]) {
+  for (const group of scope.release_groups) {
     const obs = await (await fetch(`${base}/api/v1/macro/observations?group=${group}`)).json();
     const id = obs.coverage.groups[0].expected_release_id;
     assert.ok(id, `${group} expected release`);
@@ -63,9 +70,11 @@ try {
     owning_connection_total_changes_unchanged: mode === "--copy" ? true : null,
     semantics: mode === "--copy" ? "isolated_owner_connection_provider_forbidden" : "formal_read_snapshot_not_owner_total_changes" };
   report.schema = db.prepare("SELECT max(version) n FROM schema_migrations").get().n;
-  assert.equal(report.schema, 11);
-  report.indicators = db.prepare("SELECT count(*) n FROM macro_indicators").get().n;
-  assert.equal(report.indicators, 39);
+  assert.equal(report.schema, SCHEMA_VERSION);
+  // The storage catalogue includes all markets, independently of the US parity scope.
+  const indicatorIds = db.prepare("SELECT id FROM macro_indicators ORDER BY id").all().map(row => row.id);
+  report.indicators = indicatorIds.length;
+  assert.deepEqual(indicatorIds, MACRO_INDICATORS.map(indicator => indicator.id).sort(), "Macro indicator catalogue mismatch");
   report.observations = after.observations;
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   report.foreign_key_violations = 0;
@@ -81,8 +90,7 @@ try {
 } catch (error) { report.error = error.stack; process.exitCode = 1; }
 finally {
   report.checked_at = new Date().toISOString();
-  writeFileSync(join(output,"proof.json"), JSON.stringify(report,null,2));
-  if (runtime) await runtime.close();
-  source.close();
-  console.log(JSON.stringify({ output, ok: report.ok, error: report.error, groups: report.groups, read_only: report.read_only }));
+  try { if (runtime) await runtime.close(); } finally { source?.close(); }
+  writeFileSync(join(directory,"proof.json"), JSON.stringify(report,null,2), { flag:"wx" });
+  console.log(JSON.stringify({ output: directory, ok: report.ok, error: report.error, groups: report.groups, read_only: report.read_only }));
 }

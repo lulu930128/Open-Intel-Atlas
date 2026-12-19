@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -99,7 +99,7 @@ test("RSS 與 Atom media tags 只投影圖片 enclosure", () => {
 });
 
 test("current schema 可從 v3 形狀 additive migration，且 representative invariant 由資料庫保護", () => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "atlas-media-schema-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "atlas-media-schema-"));
   const dbPath = join(tempRoot, "atlas.sqlite");
   const legacy = new DatabaseSync(dbPath);
   legacy.exec(`
@@ -116,7 +116,7 @@ test("current schema 可從 v3 形狀 additive migration，且 representative in
 });
 
 test("Document 與 media 會在同一寫入流程保存並投影 representative media", () => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "atlas-media-store-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "atlas-media-store-"));
   const store = openAtlasStore(join(tempRoot, "atlas.sqlite"));
   const source = fixtureSource();
   try {
@@ -153,7 +153,7 @@ test("Document 與 media 會在同一寫入流程保存並投影 representative 
 });
 
 test("Story 與 Event 會優先選 supporting Document 的合法 remote media 並保留 lineage", () => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "atlas-media-selection-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "atlas-media-selection-"));
   const store = openAtlasStore(join(tempRoot, "atlas.sqlite"));
   const candidateSource = fixtureSource({
     id: "candidate-source",
@@ -205,7 +205,7 @@ test("Story 與 Event 會優先選 supporting Document 的合法 remote media �
 });
 
 test("current source policy 降級會在無 refetch 下立即降低 persisted remote media", () => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "atlas-media-downgrade-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "atlas-media-downgrade-"));
   const dbPath = join(tempRoot, "atlas.sqlite");
   const source = fixtureSource({ id: "downgrade-source" });
   const now = "2026-08-30T02:00:00.000Z";

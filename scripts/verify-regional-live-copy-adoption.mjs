@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { backupVerificationDatabase } from "./lib/verification-backup.mjs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
 import { CONSUMER_CONTRACT_VERSION } from "../src/atlasCapabilities.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { SCHEMA_VERSION } from "../src/atlasSchema.js";
@@ -22,7 +23,7 @@ const sourcePath = resolve(parseSourcePath(process.argv.slice(2)));
 if (!existsSync(sourcePath)) fail(`Atlas database does not exist: ${sourcePath}`);
 
 const sourceBefore = databaseIdentity(sourcePath);
-const temporaryDirectory = mkdtempSync(join(tmpdir(), "open-intel-atlas-regional-live-copy-"));
+const temporaryDirectory = createVerificationDirectory("regional-live-copy");
 const copyPath = join(temporaryDirectory, "atlas.sqlite");
 let sourceDatabase = null;
 let runtime = null;
@@ -30,7 +31,7 @@ let runtime = null;
 try {
   sourceDatabase = new DatabaseSync(sourcePath, { readOnly: true });
   sourceDatabase.exec("PRAGMA query_only = ON");
-  const copiedPages = await backup(sourceDatabase, copyPath);
+  const copiedPages = await backupVerificationDatabase(sourceDatabase, copyPath);
   sourceDatabase.close();
   sourceDatabase = null;
 
@@ -42,9 +43,10 @@ try {
       ATLAS_DB_PATH: copyPath
     }),
     host: "127.0.0.1",
+    endpointStatePath: null,
     port: 0
   };
-  runtime = createAtlasRuntime({ config });
+  runtime = createAtlasRuntime({ config, endpointStatePath: null });
   const beforeStats = runtime.store.getStats();
   const errors = [];
   const sourceResults = [];

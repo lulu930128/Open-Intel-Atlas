@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -77,7 +77,7 @@ test("RegionalRelevance 分開保存 event country 與 official source scope", (
 });
 
 test("只有明確 opt-in 的 held official evidence 可支持既有 Event，普通 held 不會附掛或推進 freshness", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-held-evidence-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-held-evidence-"));
   const held = fixtureEvidenceSource({
     id: "jp-jpcert-held-fixture",
     authorityClass: "official",
@@ -137,7 +137,7 @@ test("只有明確 opt-in 的 held official evidence 可支持既有 Event，普
 });
 
 test("held + held 與 cancellation-only Story 都不建立 Event", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-no-trigger-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-no-trigger-"));
   const firstHeld = fixtureEvidenceSource({
     id: "held-one",
     authorityClass: "official",
@@ -180,7 +180,7 @@ test("held + held 與 cancellation-only Story 都不建立 Event", async (t) => 
 });
 
 test("durable promotion/relevance 讓 JMA cancellation 收斂既有 Event lifecycle", async (t) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "open-intel-atlas-promotion-"));
+  const tempRoot = mkdtempSync(join(verificationRoot(), "open-intel-atlas-promotion-"));
   const config = loadConfig({
     ...process.env,
     ATLAS_AUTO_COLLECT: "false",

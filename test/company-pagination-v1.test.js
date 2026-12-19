@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.js";
 const now = "2026-09-06T10:00:00.000Z";
 
 test("company directory cursor is deterministic, opaque, filter-scoped, and shared with MCP", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "atlas-company-pagination-"));
+  const root = mkdtempSync(join(verificationRoot(), "atlas-company-pagination-"));
   const source = fixtureSource();
   const registry = { all: [source], enabled: [source], get: (id) => id === source.id ? source : null };
   const config = loadConfig({
