@@ -18,7 +18,7 @@ function startReader(forkProcess) {
 // A JS timeout alone can't interrupt a native SQLite step. Own at most one
 // disposable reader process, and wait for it to exit before starting another.
 // Queue time counts towards the deadline, leaving room in the 29s gateway budget.
-export function createSearchReader({ dbPath, clock, timeoutMs = 24000, maxQueued = 4, forkProcess = fork }) {
+export function createSearchReader({ dbPath, clock, allowPersonalContent, timeoutMs = 24000, maxQueued = 4, forkProcess = fork }) {
   const queue = [];
   let active, closed = false;
 
@@ -88,6 +88,8 @@ export function createSearchReader({ dbPath, clock, timeoutMs = 24000, maxQueued
     try {
       child.send({
         dbPath, kind: job.kind, input: job.input, now: clock?.().toISOString(),
+        // Only the server may grant access. Never forward the provider config.
+        personalContent: job.kind === "companyIntelligence" && allowPersonalContent?.() === true,
         expiresAt: Date.now() + Math.ceil(remaining)
       }, error => { if (error) cancel(job, unavailable()); });
     } catch {

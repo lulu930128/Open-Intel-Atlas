@@ -183,6 +183,12 @@ test("耗時 SQLite 查詢不會占住健康檢查，逾時會終止程序，下
   const busyTool = await mcp("atlas.search", { q: "基礎" });
   assert.equal(busyTool.isError, true);
   assert.equal(busyTool.structuredContent.error.code, "search_busy");
+  const company = await get("company-intelligence?exchange=TWSE&symbol=2330");
+  assert.equal(company.status, 503);
+  assert.equal((await company.json()).error.code, "search_busy");
+  const companyTool = await mcp("atlas.company.intelligence", { exchange: "TWSE", symbol: "2330" });
+  assert.equal(companyTool.isError, true);
+  assert.equal(companyTool.structuredContent.error.code, "search_busy");
   const slow = await running;
   assert.equal(slow.status, 504);
   assert.equal((await slow.json()).error.code, "search_timeout");

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { join } from "node:path";
@@ -6,12 +7,80 @@ import test from "node:test";
 
 import { createSourceResult } from "../src/atlasContracts.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
+import { createSearchReader } from "../src/atlasSearchReader.js";
 import { loadConfig } from "../src/config.js";
 import { createIntelDocument } from "../src/documents/normalize.js";
 import { applyClassificationConvergence, reconcileCountryEntityNames } from "../src/atlasReprocess.js";
 import { rebuildEventForStory } from "../src/atlasEvents.js";
 
 const now = "2026-09-06T03:00:00.000Z";
+
+test("slow company intelligence cannot block health and releases its worker after timeout", { timeout: 10000 }, async t => {
+  const source = fixtureSource();
+  const registry = { all: [source], enabled: [source], get: id => id === source.id ? source : null };
+  const root = mkdtempSync(join(verificationRoot(), "company-delay-"));
+  const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_DB_PATH: join(root, "atlas.sqlite") });
+  config.port = 0;
+  const started = Promise.withResolvers();
+  const searchReader = createSearchReader({
+    dbPath: config.dbPath, timeoutMs: 1600, maxQueued: 0,
+    forkProcess(...args) {
+      const child = fork(...args);
+      started.resolve(child);
+      return child;
+    }
+  });
+  const runtime = createAtlasRuntime({ config, registry, searchReader, clock: () => new Date(now) });
+  t.after(() => runtime.close());
+  const base = "http://127.0.0.1:" + (await runtime.listen()).port + "/api/v1/";
+  assert.equal((await runtime.collector.runSource(source.id)).status, "success");
+  runtime.store.db.exec(`
+    ALTER TABLE entities RENAME TO fixture_entities;
+    CREATE VIEW entities AS SELECT * FROM fixture_entities WHERE (
+      WITH RECURSIVE slow(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slow WHERE n < 50000000)
+      SELECT sum(n) FROM slow
+    ) > 0;
+  `);
+  const path = base + "company-intelligence?exchange=TWSE&symbol=2330";
+  const pending = fetch(path);
+  const child = await Promise.race([started.promise, pending.then(() => assert.fail("reader did not start"))]);
+  assert.equal((await fetch(base + "health")).status, 200);
+  assert.equal(child.exitCode, null);
+  const response = await pending;
+  assert.equal(response.status, 504);
+  assert.equal((await response.json()).error.code, "search_timeout");
+  if (child.exitCode === null && child.signalCode === null) await new Promise(resolve => child.once("exit", resolve));
+  runtime.store.db.exec("DROP VIEW entities; ALTER TABLE fixture_entities RENAME TO entities");
+  assert.equal((await fetch(path)).status, 200);
+});
+
+for (const memory of [false, true]) {
+  test("company intelligence matches REST and MCP on " + (memory ? "embedded memory" : "the isolated reader"), async t => {
+    const source = fixtureSource();
+    const registry = { all: [source], enabled: [source], get: id => id === source.id ? source : null };
+    const config = loadConfig({ ATLAS_AUTO_COLLECT: "false" });
+    const root = mkdtempSync(join(verificationRoot(), "company-transport-"));
+    config.dbPath = memory ? ":memory:" : join(root, "atlas.sqlite");
+    config.port = 0;
+    const runtime = createAtlasRuntime({ config, registry, clock: () => new Date(now) });
+    t.after(() => runtime.close());
+    const base = "http://127.0.0.1:" + (await runtime.listen()).port;
+    assert.equal((await runtime.collector.runSource(source.id)).status, "success");
+    const input = { exchange: "TWSE", symbol: "2330", limit: 1 };
+    const expected = JSON.parse(JSON.stringify(runtime.capabilities.companyIntelligence(input)));
+    const version = () => runtime.store.db.prepare("PRAGMA data_version").get().data_version;
+    const before = version();
+    if (!memory) t.mock.method(runtime.store, "resolveStockNewsIdentity", () => assert.fail("HTTP thread executed SQL"));
+    const response = await json(base + "/api/v1/company-intelligence?exchange=TWSE&symbol=2330&limit=1");
+    assert.deepEqual(response, expected);
+    const tool = await mcpRequest(base, "atlas.company.intelligence", input);
+    assert.deepEqual(tool.result.structuredContent, expected);
+    const missing = await fetch(base + "/api/v1/company-intelligence?exchange=TWSE&symbol=9999");
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error.code, "stock_not_found");
+    assert.equal(version(), before);
+  });
+}
 
 test("Company REST and MCP share one snapshot capability", async (t) => {
   const root = mkdtempSync(join(verificationRoot(), "atlas-company-capability-"));

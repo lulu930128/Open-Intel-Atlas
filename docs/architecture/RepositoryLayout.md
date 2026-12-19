@@ -36,7 +36,7 @@ flowchart LR
 
 - [採集工作執行緒](../../src/atlasCollectionWorker.js)管理寫入連線和排程租約。HTTP 服務在它初始化完成後開啟唯讀連線。
 - [編輯工作執行緒](../../src/newsroom/editionWorker.js)產生新聞快照。快照無法使用時，能力層可直接讀取。
-- [搜尋入口](../../src/atlasSearchReader.js)管理等待佇列、期限和取消。[搜尋子程序](../../src/atlasSearchWorker.js)才載入查詢及資料庫。兩者必須一起交付。
+- [讀取入口](../../src/atlasSearchReader.js)管理等待佇列、期限和取消。關鍵字搜尋與檔案型資料庫的公司情報摘要共用[唯讀子程序](../../src/atlasSearchWorker.js)。REST 與 MCP 依[同一規則](../../src/atlasQueryState.js)分派，子程序只接收需要的輸入、時限與內容使用權判定。兩個程序的入口都必須一起交付。
 - 健康狀態、新聞更新、單次搜尋與個別來源可用性各自檢查。某項逾時不能推論整個服務已停止。
 
 ## 程式依賴規則

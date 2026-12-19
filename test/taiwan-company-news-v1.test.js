@@ -257,9 +257,19 @@ test("Company News API aggregates companies, exposes rights, and remains a read-
     } })
   });
   assert.deepEqual((await mcp.json()).result.structuredContent, stock);
+  const briefUrl = baseUrl + "/api/v1/company-intelligence?exchange=TWSE&symbol=2330&limit=1";
+  const brief = await json(briefUrl);
+  assert.equal(brief.coverage.news_examined, 1);
+  assert.deepEqual(brief, JSON.parse(JSON.stringify(runtime.capabilities.companyIntelligence({
+    exchange: "TWSE", symbol: "2330", limit: 1
+  }))));
   assert.equal(requestCount, 5);
   runtime.store.db.exec("PRAGMA query_only = OFF");
   runtime.config.contentUsageContext = "unreviewed";
+  const restricted = await json(briefUrl + "&personalContent=true");
+  assert.equal(restricted.coverage.news_examined, 0);
+  assert.equal(restricted.data.find(item => item.section === "news_groups").items.length, 0);
+  assert.equal(requestCount, 5);
   assert.equal((await fetch(`${baseUrl}/api/v1/stocks/TWSE/2330/news`)).status, 403);
   runtime.config.contentUsageContext = "personal_noncommercial";
 });

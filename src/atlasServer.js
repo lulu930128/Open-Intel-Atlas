@@ -37,7 +37,10 @@ export function createAtlasRuntime(options = {}) {
   } : null;
   const readTimings = createReadTimings();
   const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock, storageStats, loopDelay, readTimings };
-  context.searchReader = options.searchReader || createSearchReader({ dbPath: store.dbPath, clock: options.clock });
+  context.searchReader = options.searchReader || createSearchReader({
+    dbPath: store.dbPath, clock: options.clock,
+    allowPersonalContent: () => config.contentUsageContext === "personal_noncommercial"
+  });
   context.editionReader = options.editionReader;
   context.capabilities = options.capabilities || createAtlasCapabilities(context);
   context.mcp = options.mcp || createAtlasMcpEndpoint(context);

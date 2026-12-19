@@ -21,7 +21,7 @@ Invoke-RestMethod "$atlasBase/api/v1/sources?profile=source_status_v1"
 
 ## 搜尋與連線診斷
 
-帶關鍵字的 REST 與 MCP 讀取共用一個有時限的佇列。每次在獨立的隱藏程序開啟唯讀交易，結果與來源狀態使用同一份 SQLite 快照。關閉連線、超過時限或失去父程序後，程序會退出，釋放讀取。錯誤碼與舊版相容範圍見[介面契約](../architecture/ExternalInterfaces.md)。
+帶關鍵字的 REST 和 MCP 讀取，以及檔案型資料庫的公司情報摘要，共用一個有時限的佇列。查詢很慢時，其他搜尋或公司摘要可能需要等待，健康檢查仍可獨立回應。每次在獨立的隱藏程序開啟唯讀交易，結果與來源狀態使用同一份 SQLite 快照。關閉連線、超過時限或失去父程序後，程序會退出，釋放讀取。錯誤碼與舊版相容範圍見[介面契約](../architecture/ExternalInterfaces.md)。
 
 排查畫面離線時，分別看 `/api/v1/runtime` 的載入身分、`/api/v1/health` 的事件迴圈延遲，以及失敗請求的資源類別和回應碼。若只有搜尋逾時，先測試短詞和少見詞，再檢查資料庫讀取與作業系統快取。勿因單筆慢查詢重啟採集程序。使用 [搜尋測試](../../test/search-reader.test.js) 可在隔離資料庫驗證阻塞、斷線、排隊與復原。
 

@@ -123,7 +123,7 @@ Target-based sources 在 Source `health.targets` 另外公開 `registered`、`en
 
 ### 2.5 HTTP semantics
 
-一般與 profile 搜尋、含 `q` 的文件、事件、故事、實體、公司及摘要清單，共用[唯讀搜尋程序](../../src/atlasSearchReader.js)。一筆執行、最多四筆排隊。24 秒時限含排隊，逾時回 `504 search_timeout`，佇列已滿回 `503 search_busy`，唯讀程序無法啟動或無法開啟共用資料庫時回 `503 search_unavailable`。對應 MCP 工具使用相同錯誤碼及 `isError`。不要把錯誤轉成零筆結果。程序只接受可獨立開啟的資料庫，隔離整合測試請使用檔案型 SQLite。
+一般與 profile 搜尋、含 `q` 的文件、事件、故事、實體、公司及摘要清單，以及檔案型資料庫的 `company-intelligence` 和 `atlas.company.intelligence`，共用[唯讀程序](../../src/atlasSearchReader.js)。一筆執行、最多四筆排隊。24 秒時限含排隊，逾時回 `504 search_timeout`，佇列已滿回 `503 search_busy`，唯讀程序無法啟動或無法開啟共用資料庫時回 `503 search_unavailable`。對應 MCP 工具使用相同錯誤碼及 `isError`。不要把錯誤轉成零筆結果。程序只接受可獨立開啟的資料庫，隔離整合測試請使用檔案型 SQLite。
 
 - `200`：查詢成功；`coverage=partial` 可和有效資料並存。
 - `400`：filter、cursor、range 或 request shape 無效。

@@ -2,6 +2,12 @@ import { countriesForRegions } from "./atlasPromotion.js";
 import { regionsForPresentation } from "./atlasBriefSelector.js";
 import { DOMAIN_IDS } from "./atlasDomains.js";
 
+// Both transports must make the same choice. Embedded in-memory stores are
+// process-local, so only their existing company projection stays in process.
+export function usesReadWorker(kind, input, store) {
+  return Boolean(input.q) || (kind === "companyIntelligence" && Boolean(store?.dbPath) && store.dbPath !== ":memory:");
+}
+
 export function registryHealth(store) {
   return store.listSourceHealth?.() ?? store.listSources();
 }

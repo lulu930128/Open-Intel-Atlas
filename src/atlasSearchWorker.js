@@ -28,7 +28,10 @@ if (isMainThread && process.send) {
   try {
     // The result and its coverage must come from the same committed state.
     store.db.exec("BEGIN");
-    const context = { store, clock: now ? () => new Date(now) : undefined };
+    const context = {
+      store, clock: now ? () => new Date(now) : undefined,
+      config: { contentUsageContext: workerData.personalContent === true ? "personal_noncommercial" : "unreviewed" }
+    };
     context.capabilities = createAtlasCapabilities(context);
     reply = { body: JSON.stringify(collectionPayload(context, kind, input), null, 2) };
   } catch (error) {

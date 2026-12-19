@@ -1,7 +1,7 @@
 import { APP_NAME, APP_VERSION } from "./config.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { ApiError, CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
-import { queryState } from "./atlasQueryState.js";
+import { queryState, usesReadWorker } from "./atlasQueryState.js";
 
 export { ApiError };
 export { queryState } from "./atlasQueryState.js";
@@ -125,10 +125,10 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-intelligence") {
-    return sendJson(response, context.capabilities.companyIntelligence({
+    return sendCollection(response, context, "companyIntelligence", {
       exchange: requestUrl.searchParams.get("exchange"), symbol: requestUrl.searchParams.get("symbol"),
       limit: parseLimit(requestUrl.searchParams.get("limit"), 10)
-    }));
+    });
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-news") {
@@ -398,6 +398,7 @@ export function collectionPayload(context, kind, input) {
     case "events": return pagePayload(capabilities.eventsPage(input), context, input.domain);
     case "latest": return capabilities.latest(input);
     case "companies": return capabilities.companyList(input);
+    case "companyIntelligence": return capabilities.companyIntelligence(input);
     case "entities": return pagePayload(store.listEntities(input), context);
     case "brief": return capabilities.brief(input);
     case "profileSearch": return capabilities.search(input);
@@ -407,7 +408,7 @@ export function collectionPayload(context, kind, input) {
 }
 
 async function sendCollection(response, context, kind, input) {
-  if (!input.q) return sendJson(response, collectionPayload(context, kind, input));
+  if (!usesReadWorker(kind, input, context.store)) return sendJson(response, collectionPayload(context, kind, input));
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (response.destroyed) return true;

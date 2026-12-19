@@ -1,6 +1,7 @@
 import { macroChangeTypes } from "./macro/changeJournal.js";
 import { ApiError, CapabilityError } from "./contracts/consumer.js";
 import { createAtlasCapabilities } from "./atlasCapabilities.js";
+import { usesReadWorker } from "./atlasQueryState.js";
 import { APP_NAME, APP_VERSION } from "./config.js";
 import {
   createMcpHandler,
@@ -54,7 +55,7 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
 
 export function createAtlasMcpEndpoint(context) {
   const capabilities = context.capabilities || createAtlasCapabilities(context);
-  const handler = createMcpHandler(({ requestInfo }) => buildAtlasMcpServer(capabilities, context.searchReader, requestInfo?.signal), {
+  const handler = createMcpHandler(({ requestInfo }) => buildAtlasMcpServer(capabilities, context, requestInfo?.signal), {
     legacy: "stateless",
     onerror: reportMcpError
   });
@@ -78,7 +79,7 @@ export function createAtlasMcpEndpoint(context) {
   });
 }
 
-function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
+function buildAtlasMcpServer(capabilities, { searchReader, store }, httpSignal) {
   const server = new McpServer(
     { name: APP_NAME, version: APP_VERSION },
     {
@@ -90,8 +91,8 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
 
   // This endpoint shares the HTTP loop and the same bounded search queue as
   // REST. The worker returns the original profile, including scoped cursors.
-  const withSearch = (kind, direct) => async (input, signal) => {
-    if (!input.q) return direct(input);
+  const withReader = (kind, direct) => async (input, signal) => {
+    if (!usesReadWorker(kind, input, store)) return direct(input);
     const cancellation = AbortSignal.any([signal, httpSignal].filter(Boolean));
     const body = await searchReader.read(kind, input, cancellation);
     return JSON.parse(body.toString("utf8"));
@@ -123,13 +124,13 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
     description: "Return bounded, compact, canonical events with backend-owned freshness and coverage metadata.",
     inputSchema: eventFilterSchema({ country: COUNTRY_SCHEMA.optional(),
       exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().trim().min(1).max(12).optional() })
-  }, withSearch("latest", capabilities.latest));
+  }, withReader("latest", capabilities.latest));
 
   registerTool(server, "atlas.stories", {
     title: "Canonical Story collection",
     description: "Read canonical Stories using the same geographic, domain and cursor scope as REST.",
     inputSchema: eventFilterSchema({ status: z.string().trim().min(1).optional() })
-  }, withSearch("profileStories", capabilities.stories));
+  }, withReader("profileStories", capabilities.stories));
 
   registerTool(server, "atlas.search", {
     title: "Search Atlas",
@@ -138,7 +139,7 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
       q: z.string().trim().min(2).describe("Search phrase"),
       limit: boundedLimit(30)
     })
-  }, withSearch("profileSearch", capabilities.search));
+  }, withReader("profileSearch", capabilities.search));
 
   registerTool(server, "atlas.story.get", {
     title: "Get story evidence",
@@ -157,7 +158,7 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
       presentation: PRESENTATION_SCHEMA.default("global"),
       profile: z.enum(["brief_compact_v1", "evidence_pack_v1"]).default("brief_compact_v1")
     })
-  }, withSearch("brief", capabilities.brief));
+  }, withReader("brief", capabilities.brief));
 
   registerTool(server, "atlas.changes", {
     title: "Read durable change feed",
@@ -194,7 +195,7 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
       cursor: z.string().trim().min(1).max(2000).optional(),
       limit: boundedLimit(50)
     })
-  }, withSearch("companies", capabilities.companyList));
+  }, withReader("companies", capabilities.companyList));
 
   registerTool(server, "atlas.company.disclosures", {
     title: "Read official company disclosures",
@@ -207,7 +208,7 @@ function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
     description: "Read bounded reports, guidance, calendar, relationship evidence and news groups. No inference of event absence.",
     inputSchema: z.object({ exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]), symbol: z.string().trim().min(1).max(12),
       limit: z.number().int().min(1).max(50).default(10) })
-  }, capabilities.companyIntelligence);
+  }, withReader("companyIntelligence", capabilities.companyIntelligence));
 
   registerTool(server, "atlas.company.get", {
     title: "Get canonical company",
