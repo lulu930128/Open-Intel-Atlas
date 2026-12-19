@@ -18,6 +18,7 @@
 | --- | --- |
 | 呼叫 REST、MCP 與變更 feed | [整合入門](guides/api-and-mcp.md)、[詳細契約](architecture/ExternalInterfaces.md) |
 | 修改程式與選擇驗證 | [開發指南](guides/development.md)、[Contributing](../CONTRIBUTING.md) |
+| 查模組責任與重建流程 | [檔案與依賴](architecture/RepositoryLayout.md)、[提交與重建](guides/development.md#提交與重建) |
 | 理解資料與責任邊界 | [架構導覽](architecture/index.md) |
 | 判斷哪些已實作 | [實作狀態與基準](architecture/CurrentImplementationState.md) |
 | 維護 GitHub 展示 | [Repository 呈現](guides/repository-presentation.md) |

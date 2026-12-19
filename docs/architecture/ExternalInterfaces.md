@@ -1,19 +1,38 @@
 # 對外介面與整合契約
 
-> 閱讀基準：目前公開 source 與本輪未重新驗證的範圍見[實作狀態](CurrentImplementationState.md)。本文的 dated checkpoint 與 target state 不代表目前 runtime。
+> 目前支援的版本與採用檢查見[實作狀態](CurrentImplementationState.md)。下列介面依[REST 路由](../../src/atlasApi.js)、[MCP 工具](../../src/atlasMcp.js)與[能力層](../../src/atlasCapabilities.js)維護。
 
-## 2026-09-08 新增公司公告介面（working tree）
+## 台美公司情報
 
-- `GET /api/v1/company-disclosures`／MCP `atlas.company.disclosures` 共用 `company_disclosures_v1`，僅返回具 `company.disclosures` capability 的 `financial_release`，含已 held 的例行公告。
-- `market=TWSE|TPEX` 可篩選市場；`exchange`＋`symbol` 成對提供時依 canonical identity 篩選個股，並以該 exchange 決定市場。找不到或 identity ambiguous 時 fail closed。
-- `limit`、`cursor` 維持有界分頁及 byte budget，cursor 綁定市場／個股，不能跨 scope 使用。公司關聯未完成的公告仍可出現在市場列表，不由 UI 猜 issuer。
-- coverage 來自公告來源的啟用／執行／更新狀態，與 Yahoo news target coverage 分離；bounded window 不保證完整歷史。回應 status 可以是 missing／stale／partial／failed／disabled。
-- 原 `company_news_latest_v1`、`company_news_stock_v1` 保持 news-only；不以新增公告需求默默擴大它們的內容型別。
-- `GET /api/v1/companies`／`atlas.company.list` 新增 optional `market`，公司名稱／代號搜尋仍由 backend 完成。
-- `/stocks.html` 無 locator 時是股票聚合入口；個股頁保留原 dossier，在證據 tab 提供可分頁的官方公告，避免公告被前 12 筆一般新聞擠出。
-- 文件 projection 新增 `classification`；Event projection 新增 `publication_status`／`publication_reason`。transport 不重新分類。
+個股查詢以 `exchange` 和 `symbol` 成對識別證券。支援 `TWSE`、`TPEX`、`NASDAQ`、`NYSE`。找不到證券回傳 404，身分不唯一回傳 409。市場彙總的公告和公司新聞預設涵蓋 TWSE 與 TPEX，查美股時明確提供市場。
 
-副本驗證：`node scripts/verify-classification-convergence-copy.mjs [source-db]`。此命令只對唯讀備份後的 temp DB apply，輸出 acceptance.json 與副本路徑；`node --env-file-if-exists=.env scripts/preview-classification-copy.mjs <copied-db>` 可啟動禁止 provider I/O 的 loopback browser preview。這兩個命令不更新正式資料庫或重啟正式 Tray。
+| REST GET | MCP 工具 | 回傳範圍 |
+| --- | --- | --- |
+| `/api/v1/companies` | `atlas.company.list` | 公司目錄，支援市場、關鍵字與分頁 |
+| `/api/v1/companies/{id}` | `atlas.company.get` | 公司與正式識別碼 |
+| `/api/v1/companies/{id}/events`、`/evidence`、`/relations` | `atlas.company.events`、`atlas.company.evidence`、`atlas.company.relations` | 關聯事件、證據與關係 |
+| `/api/v1/stocks/{exchange}/{symbol}`、`/api/v1/companies/{id}/snapshot` | `atlas.company.snapshot` | 有界公司概況 |
+| `/api/v1/stocks/{exchange}/{symbol}/news` | `atlas.company.news` | 有個股身分證據的新聞、內容權利與該目標的採集狀態 |
+| `/api/v1/company-disclosures` | `atlas.company.disclosures` | 官方公告、變更或申報，包含未提升為事件的文件 |
+| `/api/v1/company-intelligence` | `atlas.company.intelligence` | 個股研究摘要，按區段保留證據及截斷狀態 |
+
+公告預設為 `view=documents`。其他檢視需要指定個股，`view=changes` 查變動，`view=filings` 僅支援 NASDAQ 和 NYSE。游標綁定查詢市場、個股及檢視方式。切換範圍時從第一頁開始。公告來源與一般新聞採集目標各自報告覆蓋程度。
+
+[公司情報](../../src/entities/companyIntelligence.js)從公告與新聞各取最多 50 筆，依序回傳 `reports`、`calendar`、`guidance`、`relationships`、`news_groups`、`review_notices`。每一區預設顯示 10 筆，`limit` 為 1 至 50。看 `matched_in_window` 和 `truncated` 判斷是否還有內容。即使時效為 `current`，`coverage.status` 仍是 `partial`，缺項標記為 `unknown_not_observed`。行事曆只收已公告的會議。新聞使用限制可能使部分區段缺資料。
+
+文件的 `classification`、事件的 `publication_status` 與 `publication_reason` 由後端提供。驗證分類收斂時使用 `scripts/verify-classification-convergence-copy.mjs <獨立資料庫>`，再將產生的 `copied_database` 傳給 `scripts/preview-classification-copy.mjs`。預覽另建一份資料庫和專用端點檔，保留原驗收副本。詳見[開發指南](../guides/development.md)。
+
+## 官方總經
+
+| REST GET | MCP 工具 | 查詢內容 |
+| --- | --- | --- |
+| `/api/v1/macro/calendar` | `atlas.macro.calendar` | 已知日曆、時間精度和覆蓋缺口 |
+| `/api/v1/macro/releases` | — | 公布期別清單 |
+| `/api/v1/macro/releases/{id}` | `atlas.macro.release` | 單一期別、觀測與版本證據 |
+| `/api/v1/macro/indicators` | `atlas.macro.indicator` | 指標定義、單位與調整方式 |
+| `/api/v1/macro/observations` | `atlas.macro.observations` | 觀測值與修訂歷史 |
+
+日曆中的排程只表示預定公布。請同時核對期別、取得狀態、公布時間和實際觀測。`as_of` 表達 OLA 當時已掌握的資訊。缺值與零值分開處理。
 
 ## 1. 目標
 
@@ -27,7 +46,7 @@ REST、MCP、OMI 與 Kuro 必須使用同一個 backend capability layer。Trans
 - major version 承擔 breaking contract；minor/additive change 透過 response `contract_version` 表達。
 - 現有 `/api/events`、`/api/dashboard` 等為 legacy compatibility surface，先標示 deprecation，不在 v1 未驗證前移除。
 
-### 2.2 1.3.0 目前 endpoints
+### 2.2 主要 REST 入口
 
 | Method / Path | 用途 | 狀態 |
 | --- | --- | --- |
@@ -39,36 +58,36 @@ REST、MCP、OMI 與 Kuro 必須使用同一個 backend capability layer。Trans
 | `GET /api/v1/documents[/{id}]` | normalized document list/detail | 已實作 |
 | `GET /api/v1/stories[/{id}]` | story list/detail、timeline、evidence、verification | 已實作 |
 | `GET /api/v1/events[/{id}]` | 結構化 event list/detail | 已實作 |
-| `GET /api/v1/company-news` | 台灣上市櫃 Company Documents；聚合 canonical Company／Security context、rights 與 target coverage | 已實作 |
+| `GET /api/v1/company-news` | 台美公司新聞，含公司與證券身分、使用限制及目標覆蓋範圍 | 已實作 |
 | `GET /api/v1/stocks/{exchange}/{symbol}/news` | exact stock Company News Documents；個股 target coverage、rights、scoped cursor | 已實作，正式 runtime 採用另驗 |
 | `GET /api/v1/entities[/{id}]` | entity list/profile | 已實作 |
 | `GET /api/v1/entities/{id}/events` | entity 關聯 events | 已實作 |
 | `GET /api/v1/search` | bounded mixed-result search | 已實作 |
 | `GET /api/v1/brief` | 可重現的 compact brief；帶 scope、as-of 與 evidence IDs | 已實作 |
 | `GET /api/v1/newsroom` | [個人新聞網](../product/PersonalNewsroom.md)精選與台美經濟日曆，無查詢參數，唯讀 | 已實作 |
-| `GET /api/v1/changes` | durable Story/Event change feed；opaque cursor 綁定 filter scope | 已實作 |
+| `GET /api/v1/changes` | 故事、事件與總經變更紀錄，游標綁定查詢範圍 | 已實作 |
 | `GET /api/v1/collector` | collector/scheduler 狀態 | 已實作、local operational surface |
 | `POST /api/v1/collect` | bounded source collection control | 已實作、loopback only；不屬 public read surface |
 
 Target-based sources 在 Source `health.targets` 另外公開 `registered`、`enabled`、`failed` 與 `latest_success_at` 摘要。Company snapshot 的 `coverage.general_news` 使用 company-specific target state，並公開 rolling 30-day `document_count`；provider source healthy 不能替未執行的 target 宣告 current。
 
-下列項目仍是 target state，不應被 client 當作 1.3.0 已上線 contract：
+下列管理介面仍在規劃中。
 
 | Method / Path | 用途 | 狀態 |
 | --- | --- | --- |
 | `POST /api/v1/admin/jobs` | trusted admin 的 bounded refresh/backfill/reprocess | 未實作 |
 | `GET /api/v1/admin/jobs/{id}` | job progress、error、counts、audit | 未實作 |
 
-### 2.3 1.3.0 目前 filters
+### 2.3 查詢範圍與限制
 
 - 通用 list filter：單一 `domain`、`q`、`from`、`to`、`cursor`、`limit=1..200`。
 - Documents：另支援單一 `source`、`document_type`。
 - Stories：另支援單一 `status`。
 - Events／Brief：另支援單一 `event_type`、ISO 3166-1 alpha-2 `country`、`entity`、`severity`、`lifecycle`、`verification`；Brief 另支援 `presentation=global|east_asia|taiwan_focus|japan_focus`。
 - Sources：支援單一 `domain`。
-- Changes：支援單一 `domain`、`change_type`、opaque `cursor` 與 `limit`。
-- Company News：`market=TWSE|TPEX` 可重複或逗號分隔，`limit=1..50`，opaque cursor 綁定排序與 market scope；回傳一個 canonical Document 一列，不與 Event stream 混合。
-- Stock News：`exchange=TWSE|TPEX`、exact symbol、`limit=1..50`（預設 20）、`cursor`；profile 為 `company_news_stock_v1`。REST 與 `atlas.company.news` 共用 `companyNewsStock`。Cursor 綁定 profile、exchange、symbol、Company/Security IDs；排序為 `COALESCE(published_at, observed_at, fetched_at), id` 降冪，512 KiB item budget 截斷後從最後一筆已回傳文件續頁。
+- Changes 支援 `domain`、`change_type`、`exchange` 與 `symbol`、`order`、`cursor` 和 `limit`。順序預設 `forward`，`recent` 由新到舊。
+- Company News：`market=TWSE|TPEX|NASDAQ|NYSE` 可重複或逗號分隔，`limit=1..50`，opaque cursor 綁定排序與 market scope；回傳一個 canonical Document 一列，不與 Event stream 混合。
+- Stock News：`exchange=TWSE|TPEX|NASDAQ|NYSE`、exact symbol、`limit=1..50`（預設 20）、`cursor`；profile 為 `company_news_stock_v1`。REST 與 `atlas.company.news` 共用 `companyNewsStock`。Cursor 綁定 profile、exchange、symbol、Company/Security IDs；排序為 `COALESCE(published_at, observed_at, fetched_at), id` 降冪，512 KiB item budget 截斷後從最後一筆已回傳文件續頁。
 - Stock News 的 `stock` 包含 company_id/security_id。每篇文件保留所有已解析公司關聯：同篇共同報導可同時出現在不同股票頁，無目標關聯的文件不回傳。identity 不唯一為 409，查無 identity 為 404，錯誤市場／cursor／limit 為 400。
 - Stock News `freshness`／`coverage.scope=stock` 只使用該股票 target，`as_of` 為最後成功時間、`data_as_of` 為最後匹配時間；rolling document_count 仍是 company scope，明示 `document_count_scope=company`。成功零筆不等於沒有新聞，未註冊 target 為 missing，best_effort 不代表完整覆蓋。
 - Stored news 的 rights usage_context 必須匹配 server contentUsageContext，否則新 Stock News 接口回 403；保留原標題、來源與完整 rights。此接口用於本機服務間整合，不代表已完成公網 authentication／rate limit 或擴大內容使用政策。
@@ -118,15 +137,16 @@ Target-based sources 在 Source `health.targets` 另外公開 `registered`、`en
 
 ## 3. MCP
 
-### 3.1 第一版 tools
+### 3.1 通用工具
 
 | Tool | 說明 |
 | --- | --- |
-| `atlas.latest` | 依 domain/topic/time 取得最新 stories 的 compact projection |
+| `atlas.latest` | 依指定範圍取得最新事件 |
+| `atlas.stories` | 取得故事清單 |
 | `atlas.search` | bounded search，回傳 story/event/document references |
 | `atlas.story.get` | 取得單一 Story 的 timeline、evidence、freshness 與 coverage |
 | `atlas.brief` | 取得可供 agent 使用、來源可追溯的 brief；支援獨立的 ISO alpha-2 `country` location filter 與 `presentation` selection preference |
-| `atlas.changes` | 讀取可續接、可去重的 Story/Event change feed |
+| `atlas.changes` | 讀取可續接的故事、事件與總經變更紀錄 |
 | `atlas.sources.status` | 查詢 source health、last success 與 coverage gap |
 
 ### 3.2 Resources
@@ -222,15 +242,15 @@ profile 只控制欄位與大小，不改變 evidence、verification 或權限�
 
 `representative_media` 是 nullable additive field，可出現在 Document、Story 與 compact Event projection；它包含實際 media-owning `document_id`／`source_id`、attribution、rights class、effective display policy 與 current policy version。Consumer 只有在 `display_policy=remote_embed` 時才可顯示遠端圖片，且 media 不取代 `representative_url` 或 evidence IDs。Backend 會以 persisted media policy 與 current source policy 共同 fail closed，再依 display-aware evidence priority 選圖；Source status 的 `media_policy` 另公開 `display_authorization`、`terms_url`、`reviewed_at` 與 allowed hosts，供稽核 policy 依據。這些欄位是 additive，consumer contract 為 `1.2`。
 
-Change cursor 是 opaque global sequence 加上 filter scope。Consumer 必須以相同 `domain`／`change_type` 續接；換 scope 時從新的 cursor 開始，不能把舊 cursor 當成通用時間戳。
+變更游標由後端管理。續接必須維持相同領域、變更類型、證券身分及順序。切換查詢範圍時請重新開始。
 
 ## 7. 相容與採用策略
 
 1. `已完成`：建立 `/api/v1` contract tests、legacy projection mapping、representation profiles 與 durable change feed。
 2. `已完成`：建立 read-only MCP transport 並完成 modern/legacy local protocol smoke。
 3. `已完成`：正式 Newsroom 與 Full Map 改讀 v1；Full Map 使用 cursor pagination、canonical domain/geo，legacy projection 僅保留作 compatibility path。
-4. `待完成`：OMI 採用單一 read-only evidence flow並驗證市場語意 ownership。
-5. `待完成`：Kuro 採用 change cursor + compact brief flow並驗證 persona/notification ownership。
+4. OMI 的接線由使用端驗證，需確認實際讀到相同證據，並由 OMI 決定市場語意。
+5. Kuro 的接線由使用端驗證，需確認變更游標續接、摘要讀取和通知責任。
 6. `待完成`：以 access log/contract version 確認 legacy consumer 歸零後，才討論移除舊 API。
 
 完成整合的證據不是「endpoint 存在」，而是 consumer runtime 實際讀到正確 contract，並在 stale/partial/failure state 下保持 truthful degradation。

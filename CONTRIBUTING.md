@@ -8,6 +8,10 @@ OLA 的核心是來源可追溯、資料限制可見與共用 backend 語意。�
 
 新增來源需說明設定、使用限制、bounded IO、parser／empty／failure tests 與來源 lineage。不要以 fixture 成功宣稱 provider 或正式 UI 已驗收。
 
+## 交付前檢查
+
+按[模組責任表](docs/architecture/RepositoryLayout.md)選擇現有入口。程式改動先跑 `npm run verify`，候選提交以 `npm run verify:staged` 核對磁碟與索引。發布前從已提交版本執行 `npm run verify:rebuild`。詳細的暫存、網路和資料庫限制見[開發指南](docs/guides/development.md)。
+
 ## Pull request
 
 - 說明問題、行為改變與主要檔案。

@@ -15,7 +15,7 @@ Invoke-RestMethod "$atlasBase/api/v1/brief?presentation=taiwan_focus&profile=bri
 Invoke-RestMethod "$atlasBase/api/v1/sources?profile=source_status_v1"
 ```
 
-此基準 consumer contract 為 `1.2`，與 application `1.3.0`、API path `v1`、SQLite schema 是不同版本。
+目前應用程式為 `1.4.0`，查詢契約為 `1.2`，REST 路徑為 `v1`，SQLite schema 為 `13`。實際載入身分可查 `/api/v1/runtime`。
 
 主要資源為 documents、stories、events、entities、search、brief、sources 與 changes。查詢讀 canonical store，不抓 provider。管理用 `POST /api/v1/collect` 可能建立收集工作與消耗上游 quota，不屬此唯讀流程。
 
@@ -41,9 +41,22 @@ List 的 `limit` 有界；各 route 的 filters 不完全相同。Search 的 q �
 
 [本機摘要](../../src/newsroom/localSummaries.js)僅連線至 `127.0.0.1:11434` 的 Ollama。先檢查模型已安裝且沒有遠端標記，有其他模型占用時延後。單筆產生逾時上限 45 秒，成功後待下一次編整顯示。最多記憶 256 筆結果，重啟後重新產生。無法使用模型、格式不符或數字檢查失敗時保留原始閱讀路徑。這些檢查不能保證事實正確。
 
+## 公司情報與總經
+
+以下為唯讀查詢範例，實際個股和公布期別取決於本機已有的資料與使用限制。
+
+```powershell
+Invoke-RestMethod "$atlasBase/api/v1/company-intelligence?exchange=TWSE&symbol=2330&limit=3"
+Invoke-RestMethod "$atlasBase/api/v1/company-disclosures?exchange=NASDAQ&symbol=AAPL&view=filings&limit=5"
+Invoke-RestMethod "$atlasBase/api/v1/macro/indicators?country=TW"
+Invoke-RestMethod "$atlasBase/api/v1/macro/observations?group=cpi"
+```
+
+公司情報整理近期公告、財報、會議、指引、關係、新聞和待複核事項。讀取 `coverage`、`freshness` 及各區段的 `truncated`。若需更早文件，使用公告或個股新聞介面依游標續讀。比較總經數值前先確認指標、期間、單位和修訂版本。完整的[REST 與 MCP 對照](../architecture/ExternalInterfaces.md)列出支援範圍。
+
 ## Change feed
 
-`/api/v1/changes` 提供 durable Story／Event 更新。Cursor 為 opaque，續頁帶回同一 domain／change_type；不要解析或跨 scope 重用。
+`/api/v1/changes` 與 `atlas.changes` 提供故事、事件及總經變更。預設 `order=forward`，回看近期變更可用 `order=recent`。指定股票時同時提供 `exchange` 和 `symbol`。以相同領域、變更類型、股票與順序續讀，直接傳回伺服器提供的游標。
 
 只訂閱之後的變化時，可用 `cursor=now` 取得 head cursor。Consumer 自行保存進度、去重與 delivery log。Atlas 不會因讀取 feed 就發通知，也不會為舊 schema 合成不存在的歷史變更。
 
@@ -51,7 +64,7 @@ List 的 `limit` 有界；各 route 的 filters 不完全相同。Search 的 q �
 
 將支援 HTTP MCP 的本機 client 指向 `http://127.0.0.1:8790/mcp`。設定欄位依 client 而異，不把某個 client 的 JSON 格式當成通用 contract。
 
-此基準提供 `atlas.latest`、`atlas.search`、`atlas.story.get`、`atlas.brief`、`atlas.changes`、`atlas.sources.status`，以及 domains、source status、latest brief 與 story resources。實際可呼叫參數以 runtime discovery／tools list 為準。
+可透過 `atlas.latest`、`atlas.stories`、`atlas.search`、`atlas.brief` 和 `atlas.changes` 等工具取得新聞，透過 `atlas.company.*` 與 `atlas.macro.*` 讀取公司和總經資料。實際參數以該服務的 `tools/list` 為準。
 
 Transport 只接受 loopback client 與合格 localhost Host／Origin，沒有 refresh、delete、publish、notify 或任意 URL fetch tool。雲端 ChatGPT 不能直接使用另一台電腦的 localhost；本機 endpoint 成功不等於 connector 已接好。公網部署需要另行設計授權與存取控制。
 
@@ -59,4 +72,4 @@ Transport 只接受 loopback client 與合格 localhost Host／Origin，沒有 r
 
 OMI 取得事件 evidence，仍自行負責市場語意；Kuro 取得 brief／changes，仍負責人格、通知與 cursor 保存。Consumer 不重算 verification、severity、freshness，不把摘要替代原始證據。
 
-公司專用新聞、總經 Intelligence Layer 與其他工作中的功能，不屬此已提交基準的 API 承諾。請先查[實作狀態](../architecture/CurrentImplementationState.md)。
+支援範圍、載入身分與外部使用驗證見[實作狀態](../architecture/CurrentImplementationState.md)。

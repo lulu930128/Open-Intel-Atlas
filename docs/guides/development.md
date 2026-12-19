@@ -1,46 +1,71 @@
-# 開發指南
+# 開發與驗證
 
-先依[安裝指南](getting-started.md)完成 Node 24+ 與 `npm ci`。目前使用原生 Node HTTP server、SQLite 與靜態 HTML／CSS／JavaScript；沒有獨立 frontend build 步驟。
+先看[模組與依賴方向](../architecture/RepositoryLayout.md)。使用 Node.js 24 以上與 npm，從 OLA 根目錄操作。內建網頁由 Node 直接提供，不需要額外打包。
 
-## 責任地圖
+## 選擇改動位置
 
-| 位置 | 職責 |
-| --- | --- |
-| `src/config.js`、`atlasSourceRegistry.js` | 設定、來源身分與政策 |
-| `src/atlasHttp.js`、`atlasCollector.js` | 有界外部 IO、排程 |
-| `src/documents/`、`atlasPipeline.js` | 正規化與 intelligence 流程 |
-| `src/atlasStore.js`、`atlasSchema.js` | Canonical 儲存與 schema |
-| `src/atlasCapabilities.js`、`atlasApi.js`、`atlasMcp.js` | 共用能力及 transports |
-| `public/` | Newsroom、領域頁與地圖 |
-| `test/` | Node test runner regression |
-| `scripts/` | Syntax check、migration／adoption 驗證與 Windows owner |
+| 工作 | 實作順序 | 最小驗證 |
+| --- | --- | --- |
+| 新增來源 | 確認使用權、識別碼與頻率。在領域內新增解析器，由來源登錄表啟用 | 正常、空值、上游格式改變、限速及停用情境。固定樣本保留必要欄位 |
+| 修改公司或總經規則 | 先定義權威識別、時間精度與缺值語意，查詢共用同一份投影 | 修訂、重放、跨市場範圍、缺資料及單位 |
+| 新增 API 或 MCP 工具 | 先補能力層，再接必要的傳輸層及文件 | 正確資料、錯誤碼、範圍、分頁及兩端結果比對 |
+| 修改 SQLite | 在既有 schema 流程中加遷移，保留舊值與索引語意 | 新庫、舊庫副本、重開、完整性、外鍵與回復演練 |
+| 修改網頁或常駐服務 | 保留現有使用入口。異動部署路徑時同步[必要檔案表](../../scripts/lib/release-source.mjs) | 隔離啟動、最接近的互動測試及實際載入版本 |
+| 文件 | 操作說明放指南，穩定契約放架構，未來方向放產品文件 | 讀回 UTF-8、相對連結、指令與 `git diff --check` |
 
-## 修改順序
-
-先確認資料 owner、contract、失敗狀態與最近 tests。來源 parsing 留在 adapter；UI／MCP 不接管分類、freshness、圖片權限或 provider IO。Migration 不應在 GET 中暗自修補資料。
-
-保留使用者的 dirty work，不做 broad reset 或整個 repo 格式化。新增 public contract 要同步 consumer compatibility 與相應文件。
-
-## 依風險驗證
-
-| 修改 | 最小起點 |
-| --- | --- |
-| 文件 | UTF-8 讀回、相對連結、code fence、`git diff --check` |
-| JavaScript 局部邏輯 | `npm run check` 與最接近 test file |
-| 資料／shared contract | 相關 regression；必要時 `npm test` |
-| UI 互動 | 對應 tests 與獨立 runtime／browser 證據 |
-| Schema／provider | 隔離資料驗證及有界 acceptance，不直接操作正式 DB |
+## 平常開發
 
 ```powershell
+git status --short --branch
+npm ci
 npm run check
-node --test --test-isolation=none test/backend-v1.test.js
 npm test
 ```
 
-`npm run verify` 結合 check 與 tests。其他 `probe:*`、`verify:*` 腳本不全是離線操作；先讀程式與參數，確認網路、DB 副本、輸出位置與 runtime 要求。不要為純文件改動啟動來源收集或正式 runtime。
+`npm run check` 檢查 JavaScript 語法和模組邊界。架構分析以 Node 內建 VM 模組解析匯入，無須執行受檢程式。只檢查依賴時可執行 `npm run check:architecture`。Node 可能顯示 VM Modules 與 SQLite 實驗性介面的提示。
 
-## 文件維護
+`npm test` 只載入 `test/**/*.test.js`。單獨測試可執行下列指令，範例會啟動隔離服務及合成的總經資料流程。
 
-使用者行為放 guides；穩定責任放 architecture；未來方向放 Roadmap；單次歷史證據不當作當前支援保證。程式、runtime、provider 與 consumer acceptance 分開記錄。
+```powershell
+node --import ./scripts/lib/test-environment.mjs --test --test-isolation=none test/clean-start.test.js test/macro-verification-output.test.js
+```
 
-版本更新同步 package／config／變更紀錄。純文件發布不必創造新的 application version 或宣稱重新驗收 production。
+## 驗證產物
+
+有共用測試入口的環境先透過 `ProjectTestTemp.ps1 -ProjectRoot <專案根目錄> -Test { ... }` 執行。入口維護清理鎖，設定 `PROJECT_TEST_TEMP`、`TEMP`、`TMP` 與 `TMPDIR`。另有快取或報告設定時，指定同一次執行的子目錄。
+
+獨立 checkout 未設定 `PROJECT_TEST_TEMP` 時，[共用輸出函式](../../scripts/lib/verification-output.mjs)在專案 `temp/` 下建立目錄。已設定時，必須是這個專案 `temp/` 或其中已存在的絕對路徑。指向其他專案、相對路徑、連結或不存在的指定目錄都會失敗。新增驗證指令從 `scripts/` 使用以下模式。
+
+```js
+import { join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { createVerificationDirectory } from "./lib/verification-output.mjs";
+
+const directory = createVerificationDirectory("example");
+const output = join(directory, "proof.json");
+writeFileSync(output, JSON.stringify({ directory }), { flag: "wx" });
+console.log(output);
+```
+
+SQLite 驗證副本使用 [backupVerificationDatabase](../../scripts/lib/verification-backup.mjs)，輸入以唯讀方式開啟。目的檔或同名 SQLite 輔助檔已存在時會停止。綁定外部原始資料封存的資料庫不可直接製成可寫驗證副本，請用獨立樣本或依[備份與回復](operations.md)處理。測試服務若需要端點檔，明確指定該次執行目錄下的 `endpointStatePath`，其餘傳入 `null`。
+
+| 入口 | 輸入與副作用 |
+| --- | --- |
+| `npm run verify` | 語法、架構與離線回歸。測試建立合成 SQLite，使用本機迴路和測試替身 |
+| `npm run verify:isolated-adoption -- --source-db <獨立樣本>` | 唯讀備份後在副本檢查區域簡報及 REST／MCP，關閉採集 |
+| `verify-macro-closeout.mjs --copy`、`verify-macro-generalization-copy.mjs` | 以 `ATLAS_DB_PATH` 指定獨立來源資料庫。報告、遷移副本及相關狀態均在該次暫存目錄 |
+| `verify-macro-closeout.mjs --formal`、`verify-macro-release-window.mjs <RELEASE_ID>` | 讀取已設定的本機服務和資料庫。發布窗口延遲仍需實際窗口證據 |
+| `verify-macro-sample.mjs --live`、`verify-macro-expanded-live.mjs --live` | 額外連線官方來源。後者需要 PDF 轉文字工具。這兩支指令不在一般回歸裡執行 |
+| `collect:company-live-acceptance`、`collect:company-news-live-acceptance` | 使用網路，在新的暫存資料庫採集。以回傳的 `database_path` 傳給相應的 `npm run verify:company-acceptance -- <路徑>` 或 `npm run verify:company-news-acceptance -- <路徑>` |
+
+舊版驗收腳本和報告中的 `.tmp/` 是歷史位置。新輸出只進 `temp/`。保留驗收證據時另存必要結果，先移除資訊提供者的憑證、私人設定與未獲授權的原文。其他 `probe:*`、`collect:*` 和正式採用指令可能觸發實際採集，執行前先核對用途。
+
+## 提交與重建
+
+1. 用 `npm run verify` 檢查工作中的版本。準備提交時只選取已審核的程式、測試、文件和必要資產，檢查 `git diff --cached --check` 與 `git diff --cached`。
+2. 用 `npm run verify:staged` 核對暫存區與磁碟上的交付檔。若刻意拆分多筆相依提交，整組收齊後再做完整核對。
+3. 提交後執行 `npm run verify:source`。它比較 HEAD 與實體檔案，包括 Git 忽略的原始碼、背景程序、登入腳本、網頁、測試和鎖檔。另查 `git status --short --branch`，確認文件與其他未提交工作。
+4. 發布候選執行 `npm run verify:rebuild`。需要 Git、tar、Node、npm 和取得鎖檔套件的能力。它匯出 HEAD，在新的 `temp/` 子目錄安裝依賴、逐一核對版本，再跑完整驗證。終端會列出提交、受檢檔案數、啟動指紋和 `rebuild.json` 所在目錄。
+5. 發布後比對遠端分支的提交。服務更新由[原有啟動入口](operations.md)處理，另查實際載入身分。
+
+常見錯誤中，`Outside Git snapshot` 指新增檔尚未納入指定版本，`Content differs` 指磁碟內容與版本不一致，`Missing release entry` 指必要入口從版本內消失。先查檔案用途與 `git check-ignore -v` 的結果，避免靠增加忽略規則掩蓋必要程式。啟動服務本身不需要 Git。

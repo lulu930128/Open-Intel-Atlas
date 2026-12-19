@@ -29,6 +29,8 @@ npm start
 | 入口 | 位置 |
 | --- | --- |
 | Newsroom | `http://127.0.0.1:8790/` |
+| 公司與個股 | `http://127.0.0.1:8790/stocks.html` |
+| 總經日曆與公布值 | `http://127.0.0.1:8790/macro.html` |
 | 地圖 | `http://127.0.0.1:8790/atlas.html` |
 | Health | `http://127.0.0.1:8790/api/v1/health` |
 | MCP | `http://127.0.0.1:8790/mcp` |

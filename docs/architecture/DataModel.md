@@ -2,7 +2,14 @@
 
 > 閱讀基準：目前公開 source 與本輪未重新驗證的範圍見[實作狀態](CurrentImplementationState.md)。本文的 dated checkpoint 與 target state 不代表目前 runtime。
 
-## 2026-09-08 分類與公告收斂（working tree，schema v8）
+## 現行儲存結構
+
+[初始化與遷移順序](../../src/atlasSchema.js)目前到 schema 13。舊版檢查點保留當時欄位的引入背景。
+
+- Schema 12 的[原始資料封存](../../src/rawArchive.js)將原始請求記錄保存在 `raw_fetch_records`，透過 `payload_digest` 和 `raw_payloads` 共用已封存內容，保留 `raw_fetches` 查詢介面。外部封存是額外設定，依[綁定](../../src/externalRawArchive.js)核對主庫路徑與封存身分。
+- Schema 13 的[變更紀錄](../../src/macro/changeJournal.js)以 `atlas_change_sequence` 排定不同資料類型的變更順序。原有故事序號與總經觀測保留在各自的資料模型。使用者透過範圍限定的 `/api/v1/changes` 游標讀取。
+
+## 分類與公告收斂（schema 8 引入）
 
 - `documents.classification_json` 保存 canonical classification 的 status、method/version、primary_domain、domain 理由及 source hints；`document_domains` 是同一決策的查詢投影。原始 metadata 與來源時間不因重分類覆寫。
 - `src/atlasClassification.js` 是分類 owner。內容與文件型別優先，沒有內容規則命中時才使用降權的來源 hint；完全未知保持空 domains 並禁止 promotion。這是可稽核的 deterministic baseline，不宣稱完整語意理解或已測得分類準確率。

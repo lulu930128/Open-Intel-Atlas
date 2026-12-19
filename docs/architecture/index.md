@@ -4,6 +4,7 @@ OLA 使用同一套 canonical evidence 服務人與程式。先讀[目前實作�
 
 | 文件 | 用途 |
 | --- | --- |
+| [模組與依賴方向](RepositoryLayout.md) | 找程式入口、執行緒分工、檔案生命週期與禁止的反向引用 |
 | [系統架構](SystemArchitecture.md) | Pipeline、依賴方向、ownership、source／media policy |
 | [資料模型](DataModel.md) | Document／Story／Event、SQLite 與 lineage |
 | [對外介面](ExternalInterfaces.md) | REST／MCP、profiles、版本與 target boundary |

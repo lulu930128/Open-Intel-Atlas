@@ -1,6 +1,6 @@
 # Open Intel Atlas 系統架構
 
-> 閱讀基準：目前公開 source 與本輪未重新驗證的範圍見[實作狀態](CurrentImplementationState.md)。本文的 dated checkpoint 與 target state 不代表目前 runtime。
+> 目前的程式分工及可執行檢查見[模組與依賴方向](RepositoryLayout.md)。請依[實作狀態](CurrentImplementationState.md)區分現行支援、歷史紀錄與長期設計。
 
 ## 1. 文件目的
 
@@ -250,7 +250,7 @@ Legacy API 在 deprecation window 內可保留 mapping，但 canonical store 不
 - Canonical Story/Event pipeline 已上線，但 clustering、entity extraction、severity 與 confidence 仍是 versioned deterministic baseline，尚未接完整 NLP 或 correction/retraction timeline。
 - 自動測試已覆蓋 identity、dedupe、lineage、schema migration、lease/backoff、catch-up、304 與 domain freshness；malformed provider payload、rate-limit 與更多 adapter fixtures 仍需補強。
 - `src/dashboard.js` 仍提供 legacy dashboard projection；它不擁有 canonical Story/Event truth，也不由查詢路徑抓取 provider。
-- Loopback read-only MCP 已實作並通過 local protocol smoke；public auth、tunnel/connector 與 OMI/Kuro wiring 尚未實作，不能由 endpoint 健康推論 consumer 已採用。
+- 本機唯讀 MCP 已提供通訊協定測試。公開網路授權及其他產品的接線由各自部署管理，請在接收端核對載入版本、實際查詢與降級行為。
 - 需要逐來源完成 terms、attribution、redistribution 與 key-gated live acceptance，才能擴大到公網或第三方服務。
 
 ## 15. 待決策

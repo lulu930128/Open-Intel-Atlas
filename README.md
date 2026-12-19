@@ -11,11 +11,11 @@ Open Intel Atlas（OLA）是一套本機優先的新聞與公開情報工作台�
 ![License Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-555555)
 
 
-## 1.4.0：總體數據
+## 目前支援範圍
 
-新增 CPI、PPI、PCE、就業薪資、GDP、失業保險申請與 FOMC 七組官方資料；schema 11、39 個指標，REST／MCP／獨立 `/macro.html` 共用 canonical capability。Macro sources 預設停用；DOL PDF 需設定 `MACRO_PDFTOTEXT_PATH`。
+首頁整理科技、市場與國際動態，同一事件可展開相關報導與來源。個股頁提供台美公司公告、新聞與財報證據，總經頁提供台美官方日曆、公布值與修訂紀錄。實際內容依來源設定、資料時效與使用權而定。
 
-本次也保存必要的 Entity／Company 與 source-result 基礎依賴。隔離提交候選通過 162 項測試；發布窗口延遲、歷史全量回填與 forecast/surprise 仍待後續驗收。詳見[收尾紀錄](docs/agent-runs/macro-closeout/Progress.md)。
+程式版本為 `1.4.0`，SQLite schema 為 `13`，消費端契約為 `1.2`。不同提交可能使用相同版本字串。維護或接手時，先看[模組責任表](docs/architecture/RepositoryLayout.md)和[從 Git 重建的流程](docs/guides/development.md)。
 
 ## 你可以用它做什麼
 
@@ -81,4 +81,4 @@ Windows 可使用托盤管理常駐服務。完整步驟、設定及更新注意
 
 [變更紀錄](CHANGELOG.md) · [安全回報](SECURITY.md) · [Apache License 2.0](LICENSE)
 
-文件基準為已提交的 1.3 系列 source，詳見[實作狀態](docs/architecture/CurrentImplementationState.md)。公網服務、完整通知 delivery、多節點部署及 consumer 正式採用不因本機 API 可用就視為完成。
+目前能力與驗收範圍見[實作狀態](docs/architecture/CurrentImplementationState.md)。公網服務、通知、多節點部署與外部用戶端採用需各自驗證。

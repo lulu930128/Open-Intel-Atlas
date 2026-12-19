@@ -1,28 +1,38 @@
-# 實作狀態與文件基準
+# 實作狀態與驗收範圍
 
-## 1.4.0 更新
+本頁描述目前程式可提供的功能。執行中的服務可能仍載入較早的提交。查版本時請保留 Git 提交、服務啟動身分與資料庫版本。
 
-1.4.0 已納入七組 Macro、schema 11、39 指標，以及 Entity/Company、source-result 與頁面依賴。隔離候選版本通過 162 項測試；新版採用證據見[發布紀錄](../agent-runs/macro-closeout/Release-1.4.0.md)。以下為先前公開文件的歷史基準，不代表 1.4.0 的功能上限。
+## 版本由哪裡決定
 
-本輪公開文件核對於 2026-09-12，以 `40e83485bf3355d044114e2233aec3dcf692043a` 為基準：其程式來自 `b852f29`，新增 Apache-2.0 LICENSE。Application 版本仍為 1.3.0；文件發布不代表新功能 release。
-
-## Source 支援範圍
-
-| 能力 | 此基準狀態 | 仍需區分 |
+| 項目 | 目前值 | 依據 |
 | --- | --- | --- |
-| Source → Document → Story → Event | 已實作 | 每個來源的 live coverage |
-| SQLite schema v5、persistent scheduler、change feed | 已實作 | 正式 DB 採用與歷史資料缺口 |
-| REST v1、consumer contract 1.2、MCP | 已實作 | 外部 client／OMI／Kuro 實際接線 |
-| Newsroom、領域頁、地圖 | 已實作 | 使用者 runtime 的版本與畫面 |
-| TW／JP regional brief、promotion／relevance | 已實作 | 不保證所有來源合格或列表均有區域 filter |
-| Document media policy | 已實作 | 逐來源授權、使用情境與 live availability |
-| 公司專用新聞與總經擴充 | 不在此已提交基準 | 本機工作中的內容不得先宣告公開支援 |
-| Public auth／rate limit、多節點、通知 delivery | 尚未完成完整產品驗收 | 本機 endpoint 不可等同公網產品 |
+| 應用程式 | `1.4.0` | [package.json](../../package.json)、[設定](../../src/config.js) |
+| 查詢契約 | `1.2` | [共用契約](../../src/contracts/consumer.js) |
+| REST 路徑 | `/api/v1` | [路由](../../src/atlasApi.js) |
+| SQLite | `13` | [schema 與遷移順序](../../src/atlasSchema.js) |
+| 來源與指標 | 依設定與啟用條件決定 | [來源登錄](../../src/atlasSourceRegistry.js)、[指標目錄](../../src/macro/indicators.js) |
 
-本輪只做文件與程式核對、Markdown 靜態檢查及發布；沒有重跑歷史程式測試、套用正式 migration、restart 或 provider acquisition。Runtime／Live／Product 均為本輪未重新驗證。
+原始 [1.4.0 發布紀錄](../agent-runs/macro-closeout/Release-1.4.0.md)記載當時的 schema 11 與七組美國資料。後續改動沿用相同應用程式版本，請勿依版本字串推定目前功能。
 
-## 如何取得目前事實
+## 目前的功能與限制
 
-核對 Git commit、實際啟動 root 與設定，讀 health、profiles、sources／freshness，再檢查代表性資料及 consumer。不要只看 application version，因同一版本字串可能涵蓋多個 commit。
+| 能力 | 程式支援 | 還需要確認的事 |
+| --- | --- | --- |
+| 新聞 | 科技、市場、國際與其他領域的選稿、同題對照、來源標示、圖片政策與繁中摘要 | 實際入選內容、媒體權利、模型是否可用與語意正確性 |
+| 公司與個股 | 台美市場身分、公司新聞、公告與申報、財報欄位、指引、行事曆、關係證據 | 各來源授權、目標是否已執行、回溯範圍及資料缺口 |
+| 總經 | 美國 CPI、PPI、PCE、就業、GDP、失業保險與 FOMC，另含台灣物價、GDP 和央行決議 | 各期公布時間、實際取得、修訂及發布窗口延遲須分開驗證 |
+| 地圖與區域摘要 | 區域相關性、可查證地點、選稿不足原因 | 缺少可靠地點的事件無法定位 |
+| REST 與 MCP | 共用能力、唯讀查詢、範圍限定的變更紀錄與有時限的背景搜尋 | 外部網站、Gateway 和 MCP 用戶端需各自讀回 |
+| 本機常駐 | Windows 登入與復原入口、Tray、採集與唯讀工作執行緒、服務發現 | 已註冊的實際路徑、執行身分、重開機後復原與排程進度 |
+| 資料與備份 | SQLite、原始資料封存、跨資料類型變更序列 | 外部封存綁定、實際備份、還原完整性及歷史缺口 |
 
-[System Architecture](SystemArchitecture.md)、[Intelligence Layer](IntelligenceLayer.md)與[Roadmap](../product/Roadmap.md)包含 dated checkpoints 及 target state；它們不是即時 health page。完整來源與 capability inventory 以 source／runtime schema 為準。
+通知派送、多節點部署與公開網路授權需另行設計及驗收。OLA 提供公開資訊與證據，市場判斷與交易由各自的系統負責。
+
+## 如何判斷是否已採用
+
+1. 按[開發指南](../guides/development.md)核對 Git 和乾淨重建結果。
+2. 從本機 `GET /api/v1/runtime` 核對 `installation_id`、`instance_id`、`pid` 與 `source_fingerprint`。指紋範圍由[程式](../../src/atlasSourceFingerprint.js)定義，涵蓋後端、套件清單與指定的總經網頁檔。其餘靜態資產與 Windows 腳本另以 Git 核對。
+3. 查 `/api/v1/health`、`/api/v1/sources` 和代表性資料。檢查排程、最後成功時間、`freshness`、`coverage` 與警告。
+4. 從實際使用入口查相同的新聞、公司或公布期別，保留回應範圍與缺口。空白資料庫的啟動測試只涵蓋可重建性與本機讀取路徑。
+
+參考[模組責任表](RepositoryLayout.md)、[對外介面](ExternalInterfaces.md)與[維運指南](../guides/operations.md)。
