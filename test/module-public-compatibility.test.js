@@ -11,6 +11,19 @@ import { statisticsDates as adapterDates } from "../src/macro/sources/taiwan.js"
 import { issuerSourceForListing, usIssuerNews } from "../src/sources/finance/usIssuerNews.js";
 import { SEC_HISTORY, US_NEWS } from "../src/sources/finance/usStockTargets.js";
 import * as identity from "../src/sources/finance/usIssuerIdentity.js";
+import * as company from "../src/entities/companyIntelligence.js";
+import * as reports from "../src/entities/equityReports.js";
+import * as previousCompany from "../src/sources/finance/companyIntelligence.js";
+import * as previousReports from "../src/sources/finance/equityReports.js";
+
+test("公司情報與財報投影保留舊入口，SEC 採集只留在來源端", () => {
+  assert.deepEqual(Object.keys(previousCompany), Object.keys(company));
+  for (const key of Object.keys(company)) assert.equal(previousCompany[key], company[key]);
+  assert.equal(previousReports.secReport, reports.secReport);
+  assert.equal(previousReports.taiwanReport, reports.taiwanReport);
+  assert.equal(typeof previousReports.loadSecConcepts, "function");
+  assert.equal("loadSecConcepts" in reports, false);
+});
 
 test("既有 API 和能力入口保留同一錯誤類別、公開錯誤欄位與版本", () => {
   assert.equal(ApiError, consumer.ApiError);

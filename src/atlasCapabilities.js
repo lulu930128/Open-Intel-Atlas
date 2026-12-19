@@ -1,6 +1,6 @@
 import { macroChangeTypes } from "./macro/changeJournal.js";
-import { taiwanReport } from "./sources/finance/equityReports.js";
-import { companyBrief, disclosureLabels } from "./sources/finance/companyIntelligence.js";
+import { taiwanReport } from "./entities/equityReports.js";
+import { companyBrief, disclosureLabels } from "./entities/companyIntelligence.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
 import { createMacroCapabilities } from "./macro/capabilities.js";

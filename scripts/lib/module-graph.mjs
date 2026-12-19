@@ -2,7 +2,7 @@ import { isBuiltin } from "node:module";
 import { posix } from "node:path";
 import vm from "node:vm";
 
-const provider = /^src\/(?:atlas(?:SourceRegistry|Adapters\w+|Http|Collection\w*|Collector)\.js|macro\/sources\/|sources\/(?!definition\.js$|finance\/(?:companyIntelligence|equityReports|usIssuerIdentity)\.js$))/;
+const provider = /^src\/(?:atlas(?:SourceRegistry|Adapters\w+|Http|Collection\w*|Collector)\.js|macro\/sources\/|sources\/(?!definition\.js$|finance\/usIssuerIdentity\.js$))/;
 const transport = /^src\/atlas(?:Api|Mcp|Server)\.js$/;
 const store = /^src\/(?:atlas(?:Schema|Store)|macro\/store)\.js$/;
 const services = /^src\/atlas(?:Capabilities|SearchReader|SearchWorker)\.js$/;
@@ -13,7 +13,7 @@ const boundaries = [
   [/^src\/(?:core\/|sources\/definition\.js|sources\/finance\/usIssuerIdentity\.js|macro\/statisticsDates\.js)/,
     name => store.test(name) || services.test(name) || transport.test(name) || provider.test(name)],
   [store, name => provider.test(name) || services.test(name) || transport.test(name)],
-  [/^src\/(?:atlasNewsroom|newsroom\/(?!editionWorker)[^/]+|entities\/coverage)\.js$/,
+  [/^src\/(?:atlasNewsroom|newsroom\/(?!editionWorker)[^/]+|entities\/(?:coverage|companyIntelligence|equityReports))\.js$/,
     name => provider.test(name) || store.test(name) || transport.test(name) || services.test(name)],
   [/^src\/atlasCapabilities\.js$/, name => provider.test(name) || store.test(name) || transport.test(name)],
   [/^src\/atlasSearchReader\.js$/, name => !/^src\/(?:contracts|core)\//.test(name)]
@@ -82,7 +82,7 @@ export function moduleGraph(files, dependencies) {
         edges.add(localFile(file, specifier, files));
       } else {
         const pkg = specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
-        if (file.startsWith("public/") || (!isBuiltin(specifier) && !Object.hasOwn(dependencies, pkg))) {
+        if (file.startsWith("public/") || file.startsWith("src/contracts/") || (!isBuiltin(specifier) && !Object.hasOwn(dependencies, pkg))) {
           throw new Error("Undeclared dependency: " + file + " -> " + specifier);
         }
       }
