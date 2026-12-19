@@ -2,17 +2,11 @@ import { createHash } from "node:crypto";
 import { parseFeedItems } from "../../atlasParsers.js";
 import { createSourceResult } from "../../atlasContracts.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
+import { usIssuers } from "./usIssuerIdentity.js";
 
-const issuers = [
-  { id: "apple-newsroom", company: "Apple Inc.", symbol: "AAPL", cik: "0000320193", feed: "https://www.apple.com/newsroom/rss-feed.rss", homepage: "https://www.apple.com/newsroom/" },
-  { id: "nvidia-newsroom", company: "NVIDIA Corporation", symbol: "NVDA", cik: "0001045810", feed: "https://nvidianews.nvidia.com/releases.xml", homepage: "https://nvidianews.nvidia.com/", linkedHosts:["blogs.nvidia.com"] }
-];
+export { issuerSourceForListing } from "./usIssuerIdentity.js";
 
-export function issuerSourceForListing(exchange, symbol) {
-  return exchange === "NASDAQ" ? issuers.find(issuer => issuer.symbol === symbol)?.id || null : null;
-}
-
-export const usIssuerNews = issuers.map(issuer => issuerFeed(issuer));
+export const usIssuerNews = usIssuers.map(issuer => issuerFeed(issuer));
 
 export const taiwanIssuerNews = [
   { id: "mediatek-newsroom", company: "聯發科技股份有限公司", symbol: "2454", exchange: "TWSE", businessNumber: "84149961",

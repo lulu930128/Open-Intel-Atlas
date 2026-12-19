@@ -1,8 +1,9 @@
 import { APP_NAME, APP_VERSION } from "./config.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
-import { CapabilityError, CONSUMER_CONTRACT_VERSION } from "./atlasCapabilities.js";
+import { ApiError, CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
 import { queryState } from "./atlasQueryState.js";
 
+export { ApiError };
 export { queryState } from "./atlasQueryState.js";
 
 const SEVERITIES = new Set(["low", "medium", "high", "critical"]);
@@ -333,15 +334,6 @@ function sendJsonBody(response, body, statusCode) {
   });
   response.end(body);
   return true;
-}
-
-export class ApiError extends Error {
-  constructor(status, code, message) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-  }
 }
 
 function listFilters(searchParams, options = {}) {

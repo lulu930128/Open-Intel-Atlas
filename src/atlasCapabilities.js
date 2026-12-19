@@ -2,6 +2,7 @@ import { macroChangeTypes } from "./macro/changeJournal.js";
 import { taiwanReport } from "./sources/finance/equityReports.js";
 import { companyBrief, disclosureLabels } from "./sources/finance/companyIntelligence.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
+import { CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
 import { createMacroCapabilities } from "./macro/capabilities.js";
 import { editionSources, personalNewsroom } from "./atlasNewsroom.js";
 import { queryState, registryHealth } from "./atlasQueryState.js";
@@ -14,7 +15,8 @@ import {
   validatePresentation
 } from "./atlasBriefSelector.js";
 
-export const CONSUMER_CONTRACT_VERSION = "1.2";
+export { CapabilityError, CONSUMER_CONTRACT_VERSION };
+
 const COMPANY_LIST_BYTE_BUDGET = 128 * 1024;
 const COMPANY_COLLECTION_BYTE_BUDGET = 512 * 1024;
 const COMPANY_NEWS_BYTE_BUDGET = 512 * 1024;
@@ -56,15 +58,6 @@ const CHANGE_TYPES = new Set([
   "story_disputed",
   "story_retracted", ...macroChangeTypes
 ]);
-
-export class CapabilityError extends Error {
-  constructor(status, code, message) {
-    super(message);
-    this.name = "CapabilityError";
-    this.status = status;
-    this.code = code;
-  }
-}
 
 export function createAtlasCapabilities(context) {
   const nowIso = () => context.clock?.().toISOString() || new Date().toISOString();

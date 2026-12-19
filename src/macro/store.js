@@ -4,7 +4,7 @@ import { CLAIMS_SCHEDULE_URL } from "./sourceIndicators.js";
 import { buildReleaseId, period, shiftReference, dateOnly } from "./period.js";
 import { releasePeriod, buildRequirements } from "./coverage.js";
 import { displaySemantics } from "./semantics.js";
-import { statisticsDates } from "./sources/taiwan.js";
+import { statisticsDates } from "./statisticsDates.js";
 
 // Repair only a proven legacy DC.Date mapping. Each original observation must
 // carry the same posting date as the incoming bulletin at the same URL.

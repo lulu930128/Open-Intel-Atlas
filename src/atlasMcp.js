@@ -1,9 +1,6 @@
 import { macroChangeTypes } from "./macro/changeJournal.js";
-import { ApiError } from "./atlasApi.js";
-import {
-  CapabilityError,
-  createAtlasCapabilities
-} from "./atlasCapabilities.js";
+import { ApiError, CapabilityError } from "./contracts/consumer.js";
+import { createAtlasCapabilities } from "./atlasCapabilities.js";
 import { APP_NAME, APP_VERSION } from "./config.js";
 import {
   createMcpHandler,

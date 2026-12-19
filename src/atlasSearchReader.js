@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { ApiError } from "./atlasApi.js";
+import { ApiError } from "./contracts/consumer.js";
 
 const unavailable = () => new ApiError(503, "search_unavailable", "Search reader is unavailable");
 const timeout = () => new ApiError(504, "search_timeout", "Search exceeded its time limit");

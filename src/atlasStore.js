@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { boundedJson, parseJson, redactUrl, stableId } from "./core/utils.js";
 import { macroChangeRow } from "./macro/changeJournal.js";
 import { initializeAtlasSchema } from "./atlasSchema.js";
-import { publicSourceDefinition } from "./atlasSourceRegistry.js";
+import { publicSourceDefinition } from "./sources/definition.js";
 import { applyEffectiveMediaPolicy, selectRepresentativeMedia } from "./documents/media.js";
 import { evaluateDocumentPromotion, countriesForRegions, projectEventGeography, directImpactEvidenceForRegion } from "./atlasPromotion.js";
 import { withDocumentClassification } from "./atlasClassification.js";

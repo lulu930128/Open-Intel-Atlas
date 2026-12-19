@@ -1,5 +1,4 @@
-import { issuerSourceForListing } from "../sources/finance/usIssuerNews.js";
-import { US_NEWS } from "../sources/finance/usStockTargets.js";
+import { issuerSourceForListing, US_NEWS } from "../sources/finance/usIssuerIdentity.js";
 
 const SLICE_DEFINITIONS = Object.freeze({
   company_master: { capability: "company.master", required: true },

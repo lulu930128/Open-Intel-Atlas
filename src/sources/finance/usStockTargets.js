@@ -3,9 +3,10 @@ import { createSourceResult } from "../../atlasContracts.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
 import { parseFeedItems } from "../../atlasParsers.js";
 import { loadSecConcepts, secReport } from "./equityReports.js";
+import { SEC_HISTORY, US_NEWS } from "./usIssuerIdentity.js";
 
-export const SEC_HISTORY = "sec-issuer-submissions";
-export const US_NEWS = "yahoo-us-stock-news";
+export { SEC_HISTORY, US_NEWS };
+
 const forms = /^(?:8-K|6-K|10-K|10-Q|20-F|40-F)(?:\/A)?$/;
 const day = 86400000;
 
