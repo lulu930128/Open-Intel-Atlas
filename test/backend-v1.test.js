@@ -97,6 +97,7 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
   assert.equal(health.version, "1.4.0");
   assert.equal(health.contract_version, "1.2");
   assert.equal(health.storage.schema_version, 13);
+  assert.equal(health.api_reads_since_start.slow_threshold_ms, 500);
   assert.equal(health.storage.events, 1);
   assert.equal(health.coverage.status, "full");
   assert.equal("db_file" in health.storage, false, "public health response must not expose local paths");
@@ -194,6 +195,26 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
   const profiles = await profilesResponse.json();
   assert.equal(profilesResponse.status, 200);
   assert.ok(profiles.data.some((profile) => profile.id === "brief_compact_v1"));
+  assert.ok(profiles.data.some((profile) => profile.id === "personal_newsroom_v1"));
+  const editionResponse = await fetch(`${baseUrl}/api/v1/newsroom`);
+  assert.equal(editionResponse.status, 200);
+  const edition = await editionResponse.json();
+  assert.equal(edition.profile, "personal_newsroom_v1");
+  assert.ok(Array.isArray(edition.data.highlights));
+  assert.deepEqual(edition.data.edition_sources.map(s => s.source_id),
+    [...new Set(edition.data.highlights.map(h => h.source_id))]);
+  const fullSources = runtime.store.listSources();
+  const liteSources = runtime.store.listSourceHealth();
+  assert.equal(liteSources.length, fullSources.length);
+  for (const [index, {health, ...fields}] of liteSources.entries()) {
+    const full = fullSources[index];
+    for (const key of Object.keys(fields)) assert.deepEqual(fields[key], full[key]);
+    for (const key of Object.keys(health)) {
+      if (key !== "age_ms") assert.deepEqual(health[key], full.health[key], key);
+    }
+  }
+  assert.deepEqual(edition.data.calendar.releases, []);
+  assert.equal((await fetch(`${baseUrl}/api/v1/newsroom?country=TW`)).status, 400);
 
   const invalidProfileResponse = await fetch(`${baseUrl}/api/v1/sources?profile=unknown_profile`);
   const invalidProfile = await invalidProfileResponse.json();
@@ -244,6 +265,7 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
     "atlas.sources.status",
     "atlas.company.list",
     "atlas.company.disclosures",
+    "atlas.company.intelligence",
     "atlas.company.get",
     "atlas.company.events",
     "atlas.company.evidence",

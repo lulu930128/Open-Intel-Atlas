@@ -12,7 +12,8 @@ export const secCompanyMaster = {
   async run({source,http,config,now}) {
     const startedAt=now();
     if (!/@/.test(config.providers.secUserAgent || "")) throw new Error("SEC_USER_AGENT must include a contact email address");
-    const response=await http.getJson(url,{userAgent:config.providers.secUserAgent,timeoutMs:source.timeoutMs,retries:0});
+    const response=await http.getJson(url,{userAgent:config.providers.secUserAgent,timeoutMs:source.timeoutMs,retries:0,
+      archiveCompleteArtifact:true, conditional:"successful_only"});
     const finishedAt=now();
     if (response.status===304) return createSourceResult({source,startedAt,finishedAt,fetches:response,
       counts:{upstream_item_count:null},completeness:{status:"unknown"},warnings:["not_modified_reuses_prior_master"]});
@@ -20,14 +21,22 @@ export const secCompanyMaster = {
     if (!Array.isArray(fields) || !Array.isArray(data) || !data.length ||
         !["cik","name","ticker","exchange"].every(field=>fields.includes(field))) throw new Error("SEC ticker master schema unavailable");
     const items=[];
+    const seen = new Map();
     let skipped=0,failed=0;
     for (const row of data) {
       if (!Array.isArray(row) || row.length!==fields.length) { failed++; continue; }
       const {cik,name,ticker,exchange}=Object.fromEntries(fields.map((field,i)=>[field,row[i]]));
       const market=String(exchange || "").toUpperCase();
       if (!exchanges.has(market)) { skipped++; continue; }
-      if (!/^\d{1,10}$/.test(String(cik)) || !name || !/^[A-Z][A-Z0-9.-]{0,11}$/.test(ticker || "")) { failed++; continue; }
+      if (!/^\d{1,10}$/.test(String(cik)) || Number(cik) === 0 || typeof name !== "string" || !name.trim()
+          || typeof ticker !== "string" || !/^[A-Z][A-Z0-9.-]{0,11}$/.test(ticker)) { failed++; continue; }
       const id=String(cik).padStart(10,"0"), company="company:sec:"+id, security="security:"+market.toLowerCase().replaceAll(" ","-")+":"+ticker;
+      if (seen.has(security)) {
+        if (seen.get(security) !== id) throw new TypeError("Conflicting SEC issuer for " + market + ":" + ticker);
+        skipped++;
+        continue;
+      }
+      seen.set(security, id);
       items.push({key:market+":"+ticker,entities:[
         {id:company,entity_type:"company",canonical_name:name,master_authority:"official",identifiers:[{namespace:"cik",authority:"SEC",scope:"US",value:id}]},
         {id:security,entity_type:"security",canonical_name:name+" "+ticker,master_authority:"official",

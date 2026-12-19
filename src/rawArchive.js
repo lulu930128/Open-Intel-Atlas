@@ -21,17 +21,24 @@ export function migrateRawArchive(db, now) {
 
 // Hash only the bytes actually archived. The fetch row retains its own upstream
 // hash semantics, truncation flag, timestamps and lineage even for shared bytes.
-export function createRawArchive(db) {
-  const insert = db.prepare("INSERT INTO raw_payloads(digest,payload_text) VALUES(?,CAST(coalesce(?,X'') AS TEXT)) ON CONFLICT(digest) DO NOTHING");
-  const same = db.prepare("SELECT 1 FROM raw_payloads WHERE digest=? AND CAST(payload_text AS BLOB)=coalesce(?,X'')");
+export function createRawArchive(db, external = null) {
+  const insert = external
+    ? db.prepare("INSERT INTO raw_payloads(digest) VALUES(?) ON CONFLICT(digest) DO NOTHING")
+    : db.prepare("INSERT INTO raw_payloads(digest,payload_text) VALUES(?,CAST(coalesce(?,X'') AS TEXT)) ON CONFLICT(digest) DO NOTHING");
+  const same = !external && db.prepare("SELECT 1 FROM raw_payloads WHERE digest=? AND CAST(payload_text AS BLOB)=coalesce(?,X'')");
   const next = db.prepare(`SELECT id,CAST(payload_text AS BLOB) AS bytes FROM raw_fetch_records
     WHERE payload_digest IS NULL AND payload_text IS NOT NULL LIMIT 1`);
   const replace = db.prepare("UPDATE raw_fetch_records SET payload_digest=?,payload_text=NULL WHERE id=?");
   function intern(bytes) {
     if (bytes == null) return null;
     const digest = createHash("sha256").update(bytes).digest("hex");
-    insert.run(digest, bytes);
-    if (!same.get(digest, bytes)) throw new Error("Raw archive byte parity failed");
+    if (external) {
+      external.put(digest, bytes);
+      insert.run(digest);
+    } else {
+      insert.run(digest, bytes);
+      if (!same.get(digest, bytes)) throw new Error("Raw archive byte parity failed");
+    }
     return digest;
   }
   return {

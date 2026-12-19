@@ -189,7 +189,7 @@ function isRemoteEmbedAllowed(value, policy, rightsClass) {
   }
 }
 
-function isPublicHostname(value) {
+export function isPublicHostname(value) {
   const hostname = String(value || "").toLowerCase().replace(/\.$/, "");
   if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) return false;
   const address = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;

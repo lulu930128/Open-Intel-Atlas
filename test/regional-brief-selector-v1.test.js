@@ -120,6 +120,7 @@ test("Store 在 regional LIMIT 前排除 stale 與不合格狀態，低 relevanc
   try {
     for (let index = 0; index < 250; index += 1) add(`stale-${String(index).padStart(3, "0")}`, staleAt, 1);
     add("fresh-qualified", freshAt, 0.75);
+    for (let index = 0; index < 250; index++) add("future-" + index, new Date(now.getTime() + 86400000).toISOString(), 1);
     add("fresh-cancelled", freshAt, 1, "cancelled");
     add("fresh-retracted", freshAt, 1, "emerging", "retracted");
     store.db.exec("COMMIT");

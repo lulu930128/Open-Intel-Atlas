@@ -30,6 +30,9 @@ const meetings=()=>parseFomcCalendar(fixture("fedCalendar.html"),at);
 const meeting=()=>meetings().filter(m=>m.statement_url).at(-1);
 
 test("official labor summary retains persons, wage units, negative revisions and missingness",()=>{
+  const measured = fixture("labor.html").replace(/\s+/g, " ")
+    .replace(/employment (?:increased|rose) by 162,000 in August/gi, "employment was essentially unchanged in August (-6,000)");
+  assert.equal(parseEmployment(measured).observations.find(o => o.indicator_id === "US_NFP_CHANGE").actual, -6000);
   const r=parseEmployment(fixture("labor.html"));assert.equal(r.observations.length,9);assert.deepEqual(r.warnings,[]);
   assert.equal(r.observations.find(o=>o.indicator_id==="US_NFP_CHANGE").actual,162000);
   assert.equal(r.observations.find(o=>o.indicator_id==="US_AVERAGE_WEEKLY_HOURS").actual,34.4);
@@ -71,6 +74,11 @@ test("DOL reference weeks and prior revisions remain separate without guessing f
 });
 
 test("FOMC typed decision preserves date-only effectiveness and rejects contradictory implementation",()=>{
+  const statement = fixture("fed.html").replaceAll("July 29, 2026", "July 09, 2026");
+  const note = fixture("fedNote.html").replaceAll("July 29, 2026", "July 9, 2026");
+  const earlier = { ...meeting(), reference_period: "2026-07-09" };
+  assert.equal(parseFomc(statement, note, earlier).decision.effective_date, "2026-07-30");
+  assert.throws(() => parseFomc(statement, fixture("fedNote.html"), earlier), /implementation date/);
   const m=meeting(),r=parseFomc(fixture("fed.html"),fixture("fedNote.html"),m);
   assert.equal(r.decision.decision_type,"hold");assert.equal(r.decision.target_lower,3.5);assert.equal(r.decision.target_upper,3.75);
   assert.equal(r.decision.effective_date,"2026-07-30");assert.equal(r.release.effective_at,undefined);

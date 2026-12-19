@@ -38,6 +38,8 @@ export async function handleV1Api(request, response, requestUrl, context) {
       now: new Date().toISOString(),
       storage: publicStats(stats),
       event_loop_since_start: context.loopDelay(),
+      ...(["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.socket?.remoteAddress) && context.readTimings
+        ? { api_reads_since_start: context.readTimings.read() } : {}),
       collector: context.collector.status(),
       scheduler: context.scheduler.status()
     }, context);
@@ -77,7 +79,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
 
   if (request.method === "GET" && pathname === "/api/v1/documents") {
     const filters = listFilters(requestUrl.searchParams, { document: true });
-    return sendPage(response, context.store.listDocuments(filters), context, { domain: filters.domain });
+    return sendCollection(response, context, "documents", filters);
   }
 
   const documentId = pathId(pathname, "/api/v1/documents/");
@@ -89,7 +91,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
     const filters = eventFilters(requestUrl.searchParams);
     filters.status = optional(requestUrl.searchParams.get("status"));
     filters.presentation = optional(requestUrl.searchParams.get("presentation"));
-    return sendPage(response, context.capabilities.storiesPage(filters), context, { domain: filters.domain });
+    return sendCollection(response, context, "stories", filters);
   }
 
   const storyId = pathId(pathname, "/api/v1/stories/");
@@ -104,19 +106,27 @@ export async function handleV1Api(request, response, requestUrl, context) {
     filters.exchange = optional(requestUrl.searchParams.get("exchange"));
     filters.symbol = optional(requestUrl.searchParams.get("symbol"));
     if (requestUrl.searchParams.has("profile")) {
-      return sendJson(response, context.capabilities.latest({
+      return sendCollection(response, context, "latest", {
         ...filters,
         profile: optional(requestUrl.searchParams.get("profile"))
-      }));
+      });
     }
-    return sendPage(response, context.capabilities.eventsPage(filters), context, { domain: filters.domain });
+    return sendCollection(response, context, "events", filters);
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-disclosures") {
     return sendJson(response, context.capabilities.companyDisclosures({
+      view: optional(requestUrl.searchParams.get("view")),
       exchange: optional(requestUrl.searchParams.get("exchange")), symbol: optional(requestUrl.searchParams.get("symbol")),
       markets: requestUrl.searchParams.getAll("market"), cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit"), 20), profile: optional(requestUrl.searchParams.get("profile"))
+    }));
+  }
+
+  if (request.method === "GET" && pathname === "/api/v1/company-intelligence") {
+    return sendJson(response, context.capabilities.companyIntelligence({
+      exchange: requestUrl.searchParams.get("exchange"), symbol: requestUrl.searchParams.get("symbol"),
+      limit: parseLimit(requestUrl.searchParams.get("limit"), 10)
     }));
   }
 
@@ -135,13 +145,13 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/companies") {
-    return sendJson(response, context.capabilities.companyList({
+    return sendCollection(response, context, "companies", {
       market: optional(requestUrl.searchParams.get("market")),
       q: optional(requestUrl.searchParams.get("q")),
       cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit")),
       profile: "company_list_v1"
-    }));
+    });
   }
 
   const stockNewsMatch = pathname.match(/^\/api\/v1\/stocks\/([^/]+)\/([^/]+)\/news$/);
@@ -188,15 +198,11 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/entities") {
-    return sendPage(
-      response,
-      context.store.listEntities({
-        q: optional(requestUrl.searchParams.get("q")),
-        type: optional(requestUrl.searchParams.get("type")),
-        limit: parseLimit(requestUrl.searchParams.get("limit"))
-      }),
-      context
-    );
+    return sendCollection(response, context, "entities", {
+      q: optional(requestUrl.searchParams.get("q")),
+      type: optional(requestUrl.searchParams.get("type")),
+      limit: parseLimit(requestUrl.searchParams.get("limit"))
+    });
   }
 
   const entityEventsMatch = pathname.match(/^\/api\/v1\/entities\/([^/]+)\/events$/);
@@ -222,34 +228,36 @@ export async function handleV1Api(request, response, requestUrl, context) {
     if (!query || query.length < 2) {
       throw new ApiError(400, "invalid_query", "q must contain at least 2 characters");
     }
-    if (requestUrl.searchParams.has("profile")) {
-      return sendJson(response, context.capabilities.search({
-        q: query,
-        limit: parseLimit(requestUrl.searchParams.get("limit"), 30),
-        profile: optional(requestUrl.searchParams.get("profile"))
-      }));
-    }
-    return sendV1Json(
-      response,
-      { data: context.store.search(query, parseLimit(requestUrl.searchParams.get("limit"), 30)) },
-      context
-    );
+    return sendCollection(response, context, requestUrl.searchParams.has("profile") ? "profileSearch" : "search", {
+      q: query,
+      limit: parseLimit(requestUrl.searchParams.get("limit"), 30),
+      profile: optional(requestUrl.searchParams.get("profile"))
+    });
+  }
+
+  if (request.method === "GET" && pathname === "/api/v1/newsroom") {
+    if (requestUrl.searchParams.size) throw new ApiError(400, "invalid_query", "newsroom does not accept parameters");
+    const edition = await context.editionReader?.read();
+    return sendJson(response, edition ?? context.capabilities.newsroom());
   }
 
   if (request.method === "GET" && pathname === "/api/v1/brief") {
     const filters = eventFilters(requestUrl.searchParams);
-    return sendJson(response, context.capabilities.brief({
+    return sendCollection(response, context, "brief", {
       ...filters,
       limit: requestUrl.searchParams.has("limit") ? filters.limit : 12,
       presentation: optional(requestUrl.searchParams.get("presentation")) || "global",
       profile: optional(requestUrl.searchParams.get("profile")) || "brief_compact_v1"
-    }));
+    });
   }
 
   if (request.method === "GET" && pathname === "/api/v1/changes") {
     return sendJson(response, context.capabilities.changes({
       domain: parseDomain(requestUrl.searchParams.get("domain")),
       change_type: optional(requestUrl.searchParams.get("change_type")),
+      exchange: optional(requestUrl.searchParams.get("exchange")),
+      symbol: optional(requestUrl.searchParams.get("symbol")),
+      order: optional(requestUrl.searchParams.get("order")),
       cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit")),
       profile: optional(requestUrl.searchParams.get("profile")) || "change_feed_v1"
@@ -297,25 +305,33 @@ export async function handleV1Api(request, response, requestUrl, context) {
 }
 
 export function handleApiError(response, error) {
-  if (error instanceof ApiError || error instanceof CapabilityError) {
-    sendJson(response, { contract_version: CONSUMER_CONTRACT_VERSION, error: { code: error.code, message: error.message } }, error.status);
-    return;
+  const { status, code, message } = publicApiError(error);
+  if (code === "internal_error" && !(error instanceof ApiError)) console.error(error);
+  sendJson(response, { contract_version: CONSUMER_CONTRACT_VERSION, error: { code, message } }, status);
+}
+
+export function publicApiError(error) {
+  const rawCode = /^RAW_ARCHIVE_(?:UNAVAILABLE|IDENTITY_MISMATCH|MAIN_PATH_MISMATCH|PAYLOAD_MISSING|BYTE_MISMATCH)\b/.exec(error?.message)?.[0];
+  if (rawCode) {
+    return { status: 503, code: rawCode, message: "Archived raw payload is unavailable" };
   }
-  console.error(error);
-  sendJson(
-    response,
-    { contract_version: CONSUMER_CONTRACT_VERSION, error: { code: "internal_error", message: "Internal server error" } },
-    500
-  );
+  if (error instanceof ApiError || error instanceof CapabilityError) {
+    return { status: error.status, code: error.code, message: error.message };
+  }
+  return { status: 500, code: "internal_error", message: "Internal server error" };
 }
 
 export function sendJson(response, payload, statusCode = 200) {
+  return sendJsonBody(response, JSON.stringify(payload, null, 2), statusCode);
+}
+
+function sendJsonBody(response, body, statusCode) {
   response.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff"
   });
-  response.end(JSON.stringify(payload, null, 2));
+  response.end(body);
   return true;
 }
 
@@ -378,12 +394,49 @@ function sendResource(response, value, resourceName, context) {
   return sendV1Json(response, { data: value }, context);
 }
 
-function sendPage(response, result, context, scope = {}) {
-  return sendV1Json(response, {
+// The same projections serve normal browsing and isolated text reads. Only
+// parsed filters cross IPC, never a request, credentials, or a method name
+// supplied by the client.
+export function collectionPayload(context, kind, input) {
+  const { store, capabilities } = context;
+  switch (kind) {
+    case "documents": return pagePayload(store.listDocuments(input), context, input.domain);
+    case "stories": return pagePayload(capabilities.storiesPage(input), context, input.domain);
+    case "profileStories": return capabilities.stories(input);
+    case "events": return pagePayload(capabilities.eventsPage(input), context, input.domain);
+    case "latest": return capabilities.latest(input);
+    case "companies": return capabilities.companyList(input);
+    case "entities": return pagePayload(store.listEntities(input), context);
+    case "brief": return capabilities.brief(input);
+    case "profileSearch": return capabilities.search(input);
+    case "search": return v1Payload({ data: store.search(input.q, input.limit) }, context);
+    default: throw new Error("Unknown collection read");
+  }
+}
+
+async function sendCollection(response, context, kind, input) {
+  if (!input.q) return sendJson(response, collectionPayload(context, kind, input));
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (response.destroyed) return true;
+  response.once("close", cancel);
+  try {
+    const body = await context.searchReader.read(kind, input, controller.signal);
+    if (!response.destroyed) sendJsonBody(response, body, 200);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally {
+    response.off("close", cancel);
+  }
+  return true;
+}
+
+function pagePayload(result, context, domain) {
+  return v1Payload({
     ...(result.query ? { query: result.query } : {}),
     data: result.items,
     pagination: { next_cursor: result.next_cursor, count: result.items.length }
-  }, context, 200, { ...scope, query: result.query });
+  }, context, { domain, query: result.query });
 }
 
 function parseLimit(value, fallback = 50) {
@@ -437,19 +490,19 @@ function publicStats(stats) {
 }
 
 function sendV1Json(response, payload, context, statusCode = 200, scope = {}) {
+  return sendJson(response, v1Payload(payload, context, scope), statusCode);
+}
+
+function v1Payload(payload, context, scope = {}) {
   const state = queryState(context, scope, { includeDomains: false });
-  return sendJson(
-    response,
-    {
-      contract_version: CONSUMER_CONTRACT_VERSION,
-      generated_at: new Date().toISOString(),
-      ...payload,
-      freshness: state.freshness,
-      coverage: state.coverage,
-      warnings: state.warnings
-    },
-    statusCode
-  );
+  return {
+    contract_version: CONSUMER_CONTRACT_VERSION,
+    generated_at: new Date().toISOString(),
+    ...payload,
+    freshness: state.freshness,
+    coverage: state.coverage,
+    warnings: state.warnings
+  };
 }
 
 function parseDomain(value) {

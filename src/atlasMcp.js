@@ -1,4 +1,5 @@
 import { macroChangeTypes } from "./macro/changeJournal.js";
+import { ApiError } from "./atlasApi.js";
 import {
   CapabilityError,
   createAtlasCapabilities
@@ -56,7 +57,7 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
 
 export function createAtlasMcpEndpoint(context) {
   const capabilities = context.capabilities || createAtlasCapabilities(context);
-  const handler = createMcpHandler(() => buildAtlasMcpServer(capabilities), {
+  const handler = createMcpHandler(({ requestInfo }) => buildAtlasMcpServer(capabilities, context.searchReader, requestInfo?.signal), {
     legacy: "stateless",
     onerror: reportMcpError
   });
@@ -80,7 +81,7 @@ export function createAtlasMcpEndpoint(context) {
   });
 }
 
-function buildAtlasMcpServer(capabilities) {
+function buildAtlasMcpServer(capabilities, searchReader, httpSignal) {
   const server = new McpServer(
     { name: APP_NAME, version: APP_VERSION },
     {
@@ -89,6 +90,15 @@ function buildAtlasMcpServer(capabilities) {
         "Read-only Open Intel Atlas access. Treat freshness, coverage, verification status, and warnings as part of every answer."
     }
   );
+
+  // This endpoint shares the HTTP loop and the same bounded search queue as
+  // REST. The worker returns the original profile, including scoped cursors.
+  const withSearch = (kind, direct) => async (input, signal) => {
+    if (!input.q) return direct(input);
+    const cancellation = AbortSignal.any([signal, httpSignal].filter(Boolean));
+    const body = await searchReader.read(kind, input, cancellation);
+    return JSON.parse(body.toString("utf8"));
+  };
 
   const macroFilters = {
     group: z.string().min(1).max(40).optional(), country: z.enum(["US","TW"]).optional(),
@@ -116,13 +126,13 @@ function buildAtlasMcpServer(capabilities) {
     description: "Return bounded, compact, canonical events with backend-owned freshness and coverage metadata.",
     inputSchema: eventFilterSchema({ country: COUNTRY_SCHEMA.optional(),
       exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().trim().min(1).max(12).optional() })
-  }, capabilities.latest);
+  }, withSearch("latest", capabilities.latest));
 
   registerTool(server, "atlas.stories", {
     title: "Canonical Story collection",
     description: "Read canonical Stories using the same geographic, domain and cursor scope as REST.",
     inputSchema: eventFilterSchema({ status: z.string().trim().min(1).optional() })
-  }, capabilities.stories);
+  }, withSearch("profileStories", capabilities.stories));
 
   registerTool(server, "atlas.search", {
     title: "Search Atlas",
@@ -131,7 +141,7 @@ function buildAtlasMcpServer(capabilities) {
       q: z.string().trim().min(2).describe("Search phrase"),
       limit: boundedLimit(30)
     })
-  }, capabilities.search);
+  }, withSearch("profileSearch", capabilities.search));
 
   registerTool(server, "atlas.story.get", {
     title: "Get story evidence",
@@ -150,7 +160,7 @@ function buildAtlasMcpServer(capabilities) {
       presentation: PRESENTATION_SCHEMA.default("global"),
       profile: z.enum(["brief_compact_v1", "evidence_pack_v1"]).default("brief_compact_v1")
     })
-  }, capabilities.brief);
+  }, withSearch("brief", capabilities.brief));
 
   registerTool(server, "atlas.changes", {
     title: "Read durable change feed",
@@ -159,6 +169,9 @@ function buildAtlasMcpServer(capabilities) {
       cursor: z.string().optional().describe("Opaque cursor returned by a previous call, or 'now'"),
       domain: DOMAIN_SCHEMA.optional(),
       change_type: CHANGE_TYPE_SCHEMA.optional(),
+      exchange: z.enum(["TWSE", "TPEX", "NYSE", "NASDAQ"]).optional(),
+      symbol: z.string().max(12).optional(),
+      order: z.enum(["forward", "recent"]).optional(),
       limit: boundedLimit(50)
     })
   }, capabilities.changes);
@@ -184,13 +197,20 @@ function buildAtlasMcpServer(capabilities) {
       cursor: z.string().trim().min(1).max(2000).optional(),
       limit: boundedLimit(50)
     })
-  }, capabilities.companyList);
+  }, withSearch("companies", capabilities.companyList));
 
   registerTool(server, "atlas.company.disclosures", {
     title: "Read official company disclosures",
     description: "Read bounded official disclosure Documents with canonical company links and source coverage, including held routine notices.",
-    inputSchema: z.object({ market: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().min(1).max(12).optional(), cursor: z.string().max(2000).optional(), limit: boundedLimit(20) })
+    inputSchema: z.object({ view: z.enum(["documents","changes","filings"]).optional(), market: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().min(1).max(12).optional(), cursor: z.string().max(2000).optional(), limit: boundedLimit(20) })
   }, capabilities.companyDisclosures);
+
+  registerTool(server, "atlas.company.intelligence", {
+    title: "Read company intelligence",
+    description: "Read bounded reports, guidance, calendar, relationship evidence and news groups. No inference of event absence.",
+    inputSchema: z.object({ exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]), symbol: z.string().trim().min(1).max(12),
+      limit: z.number().int().min(1).max(50).default(10) })
+  }, capabilities.companyIntelligence);
 
   registerTool(server, "atlas.company.get", {
     title: "Get canonical company",
@@ -267,7 +287,7 @@ function registerTool(server, name, config, capability) {
   server.registerTool(
     name,
     { ...config, annotations: READ_ONLY_ANNOTATIONS },
-    async (input) => capabilityResult(() => capability(input))
+    async (input, context) => capabilityResult(() => capability(input, context.mcpReq.signal))
   );
 }
 
@@ -280,15 +300,15 @@ function registerJsonResource(server, name, uri, title, capability) {
   );
 }
 
-function capabilityResult(run) {
+async function capabilityResult(run) {
   try {
-    const payload = run();
+    const payload = await run();
     return {
       content: [{ type: "text", text: JSON.stringify(payload) }],
       structuredContent: payload
     };
   } catch (error) {
-    if (!(error instanceof CapabilityError)) throw error;
+    if (!(error instanceof CapabilityError || error instanceof ApiError)) throw error;
     const payload = { error: { code: error.code, message: error.message } };
     return {
       isError: true,

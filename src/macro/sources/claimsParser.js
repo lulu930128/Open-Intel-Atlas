@@ -4,6 +4,22 @@ import { buildReleaseId,period,shiftReference } from "../period.js";
 import { CLAIMS_SCHEDULE_URL } from "../sourceIndicators.js";
 export const CLAIMS_URL="https://www.dol.gov/ui/data.pdf";
 
+// The same exception table mixes e.g. November 25 and December 23rd.
+// Strip only the correct English ordinal suffix before reading Eastern time.
+const ordinals = new Intl.PluralRules("en-US", {type:"ordinal"});
+const suffixes = {one:"st",two:"nd",few:"rd",other:"th"};
+function holidayTimestamp(date, clock) {
+  const match = /^([A-Za-z]+), ([A-Za-z]+) (\d{1,2})(st|nd|rd|th)?, (20\d{2})$/.exec(date);
+  if (!match || !/^\d{1,2}:\d{2} [AP]M E[SD]T$/.test(clock)) throw new Error("Unrecognized DOL holiday row");
+  const [,weekday,month,day,suffix,year] = match;
+  if (suffix && suffix !== suffixes[ordinals.select(Number(day))]) throw new Error("Invalid DOL holiday ordinal");
+  const actual = easternTimestamp(month+" "+day+", "+year,clock);
+  const local = new Date(actual.slice(0,10));
+  if (local.toLocaleString("en-US",{month:"long",timeZone:"UTC"})!==month) throw new Error("DOL holiday month mismatch");
+  if (local.toLocaleString("en-US",{weekday:"long",timeZone:"UTC"})!==weekday) throw new Error("DOL holiday weekday mismatch");
+  return actual;
+}
+
 export function upcomingClaimsCalendar(html, latest, rawIndex) {
   const schedule = bounded(html).match(/Publication Schedule:([\s\S]*?<\/table>)/i)?.[1];
   if (!schedule || !/published each week on Thursday morning at 8:30am EST/i.test(text(schedule))) {
@@ -14,11 +30,8 @@ export function upcomingClaimsCalendar(html, latest, rawIndex) {
   const days = 86400000;
   const exceptions = new Map();
   for (const [date,clock] of table) {
-    const match=/^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), [A-Za-z]+ \d{1,2}, 20\d{2}$/.exec(date);
-    if (!match || !/^\d{1,2}:\d{2} [AP]M E[SD]T$/.test(clock)) throw new Error("Unrecognized DOL holiday row");
-    const actual = easternTimestamp(date,clock);
+    const actual = holidayTimestamp(date,clock);
     const day = new Date(actual.slice(0,10));
-    if (new Intl.DateTimeFormat("en-US",{weekday:"long",timeZone:"UTC"}).format(day)!==match[1]) throw new Error("DOL holiday weekday mismatch");
     // The weekly substitution belongs to the dated reporting week, whose regular release is Thursday.
     const regular = day.getTime() + (4-(day.getUTCDay() || 7))*days;
     if (exceptions.has(regular)) throw new Error("Duplicate DOL holiday row");

@@ -1,6 +1,8 @@
 import { financeSources } from "./atlasAdaptersFinance.js";
-import { usIssuerNews } from "./sources/finance/usIssuerNews.js";
+import { taiwanIssuerNews, usIssuerNews } from "./sources/finance/usIssuerNews.js";
+import { stockSources } from "./sources/finance/usStockTargets.js";
 import { marketFeeds } from "./sources/finance/marketFeeds.js";
+import { newsroomFeeds } from "./sources/news/publisherFeeds.js";
 import { macroSources } from "./macro/sources/usBls.js";
 import { beaSources } from "./macro/sources/usBea.js";
 import { expandedMacroSources } from "./macro/sources/expandedSources.js";
@@ -14,12 +16,12 @@ import { normalizeSourceMediaPolicy } from "./documents/media.js";
 import { taiwanCompanySources } from "./sources/finance/taiwanCompanies.js";
 import { taiwanCompanyNewsSources } from "./sources/finance/taiwanCompanyNews.js";
 
-const DEFINITIONS = [...politicsSources, ...technologySources, ...financeSources, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars];
+const DEFINITIONS = [...politicsSources, ...technologySources, ...financeSources, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars, ...newsroomFeeds];
 const CATCHUP_MODES = new Set(["latest_only", "window", "provider_history"]);
 
 export function buildSourceRegistry(config) {
   const ids = new Set();
-  const sources = DEFINITIONS.map((definition) => {
+  const sources = [...DEFINITIONS, ...taiwanIssuerNews, ...stockSources(config)].map((definition) => {
     if (ids.has(definition.id)) {
       throw new Error(`Duplicate source id: ${definition.id}`);
     }

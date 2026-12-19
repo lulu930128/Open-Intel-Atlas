@@ -42,6 +42,11 @@ export function validateFomcArtifact(html,item,meeting){
   }
   if(!labels[item.artifact_type]?.test(body))throw new TypeError("Unknown FOMC artifact content");
 }
+function policyDate(value) {
+  const [, month, day, year] = value.match(/^([A-Za-z]+) (\d{1,2}), (20\d{2})$/);
+  return dateOnly([year, String(monthNumber(month)).padStart(2, "0"), day.padStart(2, "0")].join("-"));
+}
+
 export function parseFomc(statementHtml,noteHtml,meeting){
   const body=text(bounded(statementHtml)).replace(/[‑–]/g,"-");
   if(!body.includes("Federal Reserve issues FOMC statement"))throw new TypeError("Missing FOMC statement title");
@@ -53,7 +58,20 @@ export function parseFomc(statementHtml,noteHtml,meeting){
   if(!range)throw new TypeError("Unknown FOMC target decision wording");
   const lower=rate(range[3]),upper=rate(range[4]);if(lower<0||lower>upper||upper>30)throw new TypeError("Invalid FOMC target range");
   let effectiveDate=null;
-  if(noteHtml){const note=text(bounded(noteHtml)).replace(/[‑–]/g,"-");const effective=note.match(/Effective ([A-Za-z]+ \d{1,2}, 20\d{2}), the Federal Open Market Committee directs/i);if(!effective||!note.includes(`Implementation Note issued ${date[1]}`))throw new TypeError("Missing or mismatched FOMC implementation date");const d=effective[1].match(/([A-Za-z]+) (\d+), (\d+)/);effectiveDate=dateOnly(`${d[3]}-${String(monthNumber(d[1])).padStart(2,"0")}-${d[2].padStart(2,"0")}`);if(effectiveDate<meeting.reference_period)throw new TypeError("FOMC effective date precedes decision");const noteRange=note.match(/federal funds rate in a target range of ([\d./-]+) to ([\d./-]+) percent/i);if(!noteRange||rate(noteRange[1])!==lower||rate(noteRange[2])!==upper)throw new TypeError("FOMC statement and implementation range mismatch");}
+  if (noteHtml) {
+    const note = text(bounded(noteHtml)).replace(/[‑–]/g, "-");
+    const issued = note.match(/Implementation Note issued ([A-Za-z]+ \d{1,2}, 20\d{2})/i);
+    const effective = note.match(/Effective ([A-Za-z]+ \d{1,2}, 20\d{2}), the Federal Open Market Committee directs/i);
+    if (!issued || !effective || policyDate(issued[1]) !== meeting.reference_period) {
+      throw new TypeError("Missing or mismatched FOMC implementation date");
+    }
+    effectiveDate = policyDate(effective[1]);
+    if (effectiveDate < meeting.reference_period) throw new TypeError("FOMC effective date precedes decision");
+    const noteRange = note.match(/federal funds rate in a target range of ([\d./-]+) to ([\d./-]+) percent/i);
+    if (!noteRange || rate(noteRange[1]) !== lower || rate(noteRange[2]) !== upper) {
+      throw new TypeError("FOMC statement and implementation range mismatch");
+    }
+  }
   const action=range[1].toLowerCase(),decision={decision_type:action==="maintain"?"hold":action==="raise"?"hike":"cut",target_lower:lower,target_upper:upper,announced_change_bps:action==="maintain"?0:range[2]?rate(range[2])*100*(action==="raise"?1:-1):null,effective_date:effectiveDate,effective_time_status:effectiveDate?"date_only":"unknown",source_url:meeting.statement_url,raw_fetch_index:1,implementation_raw_fetch_index:noteHtml?2:null};
   return {release:{...meeting,source_published_at:published,timestamp_semantics:"official_publication_time",release_url:meeting.statement_url,effective_date:effectiveDate},decision,
     observations:[observation("FED_FUNDS_TARGET_LOWER",meeting.reference_period,lower,meeting.statement_url,"announced target lower",1),observation("FED_FUNDS_TARGET_UPPER",meeting.reference_period,upper,meeting.statement_url,"announced target upper",1)],warnings:noteHtml?[]:["implementation_note_unavailable"]};

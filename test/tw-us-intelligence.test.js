@@ -9,6 +9,36 @@ import { countriesForRegions, deriveRegionalRelevance } from "../src/atlasPromot
 import { parseStatisticsCalendar } from "../src/macro/sources/taiwanCalendars.js";
 import { taiwanMacroSources } from "../src/macro/sources/taiwan.js";
 import { usIssuerNews } from "../src/sources/finance/usIssuerNews.js";
+import { processSourceResult } from "../src/atlasPipeline.js";
+import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
+import { loadConfig } from "../src/config.js";
+
+test("DGBAS reconciles legacy DC.Date only against the archived posting date", async t => {
+  const source = buildSourceRegistry(loadConfig({})).get("tw-dgbas-prices");
+  const store = openAtlasStore(":memory:");
+  t.after(() => store.close());
+  store.registerSources([source]);
+  const title = "115年9月消費者物價指數(CPI)年增率漲2.73％，生產者物價指數(PPI)年增率漲18.12％";
+  const now = () => "2026-12-12T00:00:00.000Z";
+  async function collect(posted, legacy = false) {
+    const http = { getText: async url => {
+      const data = url === source.docsUrl ? '<a href="/News_Content.aspx?n=2668&s=1">' + title + '</a>'
+        : '<meta name="DC.Date" content="2026-10-13"><meta property="og:title" content="' + title + '"><span>張貼日期：' + posted + '</span>';
+      return { url, status: 200, data, rawPayload: data };
+    }};
+    const result = await source.run({ source, http, now });
+    if (legacy) result.macro_batch.batches[0].release.source_published_at = "2026-10-12T16:00:00.000Z";
+    processSourceResult(store, store.beginSourceRun(source, now()), result, now());
+  }
+  await collect("115-10-07", true);
+  await assert.rejects(collect("115-10-08"), /requires reconciliation/);
+  await collect("115-10-07");
+  await collect("115-10-07");
+  const rows = store.db.prepare("SELECT * FROM macro_observations").all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].source_published_at, "2026-10-06T16:00:00.000Z");
+  assert.equal(JSON.parse(rows[0].metadata_json).legacy_dc_timestamp, "2026-10-12T16:00:00.000Z");
+});
 
 test("home priority is independent of explicit global and single-country bookmarks", () => {
   assert.equal(homeScopeFromSearch("").presentation, "taiwan_us_focus");
@@ -27,6 +57,14 @@ test("DGBAS calendar rolls into the next year and leaves imprecise deadlines unk
   assert.equal(result.releases.length,3);
   assert.equal(result.releases[0].scheduled_at,"2027-01-03T08:00:00.000Z");
   assert.equal(result.warnings.length,4);
+  const parse = () => parseStatisticsCalendar("<script>var VueData="+JSON.stringify({list:rows,year:115,month:12})+"</script>");
+  for (const row of rows.slice(0,2)) row.timedatas[1].pop();
+  assert.ok(parse().warnings.includes("official_calendar_verified:tw_prices"));
+  rows[1].timedatas[1][0].time="17:00";
+  assert.throws(parse,/schedules disagree/);
+  rows[1].timedatas[1].pop();
+  assert.ok(parse().warnings.includes("official_calendar_unpaired_prices"));
+  assert.ok(!parse().warnings.includes("official_calendar_verified:tw_prices"));
 });
 
 test("DGBAS watch isolates the scheduled period and stage while normal collection revisits older bulletins", async () => {

@@ -1,5 +1,5 @@
 // Read-only evidence capture. Invoke during a real release window; this does not schedule or fetch providers.
-import {DatabaseSync} from "node:sqlite";
+import {openAtlasStore} from "../src/atlasStore.js";
 import {readFileSync,mkdirSync,writeFileSync} from "node:fs";
 import {resolve,join} from "node:path";
 import {createHash} from "node:crypto";
@@ -14,7 +14,8 @@ const endpoint=JSON.parse(readFileSync("data/runtime/atlas-endpoint.json","utf8"
 const base=new URL(endpoint.base_url);
 if(!["127.0.0.1","localhost","[::1]"].includes(base.hostname))throw Error("Expected loopback endpoint");
 const config=(await import("../src/config.js")).loadConfig();
-const db=new DatabaseSync(config.dbPath,{readOnly:true});
+const store=openAtlasStore(config.dbPath,{readOnly:true});
+const db=store.db;
 try{
   const release=db.prepare("SELECT * FROM macro_releases WHERE id=?").get(id);if(!release?.scheduled_at)throw Error("Release requires a known official schedule");
   const source=MACRO_GROUP_METADATA[release.release_group].source_id;
@@ -55,4 +56,4 @@ try{
     limitations:["Watch entry records scheduler evaluation, not lease acquisition; attempts provide separate evidence.","Missing historic watch records remain unknown.","Official embargo timestamp is not independently observed provider publication.","Human review of complete real-window evidence is required before acceptance."]};
   const dir=resolve("data/runtime/macro-release-windows");mkdirSync(dir,{recursive:true});const output=join(dir,`${id}-${now.replace(/[:.]/g,"-")}.json`);writeFileSync(output,JSON.stringify(report,null,2),{flag:"wx"});
   console.log(JSON.stringify({output,parity:report.parity,capture_window_status:report.capture_window_status,verified:false}));if(!report.parity)process.exitCode=1;
-}finally{db.close();}
+}finally{store.close();}

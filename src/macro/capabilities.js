@@ -1,4 +1,5 @@
 import { contentHash } from "../core/utils.js";
+import { registryHealth } from "../atlasQueryState.js";
 import { shiftReference, period as normalizePeriod } from "./period.js";
 import { releaseCoverage } from "./coverage.js";
 import { displaySemantics, publicationPrecision } from "./semantics.js";
@@ -82,7 +83,7 @@ export function createMacroCapabilities(context, CapabilityError) {
     const now = nowIso();
     const groups = selectedGroup ? [selectedGroup] : MACRO_GROUPS.filter(g => !country || (MACRO_GROUP_METADATA[g].country_code || "US") === country);
     const sourceIds = new Set(groups.flatMap(g => [MACRO_GROUP_METADATA[g].source_id, MACRO_GROUP_METADATA[g].calendar_source_id]).filter(Boolean));
-    const sources = store.listSources().filter(s => sourceIds.has(s.id));
+    const sources = registryHealth(store).filter(s => sourceIds.has(s.id));
     const coverage = groups.map((g) => {
       const due = store.macro.latestDue(g, now);
       const complete = due ? releaseCoverage(due,store.getMacroReleaseObservations(due.id)) : null;
@@ -93,9 +94,13 @@ export function createMacroCapabilities(context, CapabilityError) {
     });
     const health = sources.map((s) => {
       const success = s.health?.last_success_at;
-      const status = !s.enabled ? "disabled" : !success ? "missing" : ["failed","rate_limited","partial"].includes(s.health?.last_fetch_status) ? "degraded"
+      const verifiedPrices = selectedGroup === "tw_prices" && s.id === "tw-dgbas-calendar"
+        && s.health?.last_fetch_status === "partial" && coverage[0].expected_release_id
+        && store.macro.verifiedPriceCalendar(coverage[0].expected_release_id, s.health.last_checked_at);
+      const status = !s.enabled ? "disabled" : !success ? "missing" : !verifiedPrices && ["failed","rate_limited","partial"].includes(s.health?.last_fetch_status) ? "degraded"
         : Date.parse(now)-Date.parse(success) > 7*3600000 ? "stale" : "current";
       return { source_id:s.id,status,last_success_at:success || null,last_status:s.health?.last_fetch_status || null,
+        ...(verifiedPrices && { verified_group: "tw_prices", calendar_scope: "paired_cpi_ppi", other_groups_incomplete: true }),
         last_checked_at:s.health?.last_checked_at || null,last_error:s.health?.last_error || null };
     });
     const status = health.length !== sourceIds.size || coverage.some((c) => c.status !== "complete") ? "partial"

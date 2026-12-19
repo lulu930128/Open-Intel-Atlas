@@ -4,6 +4,35 @@ import { normalizeEntityText } from "./normalize.js";
 export const NEWS_MATCH_VERSION = "yahoo-content-identity-v1";
 export const NEWS_SOURCE = "yahoo-tw-stock-news";
 
+// A general publisher feed has no issuer-specific query. Require an unambiguous
+// official Chinese abbreviation, or a short name and an explicit ticker together.
+export function buildPublisherMatcher(store) {
+  const rows = store.db.prepare(
+    "SELECT a.alias, t.scope, t.normalized_value symbol, r.from_entity_id issuer FROM entity_aliases a " +
+    "JOIN entity_relations r ON r.from_entity_id=a.entity_id AND r.status='active' AND r.relation_type='listed_as' " +
+    "JOIN entity_identifiers t ON t.entity_id=r.to_entity_id AND t.namespace='ticker' AND t.status='active' " +
+    "WHERE a.status='active' AND t.scope IN ('TWSE','TPEX') AND a.source_id=t.source_id"
+  ).all();
+  const names = new Map();
+  for (const row of rows) {
+    if (!/^\p{Script=Han}{2,10}$/u.test(row.alias)) continue;
+    names.set(row.alias, names.has(row.alias) ? null : row);
+  }
+  return title => {
+    const hints = [];
+    for (const [name, row] of names) {
+      if (!row || !title.includes(name)) continue;
+      const identifier = { namespace: "ticker", authority: row.scope, scope: row.scope, value: row.symbol };
+      const match = classifyTargetRelevance({ title }, { names: [name], identifier });
+      if (name.length < 3 && !match.matches.some(m => m.kind === "explicit_ticker")) continue;
+      if (store.resolveStockNewsIdentity(row.scope, row.symbol).stock?.company_id !== row.issuer) continue;
+      hints.push({ identifier, matched_text: name, role: "mentioned", confidence: 0.9,
+        provenance: { source_id: "cna-finance", validator: "publisher-title-v1", matches: match.matches } });
+    }
+    return hints;
+  };
+}
+
 export function buildTargetIdentityContext(store, target) {
   const id = target.identifier || {};
   const security = store.findEntityByIdentifier({ namespace: "ticker", authority: id.authority,

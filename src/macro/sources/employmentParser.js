@@ -15,9 +15,10 @@ export function parseEmployment(html){
   const nfp=body.match(/Total nonfarm payroll employment (increased|decreased|rose|fell|declined) by ([\d,]+) in ([A-Za-z]+)/i);
   if(nfp&&monthNumber(nfp[3])===Number(key.slice(5)))add("NFP_CHANGE",String(number(nfp[2])*(/decreased|fell|declined/i.test(nfp[1])?-1:1)),"nonfarm payroll change",key,{preliminary:true});
   else {
-    const little=body.match(/Total nonfarm payroll employment changed little in ([A-Za-z]+) \(([+-][\d,]+)\)/i);
+    const little=body.match(/Total nonfarm payroll employment (?:changed little|was essentially unchanged|remained essentially unchanged) in ([A-Za-z]+) \(([+-][\d,]+)\)/i);
+    const unchanged=body.match(/Total nonfarm payroll employment (?:was |remained )?unchanged in ([A-Za-z]+)[.,]/i);
     if(little && monthNumber(little[1])===Number(key.slice(5)))add("NFP_CHANGE",little[2],"nonfarm payroll change",key,{preliminary:true});
-    else if(/Total nonfarm payroll employment (?:was |remained )?unchanged in [A-Za-z]+[.,]/i.test(body))add("NFP_CHANGE","0","nonfarm payroll unchanged",key,{preliminary:true});
+    else if(unchanged && monthNumber(unchanged[1])===Number(key.slice(5)))add("NFP_CHANGE","0","nonfarm payroll unchanged",key,{preliminary:true});
     else warnings.push("missing_value:US_NFP_CHANGE");
   }
   add("UNEMPLOYMENT_RATE",body.match(/(?:The |the )?unemployment rate (?:was |remained )?(?:unchanged|changed little|held steady|edged up|edged down|rose|fell|increased|decreased|declined)(?: at| to)? (\d+(?:\.\d+)?) percent/i)?.[1] ?? body.match(/Both nonfarm payroll employment \([+-][\d,]+\) and the unemployment rate \((\d+(?:\.\d+)?) percent\) changed little in /i)?.[1],"household unemployment rate");

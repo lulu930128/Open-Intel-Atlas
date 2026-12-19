@@ -13,6 +13,7 @@ import { buildEventsPath, buildStoriesPath, buildDomainUrl, withNewsScope, norma
 
 let homeRequest = 0;
 let searchRequest = 0;
+let homeController, searchController, feedController;
 let detailRequest = 0;
 
 const DOMAIN_LABELS = Object.freeze({
@@ -175,9 +176,10 @@ function severityLabel(value) {
   return SEVERITY_LABELS[value] || cleanText(value, "未分級");
 }
 
-async function api(path) {
+async function api(path, signal, timeout = 15000) {
+  const deadline = AbortSignal.timeout(timeout);
   const response = await fetch(path, {
-    headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15000)
+    headers: { Accept: "application/json" }, signal: signal ? AbortSignal.any([signal, deadline]) : deadline
   });
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
@@ -648,7 +650,7 @@ function renderSearchResults(data, query, companies = [], failures = []) {
   const stories = data.stories || [];
   const documents = data.documents || [];
   const count = events.length + stories.length + documents.length + companies.length;
-  const warning = failures.map((label) => `<p class="error-state">${escapeHtml(label)}目前無法讀取；其他結果仍可使用。</p>`).join("");
+  const warning = failures.map((label) => `<p class="error-state">${escapeHtml(label)}。${count ? "其他結果仍可使用。" : "請稍後重試。"}</p>`).join("");
   if (!count) {
     elements.searchResults.innerHTML = warning || `<div class="empty-state"><strong>找不到「${escapeHtml(query)}」</strong><span>可嘗試較短的主題、組織或地區名稱。</span></div>`;
     return;
@@ -685,20 +687,43 @@ function renderSearchResults(data, query, companies = [], failures = []) {
     })}`;
 }
 
+function cancelSearch() {
+  searchRequest++;
+  if (searchController) {
+    searchController.abort();
+    searchController = undefined;
+    elements.searchResults.replaceChildren();
+    setBusy(elements.searchResults, false);
+  }
+}
+
 async function submitSearch(event) {
   event.preventDefault();
-  const request = ++searchRequest;
+  cancelSearch();
+  const request = searchRequest;
   const query = cleanText(elements.searchInput.value);
   if (query.length < 2) return;
+  searchController = new AbortController();
+  const { signal } = searchController;
+  setBusy(elements.searchResults, true);
   elements.searchResults.innerHTML = `<div class="loading-block" style="min-height: 180px"></div>`;
   const results = await Promise.allSettled([
-    api(`/api/v1/search?q=${encodeURIComponent(query)}&limit=20`),
-    api(`/api/v1/companies?q=${encodeURIComponent(query)}&limit=8`)
+    api(`/api/v1/search?q=${encodeURIComponent(query)}&limit=20`, signal, 26000),
+    api(`/api/v1/companies?q=${encodeURIComponent(query)}&limit=8`, signal, 26000)
   ]);
   if (request !== searchRequest) return;
+  searchController = undefined;
+  setBusy(elements.searchResults, false);
   renderSearchResults(results[0].status === "fulfilled" ? results[0].value.data : {}, query,
     results[1].status === "fulfilled" ? results[1].value.data : [],
-    results.flatMap((result, index) => result.status === "rejected" ? [index === 0 ? "情報搜尋" : "公司搜尋"] : []));
+    results.flatMap((result, index) => {
+      if (result.status !== "rejected") return [];
+      const type = index === 0 ? "情報搜尋" : "公司搜尋";
+      const error = result.reason;
+      const detail = error?.name === "TimeoutError" || /^504 /.test(error?.message) ? "逾時"
+        : /^503 /.test(error?.message) ? "暫時無法受理" : "目前無法讀取";
+      return [type + detail];
+    }));
 }
 
 function openSearch() {
@@ -751,6 +776,7 @@ function wireInteractions() {
   });
 
   elements.searchForm.addEventListener("submit", submitSearch);
+  elements.searchDialog.addEventListener("close", cancelSearch);
   elements.presentationFieldset?.addEventListener("change", (event) => {
     const input = event.target.closest('input[name="presentation"]');
     if (input) refreshBrief(input.value);
@@ -783,15 +809,17 @@ async function refreshBrief(value, push = true) {
 let feedRequest = 0;
 async function loadMarketFeed() {
   const current = ++feedRequest;
+  feedController?.abort();
   const section = document.querySelector("#market-headlines");
   section.hidden = Boolean(state.scope.country || state.scope.domain) ||
     !["global","taiwan_focus","us_focus","taiwan_us_focus"].includes(state.presentation);
   if (section.hidden) return;
+  feedController = new AbortController();
   const select = document.querySelector("#market-feed");
   const container = document.querySelector("#market-feed-items");
   container.textContent = "正在讀取來源…";
   try {
-    const envelope = await api("/api/v1/documents?source="+encodeURIComponent(select.value)+"&limit=8");
+    const envelope = await api("/api/v1/documents?source="+encodeURIComponent(select.value)+"&limit=8", feedController.signal);
     if (current !== feedRequest) return;
     const items = envelope.data || [];
     container.innerHTML = items.map(doc => {
@@ -813,7 +841,9 @@ async function loadHome() {
   if (state.presentation === "taiwan_focus") feed.value="cna-finance";
   void loadMarketFeed();
   const request = ++homeRequest;
-  const presentation = state.presentation;
+  homeController?.abort();
+  homeController = new AbortController();
+  const { signal } = homeController;
   const scope = { ...state.scope };
   state.briefLoading = true;
   state.briefEnvelope = state.eventsEnvelope = state.storiesEnvelope = null;
@@ -837,24 +867,42 @@ async function loadHome() {
     ["領域註冊表", "/api/v1/domains", (value) => { state.domainRegistry = Array.isArray(value.data) ? value.data : []; }]
   ];
 
-  const coreResults = await Promise.allSettled(requests.map(([, path]) => api(path)));
-  if (request !== homeRequest) return;
-  coreResults.forEach((result, index) => {
-    const [scope, , assign] = requests[index];
-    if (result.status === "fulfilled") assign(result.value);
-    else {
-      if (scope === "本期摘要") state.briefError = cleanText(result.reason?.message, "未知錯誤");
-      if (scope === "最新報導") state.storiesError = cleanText(result.reason?.message, "未知錯誤");
-      recordError(scope, result.reason);
+  // Reveal independent sections as they arrive. A slow source or domain
+  // should not keep the entire front page in its initial loading state.
+  const reads = requests.map(async ([label, path, assign]) => {
+    try {
+      const envelope = await api(path, signal);
+      if (request !== homeRequest) return;
+      assign(envelope);
+    } catch (error) {
+      if (request !== homeRequest) return;
+      if (label === "本期摘要") state.briefError = cleanText(error?.message, "未知錯誤");
+      if (label === "最新報導") state.storiesError = cleanText(error?.message, "未知錯誤");
+      recordError(label, error);
     }
+    if (label === "本期摘要") {
+      state.briefLoading = false;
+      renderBriefMeta();
+      renderPresentationControls();
+    }
+    if (label === "本期摘要" || (label === "最新事件" && state.briefEnvelope && state.eventsEnvelope)) {
+      renderLead();
+      renderLiveEvents();
+    }
+    if (label === "最新報導") renderLatestStories();
+    if (label === "資料狀態" || label === "本期摘要") renderFreshness();
+    if (label === "領域註冊表") renderPresentationControls();
   });
-  state.briefLoading = false;
-
+  await Promise.all(reads);
+  if (request !== homeRequest) return;
+  renderFreshness();
+  renderStatusDialog();
+  const domains = domainIds();
   const domainResults = await Promise.allSettled(
-    domainIds().map((domain) => api(buildEventsPath({ ...scope, domain, limit: 2 })))
+    domains.map(domain => api(buildEventsPath({ ...scope, domain, limit: 2 }), signal))
   );
   if (request !== homeRequest) return;
-  domainIds().forEach((domain, index) => {
+  domains.forEach((domain, index) => {
     const result = domainResults[index];
     if (result.status === "fulfilled") state.domains[domain] = { envelope: result.value };
     else {
@@ -863,12 +911,6 @@ async function loadHome() {
     }
   });
 
-  renderFreshness();
-  renderPresentationControls();
-  renderBriefMeta();
-  renderLead();
-  renderLiveEvents();
-  renderLatestStories();
   renderDomains();
   renderStatusDialog();
 }

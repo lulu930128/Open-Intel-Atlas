@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createSourceResult } from "../../atlasContracts.js";
 import { parseFeedItems } from "../../atlasParsers.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
+import { cnaFinanceLead } from "../news/cna.js";
 
 const fed = {
   publisher: "Federal Reserve Board", country: "US", language: "en", official: true,
@@ -24,7 +25,8 @@ export const marketFeeds = definitions.map(def => ({
   policyNote: "Publisher feed metadata, original title and link. Publisher location is separate from article subject.",
   allowedContentUsageContexts: def.official ? [] : ["personal_noncommercial"],
   cadenceMs: 5 * 60 * 1000, timeoutMs: 12000, catchupMode: "latest_only",
-  async run({ source, http, now }) {
+  ...(def.id === "cna-finance" && { coverage: { capabilities: ["company.news"], markets: ["TWSE", "TPEX"], guarantee: "best_effort" } }),
+  async run({ source, http, now, matchTitle }) {
     const startedAt = now();
     const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs });
     const fetchedAt = now();
@@ -38,7 +40,13 @@ export const marketFeeds = definitions.map(def => ({
       externalId: item.id || item.link, canonicalUrl: item.link, title: item.title, publishedAt: item.publishedAt,
       fetchedAt, publisher: def.publisher, publisherKey: new URL(def.homepage).hostname.replace(/^www\./, ""),
       language: def.language, domains: [{domain: "finance", confidence: 0.9}],
-      tags: item.categories, rawMetadata: {publisher_country: def.country, source_feed: def.feed}
+      tags: item.categories, rawMetadata: { publisher_country: def.country, source_feed: def.feed,
+        ...(def.id === "cna-finance" && {
+          entity_hints: matchTitle?.(item.title) || [],
+          rights: { usage_context: "personal_noncommercial", full_text_stored: false, attribution_required: true,
+            advertising_allowed: false, source_link_required: true, requires_unmodified_display: true,
+            local_summary_allowed: false, ...cnaFinanceLead(item) }
+        }) }
     }, fetchedAt)));
     const archive = def.official ? response : {...response, contentType:"application/json",payloadTruncated:false,
       rawPayload:JSON.stringify({representation:"publisher_feed_metadata",decoded_feed_sha256:createHash("sha256").update(response.data).digest("hex"),

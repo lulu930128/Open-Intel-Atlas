@@ -8,7 +8,7 @@ import { createSourceResult } from "../src/atlasContracts.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { loadConfig } from "../src/config.js";
 import { createIntelDocument } from "../src/documents/normalize.js";
-import { applyClassificationConvergence } from "../src/atlasReprocess.js";
+import { applyClassificationConvergence, reconcileCountryEntityNames } from "../src/atlasReprocess.js";
 import { rebuildEventForStory } from "../src/atlasEvents.js";
 
 const now = "2026-09-06T03:00:00.000Z";
@@ -88,6 +88,45 @@ test("Company REST and MCP share one snapshot capability", async (t) => {
   const oldEvent = rebuildEventForStory(runtime.store, storyId, now);
   const eventParams = { exchange: "TWSE", symbol: "2330", limit: 1 };
   const stockEvents = await json(`${baseUrl}/api/v1/events?exchange=TWSE&symbol=2330&profile=latest_events_v1&limit=1`);
+  const company = stock.data.entity.id;
+  const before = runtime.store.getStoredEventState(oldEvent.id);
+  const moved = { ...before, entity_ids: ["company:fixture:B"] };
+  const correction = runtime.store.recordStoryUpdate(storyId, before, moved, now);
+  const newOnly = runtime.store.recordStoryUpdate(storyId, moved, { ...moved, entity_ids: [...moved.entity_ids, "country:us"] }, now);
+  const changes = runtime.capabilities.changes;
+  const prepare = runtime.store.db.prepare.bind(runtime.store.db);
+  const scopedPlans = [];
+  const prepared = t.mock.method(runtime.store.db, "prepare", sql => {
+    if (sql.includes("previous_state_json") && sql.includes("ORDER BY sequence")) {
+      const bindings = Array(sql.match(/\?/g).length).fill(null);
+      scopedPlans.push(prepare("EXPLAIN QUERY PLAN " + sql).all(...bindings).map(row => row.detail));
+    }
+    return prepare(sql);
+  });
+  const recent = changes({ ...eventParams, order: "recent" });
+  assert.equal(recent.data[0].id, correction);
+  const next = changes({ ...eventParams, cursor: recent.pagination.next_cursor });
+  assert.ok(next.data[0].current_state.entity_ids.includes(company));
+  assert.equal(next.pagination.next_cursor, null);
+  assert.throws(() => changes({ ...eventParams, order: "forward", cursor: recent.pagination.next_cursor }), /different filters/);
+  assert.deepEqual(changes({ ...eventParams, cursor: recent.pagination.head_cursor }).data, []);
+  const bChanges = runtime.store.listStoryUpdates({ company_id: moved.entity_ids[0] }).items;
+  prepared.mock.restore();
+  assert.ok(scopedPlans.length >= 2, "exercise recent and forward scoped reads");
+  for (const plan of scopedPlans) {
+    assert.ok(plan.every(line => !line.includes("TEMP B-TREE FOR ORDER BY")), plan.join("\n"));
+  }
+  assert.deepEqual(bChanges.map(row => row.id), [correction, newOnly]);
+  // Evidence keys are unique within a producer, not across the whole journal.
+  runtime.store.db.exec("SAVEPOINT overlapping_key");
+  try {
+    runtime.store.db.prepare(`INSERT INTO atlas_change_sequence
+      (producer, evidence_key, change_type, primary_domain, observed_at)
+      VALUES ('macro_releases', ?, 'macro_release_observed', 'finance', ?)`).run(correction, now);
+    assert.deepEqual(changes({ ...eventParams, cursor: recent.pagination.head_cursor }).data, []);
+  } finally {
+    runtime.store.db.exec("ROLLBACK TO overlapping_key; RELEASE overlapping_key");
+  }
   assert.deepEqual(stockEvents.data.map(event => event.id), [oldEvent.id]);
   assert.equal(stockEvents.query.stock.security_id, "security:twse:2330");
   assert.deepEqual((await mcpRequest(baseUrl, "atlas.latest", eventParams)).result.structuredContent.data, stockEvents.data);
@@ -104,6 +143,21 @@ test("Company REST and MCP share one snapshot capability", async (t) => {
   assert.throws(() => applyClassificationConvergence(runtime.store, { maxDocuments: 0 }), /bound/);
   const second = applyClassificationConvergence(runtime.store, { evaluatedAt: now });
   assert.equal(second.classification_writes + second.promotion_writes + second.event_writes + second.held_events, 0);
+  const db = runtime.store.db;
+  const issuer = stock.data.entity.canonical_name;
+  db.prepare(`INSERT INTO entities (id,entity_type,canonical_name,country_code,metadata_json,created_at,updated_at)
+    VALUES ('country:tw','country',?,'TW','{}',?,?) ON CONFLICT(id) DO UPDATE SET canonical_name=excluded.canonical_name`).run(issuer, now, now);
+  db.prepare("UPDATE documents SET location_json=? WHERE id=?").run(
+    JSON.stringify({ label: issuer, precision: "issuer", country_code: "TW" }), document.id);
+  const alias = db.prepare("INSERT OR IGNORE INTO entity_aliases (entity_id,alias) VALUES ('country:tw',?)");
+  alias.run(issuer);
+  alias.run("Taiwan");
+  const repair = reconcileCountryEntityNames(runtime.store);
+  assert.ok(repair.removed_issuer_aliases.some(row => row.entity_id === "country:tw" && row.alias === issuer));
+  assert.equal(db.prepare("SELECT canonical_name FROM entities WHERE id='country:tw'").get().canonical_name, "TW");
+  assert.ok(db.prepare("SELECT alias FROM entity_aliases WHERE entity_id='country:tw' AND alias='Taiwan'").get());
+  assert.equal(runtime.store.getEntityDocuments(company).documents.length, 1);
+  assert.deepEqual(reconcileCountryEntityNames(runtime.store), { changed: 0, ids: [], removed_issuer_aliases: [] });
   runtime.store.db.prepare("UPDATE events SET publication_status = 'published' WHERE id = ?").run(oldEvent.id);
   assert.equal(applyClassificationConvergence(runtime.store, { evaluatedAt: now }).held_events, 1, "repair interrupted Event publication even when Document decisions are already current");
   const unresolved = createIntelDocument(source, { externalId: "unresolved", title: "公司例行公告（未解析公司）", publishedAt: now,

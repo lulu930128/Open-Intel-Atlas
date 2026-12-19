@@ -4,6 +4,38 @@ import { CLAIMS_SCHEDULE_URL } from "./sourceIndicators.js";
 import { buildReleaseId, period, shiftReference, dateOnly } from "./period.js";
 import { releasePeriod, buildRequirements } from "./coverage.js";
 import { displaySemantics } from "./semantics.js";
+import { statisticsDates } from "./sources/taiwan.js";
+
+// Repair only a proven legacy DC.Date mapping. Each original observation must
+// carry the same posting date as the incoming bulletin at the same URL.
+function reconcileStatisticsDate(db, existing, release, sourceId, persistedAt) {
+  if (!["tw-dgbas-prices", "tw-dgbas-gdp"].includes(sourceId)
+      || existing.release_url !== release.release_url
+      || existing.timestamp_semantics !== "official_date_lower_bound_asia_taipei"
+      || existing.timestamp_semantics !== release.timestamp_semantics) return false;
+  // A LEFT JOIN against the archive view materializes every payload in SQLite.
+  // Read only the original capture keys for this release, failing on any gap.
+  const originals = db.prepare(
+    "SELECT DISTINCT raw_fetch_id, source_run_id, source_published_at FROM macro_observations WHERE release_id=?"
+  ).all(release.id);
+  const capture = db.prepare(
+    "SELECT payload_text, request_url, source_id FROM raw_fetches WHERE id=? AND source_run_id=?"
+  );
+  const midnight = date => new Date(date + "T00:00:00+08:00").toISOString();
+  const verified = originals.length && originals.every(original => {
+    const row = capture.get(original.raw_fetch_id, original.source_run_id);
+    if (row?.source_id !== sourceId || row.request_url !== release.release_url
+        || original.source_published_at !== existing.source_published_at || !row.payload_text) return false;
+    const dates = statisticsDates(row.payload_text);
+    return dates.hasPostingDate && dates.metadata && midnight(dates.metadata) === existing.source_published_at
+      && midnight(dates.date) === release.source_published_at;
+  });
+  if (!verified) return false;
+  db.prepare("UPDATE macro_observations SET source_published_at=?, " +
+    "metadata_json=json_set(metadata_json, '$.legacy_dc_timestamp', source_published_at, '$.posting_date_reconciled_at', ?) " +
+    "WHERE release_id=?").run(release.source_published_at, persistedAt, release.id);
+  return true;
+}
 
 function validateRelease(release, metadata) {
   if(!metadata)throw new TypeError("Unknown macro release group");
@@ -72,12 +104,15 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
   if (sourceId !== metadata?.source_id) throw new TypeError("Macro source ownership mismatch");
   const releaseP=prepareRelease(release);
   timestamp(release.source_published_at);
-  if (release.source_published_at > fetchedAt) throw new TypeError("BLS release is still embargoed");
+  if (release.source_published_at > fetchedAt) throw new TypeError("Macro release is still embargoed");
   officialUrl(release.release_url, metadata);
   if (!["official_embargo_time","official_publication_time"].includes(release.timestamp_semantics)
       && !(metadata.country_code==="TW" && release.timestamp_semantics==="official_date_lower_bound_asia_taipei")) throw new TypeError("Unknown release timestamp semantics");
   const existingRelease = db.prepare("SELECT * FROM macro_releases WHERE id=?").get(release.id);
-  if (existingRelease?.source_published_at && release.source_published_at !== existingRelease.source_published_at) throw new TypeError("BLS release timestamp changed; requires reconciliation");
+  if (existingRelease?.source_published_at && release.source_published_at !== existingRelease.source_published_at
+      && (archivedOriginal || !reconcileStatisticsDate(db, existingRelease, release, sourceId, persistedAt))) {
+    throw new TypeError("Release timestamp changed; requires reconciliation: " + release.id);
+  }
   if(release.effective_at)timestamp(release.effective_at);
   if(release.provider_published_at){timestamp(release.provider_published_at);if(release.provider_published_at>fetchedAt)throw new TypeError("Future provider publication");}
   for(const field of ["effective_at","provider_published_at"])if(existingRelease[field]&&release[field]&&existingRelease[field]!==release[field])throw new TypeError("Release timestamp changed; requires reconciliation");
@@ -200,6 +235,18 @@ export function releaseObservations(db, id, asOf = "9999-12-31T23:59:59.999Z") {
 
 export function createMacroReader(db) {
   return {
+    verifiedPriceCalendar: (releaseId, checkedAt) => {
+      const row = db.prepare(
+        "SELECT run.warnings_json FROM source_runs run JOIN macro_releases release ON release.id=? " +
+        "WHERE run.source_id='tw-dgbas-calendar' AND run.started_at=? AND run.status='partial' " +
+        "AND run.failed_count=0 AND run.truncated=0 AND release.release_group='tw_prices' " +
+        "AND release.scheduled_at IS NOT NULL AND release.calendar_checked_at BETWEEN run.started_at AND run.finished_at"
+      ).get(releaseId, checkedAt);
+      if (!row) return false;
+      const warnings = JSON.parse(row.warnings_json);
+      return Array.isArray(warnings) && warnings.includes("official_calendar_verified:tw_prices")
+        && warnings.every(w => w === "official_calendar_verified:tw_prices" || /^official_calendar_imprecise:(158|1331):/.test(w));
+    },
     maxSequence: () => db.prepare("SELECT COALESCE(MAX(sequence),0) n FROM macro_observations").get().n,
     observation: (id) => id ? db.prepare("SELECT * FROM macro_observations WHERE id=?").get(id) || null : null,
     calendarVersions: (id) => db.prepare("SELECT * FROM macro_calendar_versions WHERE release_id=? ORDER BY sequence DESC LIMIT 100").all(id),

@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, copyFileSync, renameSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { openAtlasStore } from "../src/atlasStore.js";
+import { rollbackRawArchive } from "../scripts/rollback-raw-archive.mjs";
+import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
+import { loadConfig } from "../src/config.js";
+import { createCollector } from "../src/atlasCollector.js";
+
+test("offline stage, retry, missing and wrong archive, byte parity and rollback", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ola-split-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const path = name => join(dir, name);
+  const snapshot = path("snapshot.sqlite"), work = path("stage"), main = path("main.sqlite"), raw = path("raw.sqlite");
+  const source = buildSourceRegistry(loadConfig({})).get("tw-dgbas-prices");
+  let store = openAtlasStore(snapshot);
+  store.registerSources([source]);
+  const run = store.beginSourceRun(source, new Date().toISOString());
+  const save = (id, value) => store.saveRawFetches(run,source.id,[{id, request_url:"https://example.invalid",
+    http_status:200, content_type:null, etag:null,last_modified:null,content_hash:null,payload_text:value,payload_truncated:0}]);
+  const payload = id => {
+    const row = store.db.prepare("SELECT CAST(payload_text AS BLOB) bytes FROM raw_fetches WHERE id=?").get(id);
+    return row?.bytes == null ? row?.bytes : Buffer.from(row.bytes).toString("utf8");
+  };
+  save("first","原始\0內容");
+  save("empty","");
+  store.close();
+  for (let attempt=0; attempt<2; attempt++)
+    execFileSync("python",["-B","scripts/stage-external-raw.py",snapshot,work,main,raw]);
+  copyFileSync(join(work,"atlas.sqlite"),main);
+  copyFileSync(join(work,"raw_payloads.sqlite"),raw);
+  store = openAtlasStore(main);
+  assert.equal(payload("first"),"原始\0內容");
+  assert.equal(payload("empty"),"");
+  assert.throws(() => store.transaction(() => { save("retry","new"); throw Error("interrupt"); }), /interrupt/);
+  assert.equal(payload("retry"),undefined);
+  save("retry","new");
+  assert.equal(payload("retry"),"new");
+  store.close();
+  renameSync(raw,path("away"));
+  store = openAtlasStore(main);
+  assert.equal(store.getStats().raw_archive.reason,"RAW_ARCHIVE_UNAVAILABLE");
+  assert.ok(store.db.prepare("SELECT count(*) n FROM documents").get());
+  assert.throws(() => payload("first"),/RAW_ARCHIVE_UNAVAILABLE/);
+  assert.throws(() => save("missing","x"),/RAW_ARCHIVE_UNAVAILABLE/);
+  let attempted = false;
+  const config = loadConfig({});
+  const collector = createCollector({store, registry:buildSourceRegistry(config), config, http:{},
+    beforeCollect() { attempted = true; }});
+  const failed = await collector.runSource(source.id);
+  assert.equal(failed.status,"failed");
+  assert.equal(failed.error_message,"RAW_ARCHIVE_UNAVAILABLE");
+  assert.equal(attempted,false);
+  assert.equal(existsSync(raw),false);
+  const wrong = new DatabaseSync(raw);
+  wrong.exec("CREATE TABLE raw_archive_identity(singleton,archive_id); INSERT INTO raw_archive_identity VALUES(1,'wrong')");
+  wrong.close();
+  assert.throws(() => payload("first"),/RAW_ARCHIVE_IDENTITY_MISMATCH/);
+  rmSync(raw);
+  renameSync(path("away"),raw);
+  assert.equal(payload("retry"),"new");
+  store.close();
+  copyFileSync(main,path("copy.sqlite"));
+  const copy = openAtlasStore(path("copy.sqlite"),{readOnly:true});
+  assert.equal(copy.getStats().raw_archive.reason,"RAW_ARCHIVE_MAIN_PATH_MISMATCH");
+  copy.close();
+  const offline = new DatabaseSync(main);
+  assert.deepEqual(rollbackRawArchive(offline,{localOnly:true}),{schema:13,layout:"local",restored:true});
+  assert.equal(offline.prepare("SELECT payload_text FROM raw_fetches WHERE id='retry'").get().payload_text,"new");
+  assert.equal(rollbackRawArchive(offline).restored,3);
+  assert.equal(offline.prepare("SELECT payload_text FROM raw_fetches WHERE id='retry'").get().payload_text,"new");
+  offline.close();
+});

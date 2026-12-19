@@ -52,6 +52,40 @@ export function applyClassificationConvergence(store, { maxDocuments = 10000, ev
   });
 }
 
+// Legacy events used a location label (including issuer/site names) to name
+// the shared country entity. Its identity already contains the country code.
+export function reconcileCountryEntityNames(store) {
+  return store.transaction(() => {
+    const rows = store.db.prepare(`
+      SELECT id, canonical_name, upper(country_code) AS code FROM entities
+      WHERE entity_type = 'country' AND length(country_code) = 2
+        AND id = 'country:' || lower(country_code) AND canonical_name <> upper(country_code)
+      ORDER BY id
+    `).all();
+    const update = store.db.prepare("UPDATE entities SET canonical_name=?, updated_at=? WHERE id=? AND canonical_name=?");
+    const at = new Date().toISOString();
+    for (const row of rows) update.run(row.code, at, row.id, row.canonical_name);
+    // Remove only aliases traceable to an issuer-scoped source location
+    // and its actual company entity. Preserve other and sourced aliases.
+    const badAliases = store.db.prepare(`
+      SELECT DISTINCT a.entity_id, a.alias FROM entity_aliases a
+      JOIN entities country ON country.id=a.entity_id AND country.entity_type='country'
+      JOIN entities company ON company.entity_type='company'
+        AND company.country_code=country.country_code AND company.canonical_name=a.alias
+      JOIN document_entity_mentions m ON m.entity_id=company.id
+      JOIN documents d ON d.id=m.document_id
+      WHERE a.source_id IS NULL AND a.raw_fetch_id IS NULL AND a.source_run_id IS NULL
+        AND json_extract(d.location_json,'$.precision')='issuer'
+        AND json_extract(d.location_json,'$.label')=a.alias
+        AND json_extract(d.location_json,'$.country_code')=country.country_code
+    `).all();
+    const remove = store.db.prepare(`DELETE FROM entity_aliases WHERE entity_id=? AND alias=?
+      AND source_id IS NULL AND raw_fetch_id IS NULL AND source_run_id IS NULL`);
+    for (const row of badAliases) remove.run(row.entity_id, row.alias);
+    return { changed: rows.length, ids: rows.map(row => row.id), removed_issuer_aliases: badAliases };
+  });
+}
+
 export function planRegionalReprocess(store, options = {}) {
   const evaluatedAt = options.evaluatedAt || new Date().toISOString();
   const maxDocuments = boundedLimit(options.maxDocuments, 2000);

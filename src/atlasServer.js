@@ -1,8 +1,11 @@
 import { createCollection } from "./atlasCollection.js";
 import { startCollectionWorker } from "./atlasCollectionWorker.js";
+import { startEditionReader } from "./newsroom/editionWorker.js";
 import { createServer } from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { createStorageStats } from "./atlasStorageStats.js";
+import { createReadTimings } from "./atlasReadTimings.js";
+import { createSearchReader } from "./atlasSearchReader.js";
 import { sourceFingerprint } from "./atlasSourceFingerprint.js";
 import { createEndpointPublisher } from "./atlasEndpoint.js";
 import { readFile } from "node:fs/promises";
@@ -32,13 +35,19 @@ export function createAtlasRuntime(options = {}) {
     samples: lag.count, p50_ms: lag.percentile(50) / 1e6, p95_ms: lag.percentile(95) / 1e6,
     p99_ms: lag.percentile(99) / 1e6, max_ms: lag.max / 1e6
   } : null;
-  const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock, storageStats, loopDelay };
+  const readTimings = createReadTimings();
+  const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock, storageStats, loopDelay, readTimings };
+  context.searchReader = options.searchReader || createSearchReader({ dbPath: store.dbPath, clock: options.clock });
+  context.editionReader = options.editionReader;
   context.capabilities = options.capabilities || createAtlasCapabilities(context);
   context.mcp = options.mcp || createAtlasMcpEndpoint(context);
 
   const server = createServer(async (request, response) => {
     try {
       const requestUrl = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+      if (request.method === "GET" && requestUrl.pathname.startsWith("/api/v1/")) {
+        readTimings.track(requestUrl.pathname, response);
+      }
       if (request.method === "GET" && requestUrl.pathname === "/api/v1/runtime") {
         if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.socket.remoteAddress)) {
           return sendJson(response, { error: "loopback_only" }, 403);
@@ -85,6 +94,8 @@ export function createAtlasRuntime(options = {}) {
       closed = true;
       endpoint.stop();
       lag.disable();
+      await context.searchReader.close();
+      await context.editionReader?.close();
       await storageStats.close();
       await scheduler.stop();
       if (server.listening) await new Promise((resolveClose) => server.close(resolveClose));
@@ -321,8 +332,21 @@ function contentType(filePath) {
 async function main() {
   const config = loadConfig();
   const collection = await startCollectionWorker();
-  const store = openAtlasStore(config.dbPath, { readOnly: true });
-  const runtime = createAtlasRuntime({ config, store, collection, endpointStatePath: config.endpointStatePath });
+  let store, editionReader, runtime;
+  try {
+    store = openAtlasStore(config.dbPath, { readOnly: true });
+    editionReader = startEditionReader(config);
+    runtime = createAtlasRuntime({ config, store, collection, editionReader, endpointStatePath: config.endpointStatePath });
+  } catch (error) {
+    // Before the runtime takes ownership, a live worker can keep a failed
+    // startup running indefinitely and prevent the tray from recovering it.
+    try {
+      await editionReader?.close();
+    } finally {
+      try { store?.close(); } finally { await collection.scheduler.stop(); }
+    }
+    throw error;
+  }
   const shutdown = async (signal) => {
     console.log(`[atlas] received ${signal}; shutting down`);
     await runtime.close();

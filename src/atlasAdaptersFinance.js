@@ -245,10 +245,14 @@ async function fetchSecFilings({ source, http, config, now }) {
     retries: 0
   });
   const fetchedAt = now();
+  if (fetch.status === 304) return createSourceResult({ source, startedAt, finishedAt: fetchedAt, fetches: fetch,
+    counts: { upstream_item_count: null }, completeness: { status: "unknown" } });
+  if (!/<feed\b/i.test(fetch.data) || !/<\/feed>/i.test(fetch.data)) throw new Error("Invalid SEC Atom feed");
   const documents = parseFeedItems(fetch.data).map((item) => {
     const cik = item.title.match(/\((\d{1,10})\)\s*\(Filer\)/i)?.[1]?.padStart(10,"0");
     const form = item.categories[0] || item.title.match(/\(([A-Z0-9-]+)\)/)?.[1] || "filing";
-    const eligible = /^(8-K|6-K|10-K|10-Q|20-F|40-F)$/i.test(form);
+    const accession = item.id?.match(/accession-number=(\d{10}-\d{2}-\d{6})$/)?.[1];
+    const eligible = Boolean(cik && accession && /^(8-K|6-K|10-K|10-Q|20-F|40-F)(\/A)?$/i.test(form));
     return createIntelDocument(
       source,
       {
@@ -264,10 +268,11 @@ async function fetchSecFilings({ source, http, config, now }) {
         language: "en",
         domains: [{ domain: "finance", confidence: 1 }],
         eventTypeCandidate: "finance.corporate",
-        eventKey: item.id ? `sec-filing:${item.id}` : null,
+        eventKey: accession ? "sec-filing:" + accession : null,
         tags: ["sec", "edgar", form],
         media: item.media,
         rawMetadata: { event_eligible: eligible, form, categories: item.categories, source_scope:"US",
+          ...(cik && accession && { filing: { accession, form, cik, amendment: form.endsWith("/A") } }),
           entity_hints:cik?[{name:item.title,role:"issuer",confidence:1,identifier:{namespace:"cik",authority:"SEC",scope:"US",value:cik}}]:[] }
       },
       fetchedAt

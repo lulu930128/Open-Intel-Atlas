@@ -1,7 +1,7 @@
 import { countriesForRegions } from "./atlasPromotion.js";
 
 export const BRIEF_SELECTOR_METHOD = "quality-gated-regional-brief";
-export const BRIEF_SELECTOR_VERSION = "1.1.0";
+export const BRIEF_SELECTOR_VERSION = "1.2.0";
 export const PRESENTATION_PROFILES = Object.freeze(["global", "taiwan_us_focus", "us_focus", "east_asia", "taiwan_focus", "japan_focus"]);
 
 const MAX_AGE_MS = Object.freeze({
@@ -80,11 +80,14 @@ export function regionsForPresentation(presentation) {
   return [];
 }
 
-function passesQualityGate(event, nowMs) {
+export function passesQualityGate(event, nowMs) {
   if (EXCLUDED_LIFECYCLES.includes(event.lifecycle)) return false;
   if (EXCLUDED_VERIFICATIONS.includes(event.verification_status)) return false;
   const updatedMs = Date.parse(event.last_updated_at || event.occurred_at || "");
-  if (!Number.isFinite(updatedMs) || !Number.isFinite(nowMs)) return false;
+  if (!Number.isFinite(updatedMs) || !Number.isFinite(nowMs) || updatedMs > nowMs) return false;
+  for (const stamp of [event.occurred_at, event.published_at]) {
+    if (stamp != null && !(Date.parse(stamp) <= nowMs)) return false;
+  }
   const maxAge = MAX_AGE_MS[event.primary_domain] || MAX_AGE_MS.politics;
   return nowMs - updatedMs <= maxAge;
 }

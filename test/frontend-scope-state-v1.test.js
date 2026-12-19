@@ -35,7 +35,7 @@ function controller(file, search) {
     document: { getElementById: id => node(`#${id}`), querySelector: node, querySelectorAll: () => [], addEventListener() {}, body: { dataset: {} } },
     window: { location,
       history: { replaceState(_a, _b, path) { navigate(path); }, pushState(_a, _b, path) { history.push(path); navigate(path); } }, addEventListener(name, callback) { listeners[name] = callback; }, setTimeout },
-    fetch(path) { return new Promise((resolve) => pending.push({ path, resolve })); }
+    fetch(path, options) { return new Promise((resolve) => pending.push({ path, signal: options?.signal, resolve })); }
   });
   const laneCode = readFileSync(new URL("../public/companyLane.js", import.meta.url), "utf8").replace(/^import .*;\s*$/gm, "").replace(/^export /gm, "");
   vm.runInContext(`(() => { ${laneCode}\n globalThis.mountDocumentLane = mountDocumentLane; })()`, context);
@@ -48,6 +48,51 @@ function answer(request, data, status = 200) {
   request.resolve({ ok: status === 200, status, statusText: status === 200 ? "OK" : "Unavailable", json: async () => data });
 }
 const stockNews = (data, next = null, status = "current") => ({ profile: "company_news_stock_v1", stock: { exchange: "TWSE", symbol: "2330" }, data, coverage: { status }, pagination: { next_cursor: next } });
+
+test("本機首頁先顯示已到的頭條與報導，不必等領域與其他請求", async () => {
+  const app = controller("newsroom.js", "?presentation=taiwan_focus");
+  scopedAnswer(app.pending.find(r => r.path.includes("/brief")), {
+    highlights: [{ id: "early", title: "第一則已經到了", primary_domain: "finance" }],
+  });
+  scopedAnswer(app.pending.find(r => r.path.includes("/stories")));
+  await flush();
+  assert.match(app.node("#lead-story").innerHTML, /第一則已經到了/);
+  assert.equal(app.node("#latest-stories").attributes["aria-busy"], "false");
+  assert.equal(app.node("#domain-overview").attributes["aria-busy"], "true");
+  const old = app.pending.splice(0);
+  void app.run('refreshBrief("japan_focus")');
+  for (const r of old) assert.equal(r.signal.aborted, true);
+  assert.doesNotMatch(app.node("#lead-story").innerHTML, /第一則已經到了/);
+});
+
+test("本機搜尋改詞與關閉都中止舊搜尋，逾時保留明確狀態", async () => {
+  const app = controller("newsroom.js", "");
+  app.pending.length = 0;
+  function start(query) {
+    app.node("#newsroom-search-input").value = query;
+    void app.node("#search-form").listeners.submit({ preventDefault() {} });
+    return app.pending.splice(0);
+  }
+  const old = start("舊關鍵字");
+  const next = start("新關鍵字");
+  assert.equal(old.length, 2);
+  assert.ok(old.every(r => r.signal.aborted));
+  answer(next[0], {}, 504);
+  answer(next[1], {data:[]});
+  await flush();
+  const results = app.node("#search-results");
+  assert.match(results.innerHTML, /情報搜尋逾時/);
+  assert.doesNotMatch(results.innerHTML, /找不到|其他結果/);
+  assert.equal(results.attributes["aria-busy"], "false");
+  for (const r of old) answer(r, {data:[]});
+  await flush();
+  assert.match(results.innerHTML, /情報搜尋逾時/);
+  const closing = start("再查一次");
+  app.node("#search-dialog").listeners.close();
+  assert.ok(closing.every(r => r.signal.aborted));
+  assert.equal(results.innerHTML, "");
+  assert.equal(results.attributes["aria-busy"], "false");
+});
 
 test("Home discards delayed old-region success and clears failed new-region panels", async () => {
   const app = controller("newsroom.js", "?presentation=taiwan_focus");

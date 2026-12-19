@@ -289,9 +289,9 @@ function extractLegacyNonCompanyEntities(documents) {
       entities.set(id, {
         id,
         entity_type: "country",
-        canonical_name: location.label || location.country_code,
+        canonical_name: location.country_code.toUpperCase(),
         country_code: location.country_code,
-        aliases: [location.country_code, location.label].filter(Boolean),
+        aliases: [location.country_code.toUpperCase()],
         role: "location",
         confidence: location.confidence || 0.8,
         metadata: {}

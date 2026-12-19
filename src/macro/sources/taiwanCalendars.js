@@ -18,6 +18,7 @@ export function parseStatisticsCalendar(html) {
   const {list, year, month} = JSON.parse(json[1]);
   if (!Number.isInteger(year)||!Number.isInteger(month)||month<1||month>12) throw new Error("Invalid calendar origin");
   const releases=new Map(), warnings=[], seen=new Set();
+  const priceSeries = new Map();
   for (const row of list) {
     const url=officialUrl(row.ContentUrl,"www.stat.gov.tw"), code=new URL(url).searchParams.get("MetaI_D");
     if (row.DeptName!=="行政院主計總處"||!["158","1331","166","1826"].includes(code)) continue;
@@ -32,10 +33,21 @@ export function parseStatisticsCalendar(html) {
       const origin=new Date(Date.UTC(year+1911,month-1+offset,1)).toISOString().slice(0,7);
       const event=entry(group,kind,key,code==="1331"?"advance":"not_applicable",origin+"-"+String(item.date).padStart(2,"0"),item.time,url,0);
       if (releases.has(event.id) && releases.get(event.id).scheduled_at!==event.scheduled_at) throw new Error("CPI/PPI schedules disagree");
+      if (price) {
+        if (!priceSeries.has(event.id)) priceSeries.set(event.id, new Set());
+        priceSeries.get(event.id).add(code);
+      }
       releases.set(event.id,event);
     }
   }
   if (seen.size!==4 || !releases.size) throw new Error("Official calendar missing core series");
+  if (!priceSeries.size || [...priceSeries.values()].some(codes => codes.size !== 2)) {
+    warnings.push("official_calendar_unpaired_prices");
+  } else if (warnings.length && warnings.every(w => /^official_calendar_imprecise:(158|1331):/.test(w))) {
+    // A GDP deadline is not a release timestamp. Keep the shared calendar
+    // partial while recording that every price date had both CPI and PPI.
+    warnings.push("official_calendar_verified:tw_prices");
+  }
   return {releases:[...releases.values()],warnings};
 }
 async function collectStatistics({source,http,now}) {

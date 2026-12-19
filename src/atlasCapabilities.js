@@ -1,7 +1,10 @@
 import { macroChangeTypes } from "./macro/changeJournal.js";
+import { taiwanReport } from "./sources/finance/equityReports.js";
+import { companyBrief, disclosureLabels } from "./sources/finance/companyIntelligence.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { createMacroCapabilities } from "./macro/capabilities.js";
-import { queryState } from "./atlasQueryState.js";
+import { editionSources, personalNewsroom } from "./atlasNewsroom.js";
+import { queryState, registryHealth } from "./atlasQueryState.js";
 import { buildCompanyCoverage, buildStockNewsCoverage } from "./entities/coverage.js";
 import {
   PRESENTATION_PROFILES,
@@ -19,6 +22,7 @@ const COMPANY_NEWS_BYTE_BUDGET = 512 * 1024;
 export const PROFILE_DEFINITIONS = Object.freeze([
   profile("macro_v1", "Official macro indicators, release calendar and observed revision history; no provider I/O on reads."),
   profile("brief_compact_v1", "Quality-gated source-backed brief with optional regional presentation for Kuro and general agents."),
+  profile("personal_newsroom_v1", "Personal reading edition with evidence-backed headlines and official economic calendar highlights."),
   profile("change_feed_v1", "Ordered durable Story/Event state changes for background consumers."),
   profile("story_detail_v1", "Story timeline context with bounded normalized documents and canonical event."),
   profile("evidence_pack_v1", "Expanded event evidence for OMI and analysis consumers."),
@@ -35,6 +39,7 @@ export const PROFILE_DEFINITIONS = Object.freeze([
   profile("company_snapshot_v1", "Bounded company intelligence snapshot with visible master completeness."),
   profile("company_news_latest_v1", "Canonical company-related Documents with aggregated Company and Security context."),
   profile("company_disclosures_v1", "Official company disclosure Documents, independent of Event promotion."),
+  profile("company_intelligence_v1", "Stock-scoped reports, guidance, calendar, relationships and news evidence."),
   profile("company_news_stock_v1", "Exact stock news Documents with stock-scoped target coverage and preserved rights.")
 ]);
 
@@ -64,9 +69,9 @@ export class CapabilityError extends Error {
 export function createAtlasCapabilities(context) {
   const nowIso = () => context.clock?.().toISOString() || new Date().toISOString();
 
-  function envelope(profileId, data, scope = {}, extra = {}) {
+  function envelope(profileId, data, scope = {}, extra = {}, allSources) {
     assertProfile(profileId);
-    const state = queryState(context, scope, { includeDomains: false });
+    const state = queryState(context, scope, { includeDomains: false, allSources });
     return {
       contract_version: CONSUMER_CONTRACT_VERSION,
       profile: profileId,
@@ -132,13 +137,14 @@ export function createAtlasCapabilities(context) {
     const domestic = taiwan.length ? context.store.getCompanyNewsCoverage(taiwan, nowIso()) : null;
     const sources = us.length ? context.store.listSources().filter(s => s.coverage?.capabilities?.includes("company.news") &&
       s.coverage?.markets?.some(m => us.includes(m))) : [];
-    const issuerCoverage = {status:sources.length ? "partial" : "unknown",scope:"issuer_newsrooms",markets:us,
+    const issuerCoverage = {status:sources.length ? "partial" : "unknown",scope:"limited_targets",markets:us,
+      ...(us.length && context.store.getUsNewsTargetCounts(us, nowIso())),
       guarantee:"best_effort",sources:sources.map(s=>({source_id:s.id,enabled:s.enabled,last_success_at:s.health?.last_success_at || null,
         last_status:s.health?.last_fetch_status || null}))};
     const companyNewsState = !us.length ? domestic : {
       freshness:{status:issuerCoverage.status,data_as_of:data[0]?.published_at || null,basis:"publication"},
       coverage:{...issuerCoverage,markets,...(domestic?{taiwan:domestic.coverage,us:issuerCoverage}:{})},
-      warnings:[{code:"LIMITED_ISSUER_COVERAGE",message:"美股新聞僅涵蓋已接入的公司來源。"}]};
+      warnings:[{code:"LIMITED_ISSUER_COVERAGE",message:"美股新聞涵蓋已接入的公司新聞室與設定的個股來源。"}]};
     const domainState = queryState(context, { domain: "finance" });
     return {
       contract_version: CONSUMER_CONTRACT_VERSION,
@@ -149,7 +155,7 @@ export function createAtlasCapabilities(context) {
       freshness: companyNewsState.freshness,
       coverage: {
         ...companyNewsState.coverage,
-        target_mode: taiwan.length ? context.config.companyNewsTargets?.mode || "canary" : "issuer_newsrooms"
+        target_mode: taiwan.length ? context.config.companyNewsTargets?.mode || "canary" : "limited_targets"
       },
       warnings: [...companyNewsState.warnings, ...domainState.warnings],
       domain_state: domainState
@@ -192,8 +198,14 @@ export function createAtlasCapabilities(context) {
     return { ...result, next_cursor: encodeScopedCursor(scope, next), query };
   }
 
-  return Object.freeze({
+  const capabilities = {
     ...createMacroCapabilities(context, CapabilityError),
+    newsroom() {
+      const data = personalNewsroom(context.store, capabilities.macroCalendar, nowIso(), context.summaries);
+      const sources = registryHealth(context.store);
+      data.edition_sources = editionSources(data, sources, nowIso());
+      return envelope("personal_newsroom_v1", data, {}, {}, sources);
+    },
     eventsPage(input = {}) { return regionalPage("events", input); },
     storiesPage(input = {}) { return regionalPage("stories", input); },
     stories(input = {}) {
@@ -286,6 +298,7 @@ export function createAtlasCapabilities(context) {
         domain,
         country,
         from: laterTimestamp(classification.from, policy.from),
+        brief_before: now,
         cursor: undefined,
         limit: candidateLimit
       };
@@ -305,7 +318,7 @@ export function createAtlasCapabilities(context) {
         profileId === "evidence_pack_v1"
           ? { event_count: events.length, selection: selected.selection, events: events.map(projectEvidenceEvent) }
           : buildCompactBrief(events, sources, selected.selection, now);
-      return envelope(profileId, data, { domain, query }, { query });
+      return envelope(profileId, data, { domain, query }, { query }, sources);
     },
 
     changes(input = {}) {
@@ -319,23 +332,41 @@ export function createAtlasCapabilities(context) {
         throw new CapabilityError(400, "invalid_profile", "changes profile must be change_feed_v1");
       }
       const headSequence = context.store.listStoryUpdates({ limit: 1 }).head_sequence;
-      const cursorScope = { domain: domain || null, change_type: changeType || null };
+      const stock = input.exchange || input.symbol ? exactStock(input) : null;
+      let order = input.order;
+      if (!order && input.cursor && input.cursor !== "now") {
+        // The server owns opaque cursor decoding. An omitted order resumes the
+        // mode in the token; explicit filters are still validated below.
+        try { order = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"))?.order; }
+        catch { throw new CapabilityError(400, "invalid_cursor", "Not a change cursor"); }
+      }
+      order ||= "forward";
+      if (!["recent", "forward"].includes(order)) throw new CapabilityError(400, "invalid_order", "Invalid changes order");
+      const cursorScope = { domain: domain || null, change_type: changeType || null,
+        ...(stock && { company_id: stock.company_id, security_id: stock.security_id }), ...(order === "recent" && { order }) };
       const afterSequence = decodeChangeCursor(input.cursor, headSequence, cursorScope);
       const result = context.store.listStoryUpdates({
-        after_sequence: afterSequence,
+        after_sequence: order === "forward" ? afterSequence : 0,
+        before_sequence: order === "recent" ? (input.cursor ? afterSequence : headSequence + 1) : null,
+        company_id: stock?.company_id,
+        security_id: stock?.security_id,
         domain,
         change_type: changeType,
         limit: clampLimit(input.limit, 50)
       });
-      if (result.min_sequence > 0 && afterSequence < result.min_sequence - 1) {
+      if (result.min_sequence > 0 && (order === "forward"
+            ? afterSequence < result.min_sequence - 1
+            : input.cursor && afterSequence < result.min_sequence)) {
         throw new CapabilityError(410, "cursor_expired", "change cursor is older than the retained history");
       }
       return envelope(profileId, result.items, { domain }, {
+        ...(stock && { stock, entity_match: "previous_or_current_recorded_entity_ids",
+          legacy_coverage: "unattributable_changes_without_entity_snapshots_excluded" }), order,
         pagination: {
           count: result.items.length,
           has_more: result.has_more,
-          next_cursor: encodeChangeCursor(result.next_sequence, cursorScope),
-          head_cursor: encodeChangeCursor(result.head_sequence, cursorScope)
+          next_cursor: order === "recent" && !result.has_more ? null : encodeChangeCursor(result.next_sequence, cursorScope),
+          head_cursor: encodeChangeCursor(result.head_sequence, { ...cursorScope, order: undefined })
         }
       });
     },
@@ -347,7 +378,21 @@ export function createAtlasCapabilities(context) {
       }
       const sources = context.store.listSources();
       const selected = domain ? sources.filter((source) => source.domains.includes(domain)) : sources;
-      return envelope("source_status_v1", selected.map(projectSource), { domain });
+      return envelope("source_status_v1", selected.map(projectSource), { domain }, {}, sources);
+    },
+
+    companyIntelligence(input = {}) {
+      const stock = exactStock(input);
+      const limit = companyNewsLimit(input.limit);
+      const disclosures = capabilities.companyDisclosures({ ...stock, limit: 50 });
+      let news = null;
+      try {
+        news = capabilities.companyNewsStock({ ...stock, limit: 50 });
+      } catch (error) {
+        if (error.status !== 403 && error.code !== "content_usage_not_allowed") throw error;
+      }
+      return companyBrief({ stock, disclosures, news, limit, now: nowIso(), store: context.store,
+        usageContext: context.config.contentUsageContext });
     },
 
     companyDisclosures(input = {}) {
@@ -364,16 +409,33 @@ export function createAtlasCapabilities(context) {
         stock = resolved.stock;
         markets = [exchange];
       }
-      const scope = { kind: "company_disclosures_v1", markets: markets.join(","), ...(stock ? { security_id: stock.security_id, company_id: stock.company_id } : {}) };
+      const view = input.view ?? "documents";
+      if (!["documents", "changes", "filings"].includes(view) || (view !== "documents" && !stock)
+          || (view === "filings" && !["NASDAQ","NYSE"].includes(stock.exchange))) {
+        throw new CapabilityError(400, "invalid_disclosure_view", "Unsupported view for this stock");
+      }
+      const scope = { kind: "company_disclosures_v1", markets: markets.join(","), ...(view !== "documents" && { view }),
+        ...(stock ? { security_id: stock.security_id, company_id: stock.company_id } : {}) };
       const cursor = decodeScopedCursor(input.cursor, scope, ["time", "id"]);
       if (cursor && !Number.isFinite(Date.parse(cursor.time))) throw new CapabilityError(400, "invalid_cursor", "invalid disclosure cursor time");
-      const result = context.store.listCompanyDisclosures({ markets, ...stock, limit: companyNewsLimit(input.limit), before_time: cursor?.time, before_id: cursor?.id });
-      const page = boundJsonItems(result.items.map((item) => ({ ...projectDocument(item), companies: item.companies || [] })), COMPANY_NEWS_BYTE_BUDGET);
+      const result = context.store.listCompanyDisclosures({ markets, ...stock, view, limit: companyNewsLimit(input.limit), before_time: cursor?.time, before_id: cursor?.id });
+      const page = boundJsonItems(result.items.map((item) => {
+        const report = item.filing?.report || taiwanReport(item);
+        return { ...projectDocument(item), ...disclosureLabels(item), ...(report && { report }), companies: item.companies || [] };
+      }), COMPANY_NEWS_BYTE_BUDGET);
       const last = result.items[page.items.length - 1];
       const next = page.truncated ? { time: last.sort_time, id: last.id } : result.next_position;
       const sources = context.store.listSources().filter((source) => source.coverage?.capabilities?.includes("company.disclosures")
         && source.coverage.markets?.some((market) => markets.includes(String(market).toUpperCase())));
       const sourceStates = sources.map((source) => {
+        if (source.id === "sec-issuer-submissions" && stock && source.enabled) {
+          const target = context.store.listSourceTargets(source.id).find(t => t.enabled && t.security_id === stock.security_id && t.entity_id === stock.company_id);
+          const age = Date.parse(nowIso()) - Date.parse(target?.last_success_at || "");
+          const status = !target ? "not_targeted" : ["failed", "rate_limited"].includes(target.last_outcome) ? "failed"
+            : !Number.isFinite(age) ? "missing" : age > target.cadence_ms * 2 ? "stale" : target.last_outcome === "partial" ? "partial" : "current";
+          return { source_id: source.id, status, last_success_at: target?.last_success_at || null,
+            guarantee: "bounded_window", window_days: 90 };
+        }
         const age = Date.parse(nowIso()) - Date.parse(source.health.last_success_at || "");
         const status = !source.enabled ? "disabled" : source.health.last_fetch_status === "failed" || source.health.last_fetch_status === "rate_limited" ? "failed"
           : !Number.isFinite(age) ? "missing" : age > source.cadence_ms * 2 ? "stale" : source.health.last_fetch_status === "partial" ? "partial" : "current";
@@ -384,7 +446,8 @@ export function createAtlasCapabilities(context) {
       return { contract_version: CONSUMER_CONTRACT_VERSION, profile: "company_disclosures_v1", generated_at: nowIso(), data: page.items,
         pagination: collectionPagination(page, encodeScopedCursor(scope, next)),
         freshness: { status, data_as_of: page.items[0]?.published_at || page.items[0]?.observed_at || null },
-        coverage: { status, markets, scope: stock ? "stock" : "market", ...(stock ? { stock } : {}), guarantee: "bounded_window", sources: sourceStates },
+        coverage: { status, markets, view, time_basis: view === "changes" ? "first_seen_at" : "publication_or_observation",
+          scope: stock ? "stock" : "market", ...(stock ? { stock } : {}), guarantee: "bounded_window", sources: sourceStates },
         warnings: [{ code: "DISCLOSURE_BOUNDED_WINDOW", message: "Official disclosures cover a bounded provider window; absence does not prove no disclosure." }] };
     },
 
@@ -564,7 +627,8 @@ export function createAtlasCapabilities(context) {
       requireCompany(id);
       return companyEnvelope("company_snapshot_v1", context.store.getEntitySnapshot(id, { limit: clampLimit(input.limit, 12) }), id);
     }
-  });
+  };
+  return Object.freeze(capabilities);
 }
 
 export function encodeChangeCursor(sequence, scope = {}) {
@@ -573,7 +637,9 @@ export function encodeChangeCursor(sequence, scope = {}) {
     kind: "atlas_changes",
     sequence: value,
     domain: scope.domain || null,
-    change_type: scope.change_type || null
+    change_type: scope.change_type || null,
+    ...(scope.company_id && { company_id: scope.company_id, security_id: scope.security_id }),
+    ...(scope.order && { order: scope.order })
   })).toString("base64url");
 }
 
@@ -629,7 +695,8 @@ function decodeChangeCursor(value, headSequence, scope) {
     const parsed = JSON.parse(Buffer.from(String(value), "base64url").toString("utf8"));
     const sequence = Number(parsed?.sequence);
     if (parsed?.kind !== "atlas_changes" || !Number.isSafeInteger(sequence) || sequence < 0) throw new Error("invalid");
-    if ((parsed.domain || null) !== scope.domain || (parsed.change_type || null) !== scope.change_type) {
+    if (["domain", "change_type", "company_id", "security_id", "order"].some(
+      (key) => (parsed[key] ?? null) !== (scope[key] ?? null))) {
       throw new CapabilityError(400, "cursor_scope_mismatch", "change cursor was issued for different filters");
     }
     if (sequence > headSequence) throw new CapabilityError(400, "invalid_cursor", "change cursor is ahead of the current log");
@@ -798,6 +865,7 @@ function projectDocument(document) {
     discovery_provider: document.discovery_provider || document.source_name || null,
     source_countries: document.source_countries || [],
     document_type: document.document_type,
+    ...(document.filing && { filing: document.filing }),
     canonical_url: document.canonical_url,
     title: document.title,
     summary: document.summary,

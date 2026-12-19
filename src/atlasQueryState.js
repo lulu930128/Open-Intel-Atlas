@@ -2,7 +2,11 @@ import { countriesForRegions } from "./atlasPromotion.js";
 import { regionsForPresentation } from "./atlasBriefSelector.js";
 import { DOMAIN_IDS } from "./atlasDomains.js";
 
-export function queryState(context, scope = {}, { includeDomains = true, allSources = context.store.listSources() } = {}) {
+export function registryHealth(store) {
+  return store.listSourceHealth?.() ?? store.listSources();
+}
+
+export function queryState(context, scope = {}, { includeDomains = true, allSources = registryHealth(context.store) } = {}) {
   const sources = scope.domain ? allSources.filter((source) => source.domains.includes(scope.domain)) : allSources;
   const enabled = sources.filter((source) => source.enabled);
   const counts = {

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { createSourceResult } from "./atlasContracts.js";
 import { boundedJson } from "./core/utils.js";
 import { processSourceResultCooperatively } from "./atlasPipeline.js";
-import { buildTargetIdentityContext, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
+import { buildPublisherMatcher, buildTargetIdentityContext, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
 
 export function createCollector({ store, registry, http, config, logger = console, clock = () => new Date(), beforeCollect, afterPersist }) {
   const active = new Set();
@@ -33,9 +33,18 @@ export function createCollector({ store, registry, http, config, logger = consol
     let targetExecution = null;
     let targetRunsFinalized = false;
     try {
+      const archive = store.externalRaw?.status();
+      if (archive && !archive.available) throw new Error(archive.reason);
       if (typeof beforeCollect === "function") await beforeCollect({ source });
       const sourceHttp = conditionalHttpForSource(store, http, source.id);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
+      if (source.id === "cna-finance") sourceContext.matchTitle = buildPublisherMatcher(store);
+      if (source.issuerListing) {
+        const { exchange, symbol, companyId } = source.issuerListing;
+        if (store.resolveStockNewsIdentity(exchange, symbol).stock?.company_id !== companyId) {
+          throw new Error("Issuer feed requires an exact exchange master match");
+        }
+      }
       if (source.watchListedPeriods) {
         sourceContext.watchReleases = pendingWatchReleases(store, source.macroGroup, startedAt);
       }
@@ -84,7 +93,9 @@ export function createCollector({ store, registry, http, config, logger = consol
         warnings: [...persisted.warnings, ...derivedWarnings],
         http_status: persisted.httpStatus,
         retry_after_at: targetExecution?.outcomes?.map(o=>o.retryAfterAt).filter(Boolean).sort().at(-1) || null,
-        target_rate_limited: Boolean(targetExecution?.outcomes?.length && targetExecution.outcomes.every(o=>o.httpStatus===429)),
+        target_rate_limited: Boolean(targetExecution?.outcomes?.length && (source.drainDueTargets
+          ? targetExecution.outcomes.some(o => o.httpStatus === 429)
+          : targetExecution.outcomes.every(o => o.httpStatus === 429))),
         not_modified:
           sourceResult.fetches.length > 0 && sourceResult.fetches.every((fetch) => Number(fetch.http_status) === 304)
       };
@@ -211,6 +222,12 @@ async function runTargetedSource({ store, runId, source, context, now }) {
       };
     }
     try {
+      if (["sec-issuer-submissions", "yahoo-us-stock-news"].includes(source.id)) {
+        const { stock } = store.resolveStockNewsIdentity(target.identifier.authority, target.identifier.value);
+        if (stock?.company_id !== target.entity_id || stock?.security_id !== target.security_id) {
+          throw new Error("US stock target no longer resolves to its registered issuer");
+        }
+      }
       const identityContext = source.id === NEWS_SOURCE ? buildTargetIdentityContext(store, target) : undefined;
       const result = await source.runTarget({ ...context, http: targetHttp, target, identityContext });
       if (result.source_id !== source.id) throw new Error(`Source target result mismatch: expected ${source.id}, got ${result.source_id}`);
@@ -248,7 +265,7 @@ async function runTargetedSource({ store, runId, source, context, now }) {
         warnings: [`request_count:${requestCount}`, "matched_item_count:0"]
       });
     }
-    if (outcomes.at(-1)?.retryAfterAt) break;
+    if (outcomes.at(-1)?.retryAfterAt || (source.drainDueTargets && outcomes.at(-1)?.status === "rate_limited")) break;
   }
   return { result: combineTargetResults(source, results, outcomes, now()), outcomes };
 }
@@ -316,7 +333,9 @@ function finalizeTargetRuns(store, outcomes, config, finishedAt, persistenceErro
     const status = failedByPersistence ? "failed" : outcome.status;
     const success = ["success", "partial"].includes(status);
     const failures = success ? 0 : Number(outcome.target.consecutive_failures || 0) + 1;
-    const base = Math.max(60_000, Number(outcome.target.cadence_ms || 0));
+    const retryTimeout = !success && ["sec-issuer-submissions","yahoo-us-stock-news"].includes(outcome.target.source_id)
+      && outcome.errorMessage?.startsWith("Request timed out:") && !outcome.retryAfterAt;
+    const base = retryTimeout ? 300000 : Math.max(60_000, Number(outcome.target.cadence_ms || 0));
     const delayMs = success ? base : Math.min(config.maxBackoffMs, base * 2 ** Math.min(10, Math.max(0, failures - 1)));
     const completedAt = outcome.finishedAt || finishedAt;
     const nextDueAt = new Date(Math.max(Date.parse(completedAt)+delayMs,Date.parse(outcome.retryAfterAt) || 0)).toISOString();
@@ -475,7 +494,8 @@ export function startCollectorScheduler({
     if (source.macroGroup && ["success", "partial"].includes(result.status)) {
       outcome.nextDueAt = macroNextDue(store, source.macroGroup, finishedAt, outcome.nextDueAt);
     }
-    if (source.id === NEWS_SOURCE && config.companyNewsTargets?.mode === "master_all" && ["success","partial"].includes(result.status) && !result.target_rate_limited && !result.retry_after_at) {
+    const drainTargets = source.drainDueTargets || (source.id === NEWS_SOURCE && config.companyNewsTargets?.mode === "master_all");
+    if (drainTargets && ["success","partial"].includes(result.status) && !result.target_rate_limited && !result.retry_after_at) {
       const next = store.db.prepare(`SELECT MIN(MAX(next_due_at,COALESCE(backoff_until,next_due_at))) at
         FROM source_targets WHERE source_id=? AND enabled=1`).get(source.id).at;
       if (next && next < outcome.nextDueAt) outcome.nextDueAt = next;

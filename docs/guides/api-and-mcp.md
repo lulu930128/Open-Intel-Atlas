@@ -10,6 +10,7 @@ REST 與 MCP 共用 backend capability layer。完整欄位、filter 與規劃�
 $atlasBase = "http://127.0.0.1:8790"
 Invoke-RestMethod "$atlasBase/api/v1/health"
 Invoke-RestMethod "$atlasBase/api/v1/profiles"
+Invoke-RestMethod "$atlasBase/api/v1/newsroom"
 Invoke-RestMethod "$atlasBase/api/v1/brief?presentation=taiwan_focus&profile=brief_compact_v1"
 Invoke-RestMethod "$atlasBase/api/v1/sources?profile=source_status_v1"
 ```
@@ -18,11 +19,27 @@ Invoke-RestMethod "$atlasBase/api/v1/sources?profile=source_status_v1"
 
 主要資源為 documents、stories、events、entities、search、brief、sources 與 changes。查詢讀 canonical store，不抓 provider。管理用 `POST /api/v1/collect` 可能建立收集工作與消耗上游 quota，不屬此唯讀流程。
 
+## 搜尋與連線診斷
+
+帶關鍵字的 REST 與 MCP 讀取共用一個有時限的佇列。每次在獨立的隱藏程序開啟唯讀交易，結果與來源狀態使用同一份 SQLite 快照。關閉連線、超過時限或失去父程序後，程序會退出，釋放讀取。錯誤碼與舊版相容範圍見[介面契約](../architecture/ExternalInterfaces.md)。
+
+排查畫面離線時，分別看 `/api/v1/runtime` 的載入身分、`/api/v1/health` 的事件迴圈延遲，以及失敗請求的資源類別和回應碼。若只有搜尋逾時，先測試短詞和少見詞，再檢查資料庫讀取與作業系統快取。勿因單筆慢查詢重啟採集程序。使用 [搜尋測試](../../test/search-reader.test.js) 可在隔離資料庫驗證阻塞、斷線、排隊與復原。
+
 ## 回應必讀欄位
 
 保留 `contract_version`、profile、pagination、freshness、coverage、warnings 及 evidence identity。HTTP 200 可以與 partial 並存；空 data 不一定代表外界沒有事件。
 
 List 的 `limit` 有界；各 route 的 filters 不完全相同。Search 的 q 至少兩個字元。不要把 UI 顯示名稱當成永久 taxonomy，改讀 `/api/v1/domains`。
+
+## 私人新聞精選
+
+`GET /api/v1/newsroom` 的 `data.highlights` 和選用的 `data.more_reports` 可帶 `related_reports` 及 `summary_zh`，分別供多方對照與繁中閱讀。完整欄位見[對外介面契約](../architecture/ExternalInterfaces.md)，來源限制見[新聞頻道](newsroom-feeds.md)。重讀不會發動採集或直接呼叫模型。
+
+本機迴路讀取 `GET /api/v1/health` 時，`api_reads_since_start` 統計本次啟動已完成的 v1 GET。只保留達 500 ms 的次數、最近及最慢一筆的資源類別、完成時間、狀態與毫秒數。不存查詢、ID、帳號及內文。它與 `event_loop_since_start` 分別量測 HTTP 完成時間及事件迴圈延遲。任一峰值都不能單獨證明資料庫或某個上游故障。
+
+正式服務的[唯讀背景工作](../../src/newsroom/editionWorker.js)約每三十秒更新精選，快照未就緒或達六十秒則回到原查詢。沒有模型也能讀取標題和合格的繁中導言。若在個人非商用模式啟用本機摘要，將 `ATLAS_NEWSROOM_MODEL` 設成已安裝的 `qwen3.5:9b-q4_K_M` 或 `qwen2.5:7b`，經原有 Tray 重載。留空即可停用。
+
+[本機摘要](../../src/newsroom/localSummaries.js)僅連線至 `127.0.0.1:11434` 的 Ollama。先檢查模型已安裝且沒有遠端標記，有其他模型占用時延後。單筆產生逾時上限 45 秒，成功後待下一次編整顯示。最多記憶 256 筆結果，重啟後重新產生。無法使用模型、格式不符或數字檢查失敗時保留原始閱讀路徑。這些檢查不能保證事實正確。
 
 ## Change feed
 

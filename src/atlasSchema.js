@@ -610,6 +610,17 @@ export function initializeAtlasSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_documents_event_key ON documents(event_key) WHERE event_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_documents_dedupe ON documents(source_id, dedupe_key);
     CREATE INDEX IF NOT EXISTS idx_documents_global_dedupe ON documents(dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_documents_canonical ON documents(canonical_url, first_seen_at, id)
+      WHERE canonical_url IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_documents_type_time ON documents(
+      document_type, COALESCE(published_at, observed_at, fetched_at) DESC, id DESC
+    );
+    CREATE INDEX IF NOT EXISTS idx_documents_latest ON documents(
+      COALESCE(published_at, observed_at, fetched_at) DESC, id DESC
+    );
+    CREATE INDEX IF NOT EXISTS idx_news_coverage ON documents(source_id, id, published_at, fetched_at)
+      WHERE document_type='news';
+    CREATE INDEX IF NOT EXISTS idx_target_metrics ON source_target_runs(source_target_id, started_at, duration_ms, warnings_json);
     CREATE INDEX IF NOT EXISTS idx_document_observations_document ON document_observations(document_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_document_observations_target ON document_observations(source_target_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_document_domains_domain ON document_domains(domain, document_id);
@@ -620,6 +631,8 @@ export function initializeAtlasSchema(db) {
       ON document_media(document_id) WHERE is_representative = 1;
     CREATE INDEX IF NOT EXISTS idx_stories_last_seen ON stories(last_seen_at DESC);
     CREATE INDEX IF NOT EXISTS idx_story_documents_document ON story_documents(document_id);
+    CREATE INDEX IF NOT EXISTS idx_event_stories_story ON event_stories(story_id, event_id);
+    CREATE INDEX IF NOT EXISTS idx_events_latest ON events(last_updated_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_events_domain_time ON events(primary_domain, last_updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_events_type_time ON events(event_type, last_updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_events_verification ON events(verification_status, last_updated_at DESC);
@@ -637,10 +650,14 @@ export function initializeAtlasSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_entity_master_snapshots_source ON entity_master_snapshots(source_id, observed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_event_entities_entity ON event_entities(entity_id, event_id);
     CREATE INDEX IF NOT EXISTS idx_event_locations_country ON event_locations(country_code, event_id);
+    CREATE INDEX IF NOT EXISTS idx_event_locations_event ON event_locations(event_id, is_primary, country_code);
     CREATE INDEX IF NOT EXISTS idx_event_regional_relevance_region ON event_regional_relevance(region_code, score DESC, event_id);
     CREATE INDEX IF NOT EXISTS idx_story_updates_story_version ON story_updates(story_id, story_version DESC);
     CREATE INDEX IF NOT EXISTS idx_story_updates_domain_sequence ON story_updates(primary_domain, sequence);
     CREATE INDEX IF NOT EXISTS idx_story_updates_type_sequence ON story_updates(change_type, sequence);
+    CREATE INDEX IF NOT EXISTS idx_story_entity_snapshot ON story_updates(
+      id, json_extract(previous_state_json, '$.entity_ids'), json_extract(current_state_json, '$.entity_ids')
+    );
   `);
 
   const now = new Date().toISOString();

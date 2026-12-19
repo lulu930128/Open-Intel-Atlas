@@ -39,7 +39,7 @@ function resolveInTransaction(store, document, lineage, now) {
       mentions.push({
         entity_id: entity.id,
         role: hint.role || "mentioned",
-        method: hint.provenance?.validator === "yahoo-content-identity-v1" ? "content_identity_match" : method,
+        method: ["yahoo-content-identity-v1", "publisher-title-v1"].includes(hint.provenance?.validator) ? "content_identity_match" : method,
         confidence: hint.confidence ?? (method === "structured_identifier" ? 1 : 0.9),
         matched_text: hint.matched_text || hint.name || hint.identifier?.value || null,
         metadata: { resolution_version: ENTITY_RESOLUTION_VERSION, ...(hint.provenance ? { provenance: hint.provenance } : {}) }

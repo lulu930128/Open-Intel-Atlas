@@ -45,6 +45,7 @@ REST、MCP、OMI 與 Kuro 必須使用同一個 backend capability layer。Trans
 | `GET /api/v1/entities/{id}/events` | entity 關聯 events | 已實作 |
 | `GET /api/v1/search` | bounded mixed-result search | 已實作 |
 | `GET /api/v1/brief` | 可重現的 compact brief；帶 scope、as-of 與 evidence IDs | 已實作 |
+| `GET /api/v1/newsroom` | [個人新聞網](../product/PersonalNewsroom.md)精選與台美經濟日曆，無查詢參數，唯讀 | 已實作 |
 | `GET /api/v1/changes` | durable Story/Event change feed；opaque cursor 綁定 filter scope | 已實作 |
 | `GET /api/v1/collector` | collector/scheduler 狀態 | 已實作、local operational surface |
 | `POST /api/v1/collect` | bounded source collection control | 已實作、loopback only；不屬 public read surface |
@@ -102,6 +103,8 @@ Target-based sources 在 Source `health.targets` 另外公開 `registered`、`en
 ```
 
 ### 2.5 HTTP semantics
+
+一般與 profile 搜尋、含 `q` 的文件、事件、故事、實體、公司及摘要清單，共用[唯讀搜尋程序](../../src/atlasSearchReader.js)。一筆執行、最多四筆排隊。24 秒時限含排隊，逾時回 `504 search_timeout`，佇列已滿回 `503 search_busy`，唯讀程序無法啟動或無法開啟共用資料庫時回 `503 search_unavailable`。對應 MCP 工具使用相同錯誤碼及 `isError`。不要把錯誤轉成零筆結果。程序只接受可獨立開啟的資料庫，隔離整合測試請使用檔案型 SQLite。
 
 - `200`：查詢成功；`coverage=partial` 可和有效資料並存。
 - `400`：filter、cursor、range 或 request shape 無效。
@@ -199,8 +202,14 @@ Kuro timer / user request
 
 ## 6. Representation profiles
 
+`personal_newsroom_v1` 可附 `data.edition_sources[]`。按焦點、延伸與其對照稿首次出現的 `source_id` 去重，最多 135 筆。每列僅有 `source_id`、採集狀態 `status`、時效 `freshness_status`、最近成功時間 `last_success_at`。取用與 `source_status_v1` 相同的健康規則。成功時間缺漏或晚於編整當下時，時間為 null、時效為 missing。健康而且時效有效才計入正常頻道。舊回應缺此欄時只能顯示全站狀態。外層 `freshness`、`coverage` 與 `warnings` 仍涵蓋來源登錄表，日曆仍以 `data.calendar.status` 為準。
+
 目前通用 API 與 MCP 共用下列 server-owned、versioned profiles：
 
+- `personal_newsroom_v1` 供 LULULAB 經 `ola.newsroom` 讀取。每個 `data.highlights` 項目帶事件 ID、閱讀主題 `desk`、原始領域、標題、來源、時間及證據計數。各主題最先出現的項目組成工作台短版。`data.calendar` 保留日曆覆蓋狀態與 `releases`，用 `country_code`、`release_group`、`id`、`indicator_id` 回查。只有發布後且期別相符的指標才有 `actual`。缺值為 null，0 仍是有效觀測。
+- 精選主稿可帶 `related_reports[]`，至多另列四個出版者的原標題、署名、原文網址、時間與 `event_id`。既有支持文件可與主稿共用事件 ID。按[同題規則](../guides/newsroom-groups.md)整理的閱讀連結不影響 `independent_source_count` 或 `evidence_count`。舊回應缺此欄時視為沒有對照。
+- 可選的 `summary_zh` 含 `method`、`text`、`source_ids`。方法 `publisher` 對應一家媒體的原文導言，`local_model` 僅用一至三份明確允許改寫的資料。對應來源須出現在該主稿或對照中，適用的署名及授權連結一併展示。缺少這一欄不代表沒有原稿。生成內容僅供閱讀，不回寫共用 Event、Story 或公司文件。
+- 選用的 `data.more_reports` 和 `data.highlights` 使用相同欄位與判定條件，兩者主稿 ID 不重複。前者每主題上限四則、合計最多十二則，只供延伸閱讀及完整頁的篩選使用。工作台只取 `highlights` 每主題第一篇。後者仍以十五則為上限。
 - `brief_compact_v1`：Kuro／一般 agent 使用。
 - `evidence_pack_v1`：OMI／分析 agent 使用。
 - `story_detail_v1`：UI／研究使用。

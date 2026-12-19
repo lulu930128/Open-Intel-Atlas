@@ -1,4 +1,5 @@
 import { issuerSourceForListing } from "../sources/finance/usIssuerNews.js";
+import { US_NEWS } from "../sources/finance/usStockTargets.js";
 
 const SLICE_DEFINITIONS = Object.freeze({
   company_master: { capability: "company.master", required: true },
@@ -63,11 +64,30 @@ export function buildCompanyCoverage(context, entityId) {
 export function buildStockNewsCoverage(context, stock) {
   if (["NASDAQ","NYSE"].includes(stock.exchange)) {
     const sourceId = issuerSourceForListing(stock.exchange, stock.symbol);
-    const source = context.store.listSources().find(s => s.id === sourceId);
+    const sources = context.store.listSources();
+    const source = sources.find(s => s.id === sourceId);
+    const target = context.store.listSourceTargets(US_NEWS).find(t => t.enabled && t.security_id === stock.security_id && t.entity_id === stock.company_id);
     const lastSuccess = source?.health?.last_success_at || null;
     const latest = context.store.listCompanyNews({markets:[stock.exchange], ...stock, limit:1}).items[0];
     const lastPublication = latest?.published_at || null;
     const now = context.clock?.().getTime() ?? Date.now();
+    if (target) {
+      const failed = ["failed", "rate_limited"].includes(target.last_outcome);
+      const recent = targetIsCurrent(target, now);
+      const articleAge = now - Date.parse(lastPublication || "");
+      const current = recent && articleAge >= 0 && articleAge <= target.cadence_ms * 2;
+      const status = failed ? "failed" : target.last_outcome === "partial" ? "partial"
+        : !target.last_success_at || !lastPublication ? "missing" : current ? "current" : "stale";
+      return {
+        freshness: { status, as_of: target.last_success_at, data_as_of: lastPublication,
+          last_fetch_success_at: target.last_success_at, basis: "article_publication" },
+        coverage: { ...stock, status, scope: "stock", source_ids: [US_NEWS, ...(source?.enabled ? [sourceId] : [])],
+          markets: [stock.exchange], target_count: 1, recent_success_targets: Number(recent),
+          current_targets: Number(status === "current"), failed_targets: Number(failed), last_match_at: target.last_match_at,
+          guarantee: "best_effort", recoverability: "latest_only", absence_interpretation: "unknown_not_observed" },
+        warnings: [{ code: "LIMITED_US_NEWS", message: "美股新聞僅涵蓋已接入的新聞室及標題可辨識公司的報導。" }]
+      };
+    }
     const status = !source ? "unknown" : !source.enabled ? "disabled" : !lastSuccess ? "missing"
       : ["failed","partial","rate_limited"].includes(source.health?.last_fetch_status) ? "partial"
       : isStale(source,now) ? "stale" : "current";
@@ -167,6 +187,12 @@ function evaluateTargetSlice(name, definition, sources, evidence, now, documentW
     if (status === "stale") warnings.push(companyWarning(name, "TARGET_STALE", "The company-specific target has not succeeded within its freshness window."));
     if (!enabledTargets.some((target) => target.last_match_at)) {
       warnings.push(companyWarning(name, "NO_ENTITY_MATCH", "Target coverage is available but no matching document has been observed."));
+    }
+    if (enabledTargets.some(target => target.source_id === US_NEWS) && status === "current") {
+      const latest = Math.max(...enabled.map(source => Date.parse(evidence.document_matches?.[source.id])).filter(Number.isFinite));
+      if (!Number.isFinite(latest)) status = "missing";
+      else if (latest > now || enabledTargets.every(t => now - latest > 2 * t.cadence_ms)) status = "stale";
+      else if (enabledTargets.some(t => t.last_outcome === "partial")) status = "partial";
     }
   }
 

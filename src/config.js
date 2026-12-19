@@ -44,6 +44,9 @@ export function loadConfig(env = process.env) {
     },
     mediaUsageContext: readMediaUsageContext(env.ATLAS_MEDIA_USAGE_CONTEXT),
     contentUsageContext: readContentUsageContext(env.ATLAS_CONTENT_USAGE_CONTEXT),
+    newsroomModel: optional(env.ATLAS_NEWSROOM_MODEL),
+    usStockTargets: readUSStockTargets(env.ATLAS_US_STOCK_TARGETS),
+    usFactTargets: readUSStockTargets(env.ATLAS_US_FACT_TARGETS),
     companyNewsTargets: {
       mode: readEnum(env.ATLAS_COMPANY_NEWS_TARGET_MODE, COMPANY_NEWS_TARGET_MODES, "canary"),
       maxActive: readInteger(env.ATLAS_COMPANY_NEWS_MAX_ACTIVE_TARGETS, 50, { min: 5, max: 500 }),
@@ -76,7 +79,7 @@ export function loadConfig(env = process.env) {
       congressApiKey: optional(env.CONGRESS_API_KEY),
       fredApiKey: optional(env.FRED_API_KEY),
       reliefWebAppName: optional(env.RELIEFWEB_APP_NAME),
-      secUserAgent: optional(env.SEC_USER_AGENT),
+      secUserAgent: validSecAgent(env.SEC_USER_AGENT),
       semanticScholarApiKey: optional(env.SEMANTIC_SCHOLAR_API_KEY)
     },
     sourceFlags: Object.fromEntries(
@@ -85,6 +88,21 @@ export function loadConfig(env = process.env) {
         .map(([key, value]) => [key, readBoolean(value, true)])
     )
   };
+}
+
+function validSecAgent(value) {
+  const agent = optional(value);
+  if (!agent || !/^[\x20-\x7e]+$/.test(agent) || !/\S+@\S+\.\w+/.test(agent)
+      || /@example\.(com|org|net)\b/i.test(agent)) return null;
+  return agent;
+}
+
+function readUSStockTargets(value) {
+  const targets = [...new Set(String(value || "").split(",").map(item => item.trim().toUpperCase()).filter(Boolean))];
+  if (targets.length > 1000 || targets.some(item => !/^(NASDAQ|NYSE):[A-Z][A-Z0-9.-]{0,11}$/.test(item))) {
+    throw new TypeError("ATLAS_US_STOCK_TARGETS requires at most 1000 NASDAQ/NYSE:ticker targets");
+  }
+  return targets;
 }
 
 function readCompanyNewsPriorityTargets(value) {

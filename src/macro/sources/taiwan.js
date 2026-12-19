@@ -28,12 +28,57 @@ export function taiwanReleaseLinks(index, group) {
   return [...links.entries()];
 }
 
+// DC.Date changes when an old bulletin is edited. The visible posting date
+// identifies the initial publication, even if the page metadata has moved.
+export function statisticsDates(html) {
+  const metadata = html.match(/name="DC\.Date"\s+content="([\d-]+)"/i)?.[1];
+  const posted = html.match(/張貼日期\s*[：:]\s*(\d{2,3})-(\d{1,2})-(\d{1,2})\s*</);
+  if (!posted && html.includes("張貼日期")) throw new TypeError("Invalid DGBAS posting date");
+  const date = posted
+    ? [Number(posted[1]) + 1911, posted[2].padStart(2, "0"), posted[3].padStart(2, "0")].join("-")
+    : metadata;
+  return { date: dateOnly(date), metadata, hasPostingDate: Boolean(posted) };
+}
+
+const rateTriple = /(?:年息)?\s*(\d+(?:\.\d+)?)%[、,]\s*(\d+(?:\.\d+)?)%及\s*(\d+(?:\.\d+)?)%/.source;
+const directRates = new RegExp(/^,\s*分別(維持|調整為|調升為|調降為)/.source + rateTriple);
+const adjustedRates = new RegExp(/^各(調升|調降)(\d+(?:\.\d+)?)個百分點,\s*分別由/.source + rateTriple + "調整為" + rateTriple);
+
+function cbcRates(body, date) {
+  const parts = body.split("重貼現率、擔保放款融通利率及短期融通利率");
+  if (parts.length !== 2) throw new Error("Missing or ambiguous CBC three-rate decision");
+  const direct = parts[1].match(directRates);
+  const adjustment = parts[1].match(adjustedRates);
+  const match = direct || adjustment;
+  if (!match) throw new Error("Unrecognized CBC three-rate decision wording");
+  const type = ({維持:"hold",調升為:"hike",調降為:"cut",調升:"hike",調降:"cut",調整為:"change"})[match[1]];
+  let bps = type === "hold" ? 0 : null;
+  if (adjustment) {
+    // The first triple is the old policy. Check all three movements in exact
+    // decimal units before accepting the second triple as the new observations.
+    const sign = type === "hike" ? 1 : -1;
+    const values = adjustment.slice(2);
+    const scale = Math.max(...values.map(v => v.split(".")[1]?.length || 0));
+    const [step, ...levels] = values.map(v => Number(v + "e" + scale));
+    if (!Number.isSafeInteger(step) || step <= 0 || !levels.every(Number.isSafeInteger) ||
+        levels.slice(0,3).some((rate,i) => levels[i+3] - rate !== sign * step)) {
+      throw new Error("CBC rates disagree with announced adjustment");
+    }
+    bps = sign * Number(values[0] + "e2");
+  }
+  const start = parts[1].slice(match[0].length).match(/^,\s*自本年(\d{1,2})月(\d{1,2})日起實施/);
+  const effectiveDate = start && dateOnly([date.slice(0,4),start[1].padStart(2,"0"),start[2].padStart(2,"0")].join("-"));
+  if (effectiveDate && effectiveDate < date) throw new Error("CBC effective date precedes announcement");
+  return {rates:match.slice(-3).map(Number),type,bps,effectiveDate};
+}
+
 export function readTaiwanRelease(group, html, url, title, rawIndex) {
   const meta = taiwanGroups[group];
   officialUrl(url, meta.host);
   const cbc = group === "tw_cbc";
-  const date = dateOnly((cbc ? html.match(/class="publish_time"[^>]*>[\s\S]*?<time>([\d-]+)<\/time>/i)
-    : html.match(/name="DC\.Date"\s+content="([\d-]+)"/i))?.[1]);
+  const date = cbc
+    ? dateOnly(html.match(/class="publish_time"[^>]*>[\s\S]*?<time>([\d-]+)<\/time>/i)?.[1])
+    : statisticsDates(html).date;
   const pageTitle = cbc ? cleanText(html.match(/<h[1-3]\b[^>]*>([^<]*決議新聞稿)<\/h[1-3]>/)?.[1] || "",0)
     : cleanText(html.match(/property="og:title"\s+content="([^"]+)"/i)?.[1] || "",0);
   if (pageTitle !== title) throw new Error("Taiwan release title differs from the official listing");
@@ -63,17 +108,17 @@ export function readTaiwanRelease(group, html, url, title, rawIndex) {
     value("TW_GDP_SAAR",Number(match[4]),"saar");
   } else {
     key = date;
-    const match = body.match(/重貼現率、擔保放款融通利率及短期融通利率[，,]\s*分別(維持|調整為|調升為|調降為)(?:年息)?\s*([\d.]+)%[、,]\s*([\d.]+)%及\s*([\d.]+)%/);
-    if (!match) throw new Error("Unrecognized CBC three-rate decision wording");
+    const {rates,type,bps,effectiveDate} = cbcRates(body,date);
     for (const [i,id] of ["DISCOUNT_RATE","SECURED_RATE","SHORT_RATE"].entries())
-      value("TW_CBC_"+id,Number(match[i+2]),["重貼現率","擔保放款融通利率","短期融通利率"][i]);
-    decision = {decision_type:({維持:"hold",調升為:"hike",調降為:"cut"})[match[1]] || "change",
-      discount_rate:Number(match[2]),secured_rate:Number(match[3]),short_rate:Number(match[4]),
-      announced_change_bps:match[1]==="維持"?0:null,source_url:url,raw_fetch_index:rawIndex};
+      value("TW_CBC_"+id,rates[i],["重貼現率","擔保放款融通利率","短期融通利率"][i]);
+    decision = {decision_type:type,discount_rate:rates[0],secured_rate:rates[1],short_rate:rates[2],
+      announced_change_bps:bps,source_url:url,raw_fetch_index:rawIndex,
+      ...(effectiveDate ? {effective_date:effectiveDate,effective_time_status:"date_only"} : {})};
   }
   const p = cbc ? {period_start:date, period_end:new Date(Date.parse(date)+86400000).toISOString().slice(0,10)} : {};
   const id = buildReleaseId("TW",group,meta.period_kind,key,stage);
   const release = {...p,id,reference_period:key,release_group:group,period_kind:meta.period_kind,release_stage:stage,
+    ...(decision?.effective_date ? {effective_date:decision.effective_date} : {}),
     source_published_at:new Date(date+"T00:00:00+08:00").toISOString(),timestamp_semantics:"official_date_lower_bound_asia_taipei",release_url:url};
   return {kind:"release",release,observations:observations.map(o=>({...o,...p,reference_period:key})),...(decision?{decision}:{})};
 }
