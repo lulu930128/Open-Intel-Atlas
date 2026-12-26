@@ -18,6 +18,7 @@ const definitions = [
 ];
 
 export const marketFeeds = definitions.map(def => ({
+  matchPublisherTitle: def.id === "cna-finance", newsSection: "finance",
   id: def.id, name: def.name, providerType: "rss", sourceClass: def.official ? "official_feed" : "publisher",
   authorityClass: def.official ? "official" : "professional_media", documentType: def.official ? "official_statement" : "news",
   domains: ["finance"], languages: [def.language], countries: def.official ? [def.country] : [],
@@ -42,7 +43,7 @@ export const marketFeeds = definitions.map(def => ({
       language: def.language, domains: [{domain: "finance", confidence: 0.9}],
       tags: item.categories, rawMetadata: { publisher_country: def.country, source_feed: def.feed,
         ...(def.id === "cna-finance" && {
-          entity_hints: matchTitle?.(item.title) || [],
+          ...(matchTitle && { entity_hints: matchTitle(item.title) }),
           rights: { usage_context: "personal_noncommercial", full_text_stored: false, attribution_required: true,
             advertising_allowed: false, source_link_required: true, requires_unmodified_display: true,
             local_summary_allowed: false, ...cnaFinanceLead(item) }

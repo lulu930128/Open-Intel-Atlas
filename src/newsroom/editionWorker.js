@@ -1,4 +1,5 @@
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { dailyReader } from "./daily.js";
 import { loadConfig } from "../config.js";
 import { openAtlasStore } from "../atlasStore.js";
 import { createAtlasCapabilities } from "../atlasCapabilities.js";
@@ -74,11 +75,15 @@ if (!isMainThread && workerData?.role === ROLE) {
   const summaries = config.contentUsageContext === "personal_noncommercial"
     ? createLocalSummaries({ model: workerData.newsroomModel, signal: controller.signal }) : null;
   const capabilities = createAtlasCapabilities({ store, config, summaries });
+  const daily = dailyReader(store);
   let timer;
   function publish() {
     try {
       summaries?.beginEdition();
-      parentPort.postMessage(capabilities.newsroom());
+      const edition = capabilities.newsroom();
+      try { edition.data.daily = daily(edition); }
+      catch (error) { console.warn("[atlas] daily unavailable", error.code || error.name); }
+      parentPort.postMessage(edition);
       if (summaries) void summaries.drain();
     } catch {
       // Don't extend an old snapshot's generated_at during a transient read failure.

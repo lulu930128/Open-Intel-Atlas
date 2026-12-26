@@ -146,21 +146,28 @@ export function newsGroups(docs, stories) {
 export function companyBrief({ stock, disclosures, news, limit, now, store, usageContext }) {
   const docs = disclosures.data;
   const articles = news?.data || [];
-  const stories = store.companyNewsStories(articles.map(d => d.id));
   const sections = {
-    reports: docs.filter(d => d.report?.kind === "financial_report").map(d => ({ ...d.report, evidence: evidence(d) })),
-    calendar: calendarRows(docs, now),
-    guidance: guidanceHistory(docs),
-    relationships: relationships(store, stock, docs, !!news && usageContext === "personal_noncommercial"),
-    news_groups: newsGroups(articles, stories),
-    review_notices: docs.filter(d => d.topics.includes("clarification") || d.change_kind === "amendment_or_correction")
+    reports: () => docs.filter(d => d.report?.kind === "financial_report").map(d => ({ ...d.report, evidence: evidence(d) })),
+    calendar: () => calendarRows(docs, now),
+    guidance: () => guidanceHistory(docs),
+    relationships: () => relationships(store, stock, docs, !!news && usageContext === "personal_noncommercial"),
+    news_groups: () => newsGroups(articles, store.companyNewsStories(articles.map(d => d.id))),
+    review_notices: () => docs.filter(d => d.topics.includes("clarification") || d.change_kind === "amendment_or_correction")
       .map(d => ({ ...evidence(d), reason: d.change_kind === "first_observed" ? "clarification" : d.change_kind }))
   };
-  const data = Object.entries(sections).map(([section, rows]) => ({
-    section, items: rows.slice(0, limit), matched_in_window: rows.length, truncated: rows.length > limit
-  }));
+  const warnings = [];
+  const data = Object.entries(sections).map(([section, read]) => {
+    try {
+      const rows = read();
+      return { section, items: rows.slice(0,limit), matched_in_window: rows.length, truncated: rows.length > limit };
+    } catch (error) {
+      if (error.name !== "TimeoutError" && error.code !== "ETIMEDOUT") throw error;
+      warnings.push({code:"SECTION_TIMEOUT",section,message:"Section unavailable. Match count unknown."});
+      return {section,items:[],matched_in_window:null,truncated:false};
+    }
+  });
   const newsStatus = news?.freshness.status || "unavailable";
-  const status = disclosures.freshness.status === "current" && newsStatus === "current" ? "current" : "partial";
+  const status = !warnings.length && disclosures.freshness.status === "current" && newsStatus === "current" ? "current" : "partial";
   return { contract_version: disclosures.contract_version, profile: "company_intelligence_v1", generated_at: now, data,
     coverage: { stock, status: "partial", guarantee: "bounded_window", disclosures: disclosures.coverage,
       news: { status: newsStatus, sources: news?.coverage.source_ids || [] },
@@ -169,6 +176,6 @@ export function companyBrief({ stock, disclosures, news, limit, now, store, usag
       absence_interpretation: "unknown_not_observed", calendar_scope: "announced_meetings_only",
       relationship_scope: "documented_counterparties_and_curated_partnerships" },
     freshness: { status, disclosures: disclosures.freshness, news: news?.freshness || null },
-    warnings: [...disclosures.warnings, ...(news?.warnings || []),
+    warnings: [...warnings, ...disclosures.warnings, ...(news?.warnings || []),
       { code: "BOUNDED_RESEARCH", message: "Latest 50 documents per feed. No assurance of complete events, independent confirmation or causal impact." }] };
 }

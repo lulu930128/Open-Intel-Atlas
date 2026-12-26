@@ -29,3 +29,12 @@ test("valid historical update and event timestamps stay separate", () => {
 test("time labels escape source markup", () => {
   assert.doesNotMatch(newsTime("2026-10-25T00:00:00Z", '<img onerror="alert(1)">', { now }), /<img/);
 });
+
+test("future CAP effectiveness is labelled separately from an already issued alert", () => {
+  const html = eventTimeMarkup({ representative_document_id: "doc:tw-ncdr-active-cap-alerts:1",
+    last_updated_at: "2026-12-21T06:04:59Z", occurred_at: "2026-12-21T09:00:14Z" },
+  { now: Date.parse("2026-12-21T08:00:00Z") });
+  assert.match(html, /更新/);
+  assert.match(html, /預定生效/);
+  assert.doesNotMatch(html, /來源時間在未來/);
+});

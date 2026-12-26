@@ -14,11 +14,14 @@
 | `/api/v1/stocks/{exchange}/{symbol}`、`/api/v1/companies/{id}/snapshot` | `atlas.company.snapshot` | 有界公司概況 |
 | `/api/v1/stocks/{exchange}/{symbol}/news` | `atlas.company.news` | 有個股身分證據的新聞、內容權利與該目標的採集狀態 |
 | `/api/v1/company-disclosures` | `atlas.company.disclosures` | 官方公告、變更或申報，包含未提升為事件的文件 |
+| `/api/v1/company-tracking` | `atlas.company.tracking` | 公司事實、承諾、展望與線索 |
+| `/api/v1/company-tracking/items/{item_id}` | `atlas.company.tracking.detail` | 同一事項的修訂與查核時間軸 |
+| `/api/v1/company-tracking/changes` | `atlas.company.tracking.changes` | 依固定序號上界前進的異動 |
 | `/api/v1/company-intelligence` | `atlas.company.intelligence` | 個股研究摘要，按區段保留證據及截斷狀態 |
 
 公告預設為 `view=documents`。其他檢視需要指定個股，`view=changes` 查變動，`view=filings` 僅支援 NASDAQ 和 NYSE。游標綁定查詢市場、個股及檢視方式。切換範圍時從第一頁開始。公告來源與一般新聞採集目標各自報告覆蓋程度。
 
-[公司情報](../../src/entities/companyIntelligence.js)從公告與新聞各取最多 50 筆，依序回傳 `reports`、`calendar`、`guidance`、`relationships`、`news_groups`、`review_notices`。每一區預設顯示 10 筆，`limit` 為 1 至 50。看 `matched_in_window` 和 `truncated` 判斷是否還有內容。即使時效為 `current`，`coverage.status` 仍是 `partial`，缺項標記為 `unknown_not_observed`。行事曆只收已公告的會議。新聞使用限制可能使部分區段缺資料。
+[公司情報](../../src/entities/companyIntelligence.js)從公告與新聞各取最多 50 筆，依序回傳 `reports`、`calendar`、`guidance`、`relationships`、`news_groups`、`review_notices`。每一區預設顯示 10 筆，`limit` 為 1 至 50。看 `matched_in_window` 和 `truncated` 判斷是否還有內容。即使時效為 `current`，`coverage.status` 仍是 `partial`，缺項標記為 `unknown_not_observed`。行事曆只收已公告的會議。新聞使用限制可能使部分區段缺資料。若區段運算回報逾時，該段保留空陣列，`matched_in_window=null`，`warnings` 加入帶有 `section` 的 `SECTION_TIMEOUT`，其餘區段仍可用。整體讀取程序逾時仍回 504。
 
 文件的 `classification`、事件的 `publication_status` 與 `publication_reason` 由後端提供。驗證分類收斂時使用 `scripts/verify-classification-convergence-copy.mjs <獨立資料庫>`，再將產生的 `copied_database` 傳給 `scripts/preview-classification-copy.mjs`。預覽另建一份資料庫和專用端點檔，保留原驗收副本。詳見[開發指南](../guides/development.md)。
 
@@ -69,7 +72,19 @@ REST、MCP、OMI 與 Kuro 必須使用同一個 backend capability layer。Trans
 | `GET /api/v1/collector` | collector/scheduler 狀態 | 已實作、local operational surface |
 | `POST /api/v1/collect` | bounded source collection control | 已實作、loopback only；不屬 public read surface |
 
-Target-based sources 在 Source `health.targets` 另外公開 `registered`、`enabled`、`failed` 與 `latest_success_at` 摘要。Company snapshot 的 `coverage.general_news` 使用 company-specific target state，並公開 rolling 30-day `document_count`；provider source healthy 不能替未執行的 target 宣告 current。
+#### 警報發布與生效時間
+
+NCDR、氣象署天氣警特報與美國 NWS 警報以文件的 `published_at` 計算新聞時間，缺值才依序取 `first_seen_at`、`fetched_at`。故事的 `last_seen_at` 與事件的 `last_updated_at` 依各自納入的文件取最新新聞時間。原有的 `observed_at` 保留來源所載的生效或起始時間，事件 `occurred_at` 可在未來。已確認的官方預告不表示管制已實施。相同警報重抓或進入生效時段都不應刷新新聞排序。
+
+#### 即時新聞
+
+`GET /api/v1/documents?stream=all&limit=40` 供 [即時新聞](../../public/wire.html) 唯讀查詢。省略 `stream` 沿用原文件列表。指定後限定新聞文件，以啟用中的編輯頻道、媒體與發行人新聞室篩選，按刊登時間倒序，缺值時沿用觀測或抓取時間。同一原文由不同頻道發現時保留原文件和各自的觀測，對應版面都能列出該文件。
+
+- `stream` 可選 `all`、`finance`、`technology`、`politics`、`life`、`culture`、`latest`，其他非空值回傳 400。最後一項為綜合快訊。版面代表來源分類，與文件內容的 `domain` 可交集查詢。生活、文體及綜合頻道的來源 `domains` 可以是空陣列。
+- 沿用 `q`、`from`、`to`、`limit` 和 `pagination.next_cursor`，更改條件時回到首頁。`source` 指原始入庫來源。只有指定版面時才增加 `companies`，從現有關聯查詢台美股票，沒有對應時為空陣列。標題提及與公司聲明的性質不同。
+- 個股仍走 `GET /api/v1/stocks/{exchange}/{symbol}/news`。OMI 的台股 `GET /api/stocks/{stock_id}/news` 讀取這份資料。公司辨識與內容驗證狀態分開，新聞只供補充查閱。
+
+Target-based sources 在 Source `health.targets` 另外公開 `registered`、`enabled`、`failed` 與 `latest_success_at` 摘要。Company snapshot 的 `coverage.general_news` 使用 company-specific target state，並公開 rolling 30-day `document_count`。來源健康不能替未執行的 target 宣告 current。
 
 下列管理介面仍在規劃中。
 
@@ -233,7 +248,7 @@ Kuro timer / user request
 - `brief_compact_v1`：Kuro／一般 agent 使用。
 - `evidence_pack_v1`：OMI／分析 agent 使用。
 - `story_detail_v1`：UI／研究使用。
-- `change_feed_v1`：Kuro 背景同步與其他 durable consumers。
+- `change_feed_v1`：Kuro 背景同步與其他 durable consumers。排序和分頁前限定 `story_updates` 及[已登錄的總經 producer](../../src/macro/changeJournal.js)。個股依故事前後實體快照比對。未知類型可形成序號間隔，消費端用回傳的游標續讀。公告的 `view=changes` 依首次觀測排序，不代表歷次改稿。
 - `source_status_v1`、`latest_events_v1`、`search_results_v1`、`domain_registry_v1`：對應 bounded capability 投影。
 
 profile 只控制欄位與大小，不改變 evidence、verification 或權限。profile 名稱不是 authentication。
@@ -284,3 +299,25 @@ bounded to 1,000 Yahoo documents. Review its exact before/after plan; stop the w
 `--apply --backup NEW_BACKUP_PATH`. Apply backs up first and atomically updates metadata, mentions,
 Story links and historical match timestamps. It never uses remediation time as freshness.
 Rerun dry-run must show zero changes. Originals, source runs and observations are not deleted.
+
+### 每日情報補充欄位
+
+`GET /api/v1/newsroom` 的編輯工作執行緒快照可帶 `data.daily`。原 profile 和必填欄位不變。準備中、直接查詢回退及舊版服務可省略這個區塊。讀取不會出刊或採集。此區塊限個人新聞網，現有 MCP brief 與 OMI 不消費此欄位。
+
+- `at` 是本輪核對時間，最長快取五分鐘。`topics` 每個主題含 name、kind（company 或 policy）、gaps（來源 ID）、limited（候選達上限）及 reports。只選取近 31 天首次收錄、發布時間未超前的官方文件，候選最多 400 筆，各主題最多三筆。相同網址或同一公報號不重複列出。每筆標題沿用刊頭署名與權利欄位，另有 seen（收錄時間）和 stage（文件提示，不代表法律效力）。gaps 為空不保證文件完整。
+- `prior` 按 release id 連結同指標較早統計期的最新可得觀測，保留 reference_period 和 actual。缺資料留空，不代填零。
+- `archive` 回傳近七個台北日已產生的晨報，含實際出刊時間 at、選入的 reports、來源異常的主題名 gaps。每日上午 07:30 起由編輯執行緒首次成功時產生當日快照，採過去 24 小時的精選與追蹤主稿。停機整天不回填當日，不保證跨期無重疊。位置為主庫檔名加 `.editions/YYYY-MM-DD.json`，不修改主庫 schema，歷史檔不自動刪除。
+
+## 公司事項的讀取
+
+三個入口共用 [trackingRead](../../src/entities/trackingRead.js)。依序使用 company_tracking_v1、company_tracking_detail_v1、company_tracking_changes_v1。指定 company_id 或同時提供 exchange、symbol。詳情只需 item_id，傳入股票時會驗證歸屬。清單及異動接受 kind、state，異動另支援 industry 或 after_sequence。limit 為每頁 1 至 50 筆。歷史 as_of 必須含時區，早於可證明的掛牌紀錄會回 404。時間軸按記錄時間倒序，查核列可與同版修訂列並存。
+
+coverage.progress 區分 traversed、drained、deferred 和 archive_pending。歷史查詢省略現在的進度。last_check.coverage 描述這次比較範圍，history_complete 保留歷史缺口。evidence 為來源識別與定位資料，後補的 legacy_current_only 不能證明早期狀態。on_time 目前保留空值。
+
+沿用相同參數與 pagination.next_cursor。異動用 coverage.upper_sequence 固定上界，最後一頁才將 through_sequence 用作下一輪 after_sequence。游標經 24 小時失效或範圍不同時，409 cursor_expired_rebuild_from_sequence_0 表示從序號 0 重建。原 changes 不會回傳 ct_revision。
+
+## 主題、完整時間軸與個人關注
+
+[OLA-20261226-P16 r1／r2 REST 與 MCP 欄位](../agent-runs/OLA-P16-contract.md) 定義 topics、timeline、detail 與 watches。分類版本獨立於原四領域，查詢沿用唯讀工作程序。游標綁定條件、觀測時間、投影序列與匹配文件集合。收到 409 snapshot_changed 時清除先前頁面重新讀取。原貼未驗證、轉述、預告與已執行分列；權利依資料的 usage_context 限制。個人寫入經既有採集 worker 執行，僅開放私有伺服器端。公用 MCP 保持唯讀，不暴露個人關注。
+
+來源 recovery 區別嘗試、回應、解析、掃描及已證實完整區間。飽和窗口另存，後續即使恢復採集，完整水位仍不能越過缺口。來源狀態 unknown 對應 SOURCE_GAP_UNKNOWN。

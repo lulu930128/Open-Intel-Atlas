@@ -69,7 +69,7 @@ test("offline stage, retry, missing and wrong archive, byte parity and rollback"
   assert.equal(copy.getStats().raw_archive.reason,"RAW_ARCHIVE_MAIN_PATH_MISMATCH");
   copy.close();
   const offline = new DatabaseSync(main);
-  assert.deepEqual(rollbackRawArchive(offline,{localOnly:true}),{schema:13,layout:"local",restored:true});
+  assert.deepEqual(rollbackRawArchive(offline,{localOnly:true}),{schema:16,layout:"local",restored:true});
   assert.equal(offline.prepare("SELECT payload_text FROM raw_fetches WHERE id='retry'").get().payload_text,"new");
   assert.equal(rollbackRawArchive(offline).restored,3);
   assert.equal(offline.prepare("SELECT payload_text FROM raw_fetches WHERE id='retry'").get().payload_text,"new");

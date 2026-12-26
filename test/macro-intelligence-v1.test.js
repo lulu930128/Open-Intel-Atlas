@@ -241,7 +241,7 @@ test("additive macro schema migration is idempotent and preserves existing data"
     initializeAtlasSchema(store.db);
     assert.equal(store.db.prepare("SELECT COUNT(*) n FROM macro_indicators").get().n,count);
     assert.equal(count,MACRO_INDICATORS.length);
-    assert.equal(store.getStats().schema_version,13);
+    assert.equal(store.getStats().schema_version,16);
   }finally{store.close();}
 });
 

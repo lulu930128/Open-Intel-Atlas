@@ -8,7 +8,7 @@ import {
   evaluateFormalRuntime
 } from "../scripts/lib/formal-regional-acceptance.mjs";
 
-test("formal runtime gate requires schema v13, contract 1.2, registered sources and REST/MCP parity", () => {
+test("formal runtime gate requires schema v16, contract 1.2, registered sources and REST/MCP parity", () => {
   const sources = ENABLED_REGIONAL_SOURCE_IDS.map((id) => ({ id, enabled: true }));
   sources.push({ id: "jp-meti-latest", enabled: false });
   const presentations = Object.fromEntries(REGIONAL_PRESENTATIONS.map((presentation) => [presentation, {
@@ -19,7 +19,7 @@ test("formal runtime gate requires schema v13, contract 1.2, registered sources 
     parity: true
   }]));
   const result = evaluateFormalRuntime({
-    health: { ok: true, version: "1.4.0", contract_version: "1.2", storage: { schema_version: 13, sources: sources.length }, scheduler: { enabled: true } },
+    health: { ok: true, version: "1.4.0", contract_version: "1.2", storage: { schema_version: 16, sources: sources.length }, scheduler: { enabled: true } },
     sources,
     presentations
   });
@@ -34,7 +34,7 @@ test("formal runtime gate rejects the current legacy runtime shape", () => {
   });
   assert.equal(result.passed, false);
   assert.ok(result.errors.some((error) => error.includes("contract 1.2")));
-  assert.ok(result.errors.some((error) => error.includes("schema 13")));
+  assert.ok(result.errors.some((error) => error.includes("schema 16")));
   assert.ok(result.errors.some((error) => error.includes("registered source count")));
 });
 

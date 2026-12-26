@@ -1,5 +1,7 @@
+import { timelineCapabilities } from "./documents/timeline.js";
 import { macroChangeTypes } from "./macro/changeJournal.js";
 import { taiwanReport } from "./entities/equityReports.js";
+import {trackingRead} from "./entities/trackingRead.js";
 import { companyBrief, disclosureLabels } from "./entities/companyIntelligence.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
@@ -25,7 +27,7 @@ export const PROFILE_DEFINITIONS = Object.freeze([
   profile("macro_v1", "Official macro indicators, release calendar and observed revision history; no provider I/O on reads."),
   profile("brief_compact_v1", "Quality-gated source-backed brief with optional regional presentation for Kuro and general agents."),
   profile("personal_newsroom_v1", "Personal reading edition with evidence-backed headlines and official economic calendar highlights."),
-  profile("change_feed_v1", "Ordered durable Story/Event state changes for background consumers."),
+  profile("change_feed_v1", "Ordered durable Story/Event and macroeconomic state changes for background consumers."),
   profile("story_detail_v1", "Story timeline context with bounded normalized documents and canonical event."),
   profile("evidence_pack_v1", "Expanded event evidence for OMI and analysis consumers."),
   profile("source_status_v1", "Source registry health, freshness, catch-up gaps, and policy metadata."),
@@ -41,6 +43,9 @@ export const PROFILE_DEFINITIONS = Object.freeze([
   profile("company_snapshot_v1", "Bounded company intelligence snapshot with visible master completeness."),
   profile("company_news_latest_v1", "Canonical company-related Documents with aggregated Company and Security context."),
   profile("company_disclosures_v1", "Official company disclosure Documents, independent of Event promotion."),
+  profile("company_tracking_v1", "Company facts, milestones, checks and evidence at a recorded time."),
+  profile("company_tracking_detail_v1", "Immutable revisions and checks for a company item."),
+  profile("company_tracking_changes_v1", "Forward company changes through a fixed sequence watermark."),
   profile("company_intelligence_v1", "Stock-scoped reports, guidance, calendar, relationships and news evidence."),
   profile("company_news_stock_v1", "Exact stock news Documents with stock-scoped target coverage and preserved rights.")
 ]);
@@ -192,6 +197,7 @@ export function createAtlasCapabilities(context) {
   }
 
   const capabilities = {
+    ...timelineCapabilities(context,nowIso),
     ...createMacroCapabilities(context, CapabilityError),
     newsroom() {
       const data = personalNewsroom(context.store, capabilities.macroCalendar, nowIso(), context.summaries);
@@ -374,6 +380,9 @@ export function createAtlasCapabilities(context) {
       return envelope("source_status_v1", selected.map(projectSource), { domain }, {}, sources);
     },
 
+    companyTracking(input={}) { return trackingRead(context.store.db,input,"company_tracking_v1",nowIso()); },
+    companyTrackingDetail(input={}) { return trackingRead(context.store.db,input,"company_tracking_detail_v1",nowIso()); },
+    companyTrackingChanges(input={}) { return trackingRead(context.store.db,input,"company_tracking_changes_v1",nowIso()); },
     companyIntelligence(input = {}) {
       const stock = exactStock(input);
       const limit = companyNewsLimit(input.limit);
@@ -900,6 +909,7 @@ function projectSource(source) {
     policy_note: source.policy_note,
     media_policy: source.media_policy,
     coverage: source.coverage,
+    recovery: source.recovery ?? null,
     health: source.health
   };
 }

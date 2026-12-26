@@ -5,7 +5,7 @@ import { DOMAIN_IDS } from "./atlasDomains.js";
 // Both transports must make the same choice. Embedded in-memory stores are
 // process-local, so only their existing company projection stays in process.
 export function usesReadWorker(kind, input, store) {
-  return Boolean(input.q) || (kind === "companyIntelligence" && Boolean(store?.dbPath) && store.dbPath !== ":memory:");
+  return Boolean(input.q) || ((["timeline","timelineDetail"].includes(kind) || kind === "companyIntelligence" || kind.startsWith("companyTracking")) && Boolean(store?.dbPath) && store.dbPath !== ":memory:");
 }
 
 export function registryHealth(store) {
@@ -48,6 +48,9 @@ export function queryState(context, scope = {}, { includeDomains = true, allSour
         source_id: source.id,
         message: `Last success is older than twice the ${source.cadence_ms} ms cadence.`
       });
+    }
+    if (source.health.last_gap_status === "unknown") {
+      warnings.push({ code: "SOURCE_GAP_UNKNOWN", source_id: source.id, message: "Coverage could not be established." });
     }
     if (["recoverable_partial", "unrecoverable"].includes(source.health.last_gap_status)) {
       warnings.push({

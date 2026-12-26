@@ -1,3 +1,4 @@
+import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { redactUrl } from "./core/utils.js";
 
@@ -145,4 +146,59 @@ function normalizeError(error, url) {
     url,
     retryable: true
   });
+}
+
+// One transport per collector, independent of the SQLite writer's event loop.
+// The original client owns all request deadlines, response limits and retries.
+export function createWorkerHttpClient({timeoutMs, userAgent, maxResponseBytes, rawPayloadBytes}) {
+  const drive = /^[a-z]:$/i.test(process.env.SystemDrive) ? process.env.SystemDrive : "C:";
+  const programData = /^[a-z]:\\/i.test(process.env.ProgramData) ? process.env.ProgramData : drive + "\\ProgramData";
+  const worker = new Worker(new URL("./atlasHttpWorker.js",import.meta.url), {
+    workerData:{role:"atlas-http",config:{timeoutMs,userAgent,maxResponseBytes,rawPayloadBytes}},
+    execArgv:[], env:{ SystemDrive:drive, ProgramData:programData, SystemRoot:process.env.SystemRoot || drive+"\\Windows" }
+  });
+  const pending = new Map();
+  let sequence = 0, stopped = false, closing;
+  function interrupt() {
+    stopped = true;
+    for (const {reject} of pending.values()) reject(new SourceHttpError("HTTP worker interrupted"));
+    pending.clear();
+  }
+  worker.on("error",interrupt);
+  worker.on("exit",interrupt);
+  worker.on("messageerror",interrupt);
+  worker.on("message",({id,result,error})=>{
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (error) return entry.reject(new SourceHttpError(error.message,error));
+    if (entry.method === "getBytes" && result.data != null) result.data = Buffer.from(result.data);
+    entry.resolve(result);
+  });
+  function send(method,url,options={}) {
+    return new Promise((resolve,reject)=>{
+      if (stopped) return reject(new SourceHttpError("HTTP worker unavailable"));
+      const id = ++sequence;
+      try {
+        // Only options consumed by request() cross the thread boundary.
+        const {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,headers} = options;
+        const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,
+          headers:headers && Object.fromEntries(Object.entries(headers).map(([k,v])=>[k,String(v)]))};
+        pending.set(id,{method,resolve,reject});
+        worker.postMessage({id,method,url:String(url),options:requestOptions});
+      } catch {
+        pending.delete(id);
+        reject(new SourceHttpError("Invalid HTTP worker request"));
+      }
+    });
+  }
+  return {
+    getBytes:(url,options)=>send("getBytes",url,options),
+    getJson:(url,options)=>send("getJson",url,options),
+    getText:(url,options)=>send("getText",url,options),
+    close() {
+      interrupt();
+      return closing ??= worker.terminate().then(()=>undefined);
+    }
+  };
 }

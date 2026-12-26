@@ -10,7 +10,7 @@ import {
   selectDomain
 } from "./domainPageModel.js";
 import { verificationLabel } from "./verificationLabels.js";
-import { newsTime, eventTimeMarkup } from "./newsroomTime.js";
+import { newsTime, eventTimeMarkup, eventDateLabel } from "./newsroomTime.js";
 import { newsScopeFromSearch, renderScopeControls, eventScopeMarkup, coverageCount, PRESENTATION_DEFINITIONS, preserveNavigation, regionLinks, assertRegionalResponse, withNewsScope } from "./newsroomQueryModel.js";
 
 const scope = newsScopeFromSearch(window.location.search);
@@ -383,7 +383,7 @@ async function openDetail(eventId) {
       <p class="detail-summary">${escapeHtml(cleanText(event.summary, "此事件目前沒有可用摘要。"))}</p>
       ${eventScopeMarkup(event)}
       <section class="detail-section"><h3>事件資訊</h3><div class="detail-facts">
-        ${detailFact("發生／資料時間", formatDateTime(event.occurred_at))}
+        ${detailFact(eventDateLabel(event, "發生／資料時間"), formatDateTime(event.occurred_at))}
         ${detailFact("最後更新", formatDateTime(event.last_updated_at))}
         ${detailFact("驗證狀態", verificationLabel(event.verification_status))}
         ${detailFact("事件等級", severityLabel(event.event_severity))}

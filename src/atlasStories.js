@@ -17,7 +17,9 @@ export function attachDocumentToStory(store, document, now = new Date().toISOStr
   const observed = Date.parse(documentNewsTime(document) || now);
   const windowMs = document.document_type === "hazard_observation" ? 14 * 24 * 60 * 60 * 1000 : 72 * 60 * 60 * 1000;
   const since = new Date((Number.isFinite(observed) ? observed : Date.now()) - windowMs).toISOString();
-  const candidates = primaryDomain ? store.listStoryCandidates(primaryDomain, since, 120) : [];
+  // Multiple halts of the same symbol have nearly identical titles.
+  const candidates = primaryDomain && document.source_id !== "nasdaq-trade-halts" && document.source_id !== "us-trade-public-inspection"
+    ? store.listStoryCandidates(primaryDomain, since, 120) : [];
   let best = null;
 
   for (const candidate of candidates) {

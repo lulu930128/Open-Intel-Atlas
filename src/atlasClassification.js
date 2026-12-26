@@ -1,5 +1,7 @@
 import { isDomain } from "./atlasDomains.js";
 
+export { classifyTopics, topicCatalog, TOPIC_VERSION } from "./atlasTopics.js";
+
 export const CLASSIFICATION_METHOD = "deterministic-content-domains";
 export const CLASSIFICATION_VERSION = "1.0.0";
 

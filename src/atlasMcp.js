@@ -1,3 +1,4 @@
+import { topicCatalog } from "./atlasClassification.js";
 import { macroChangeTypes } from "./macro/changeJournal.js";
 import { ApiError, CapabilityError } from "./contracts/consumer.js";
 import { createAtlasCapabilities } from "./atlasCapabilities.js";
@@ -210,6 +211,19 @@ function buildAtlasMcpServer(capabilities, { searchReader, store }, httpSignal) 
       limit: z.number().int().min(1).max(50).default(10) })
   }, withReader("companyIntelligence", capabilities.companyIntelligence));
 
+  const trackingScope={exchange:z.string().optional(),symbol:z.string().optional(),company_id:z.string().optional(),
+    as_of:z.string().optional(),cursor:z.string().optional(),limit:z.number().int().min(1).max(50).optional()};
+  const filters={kind:z.string().optional(),state:z.string().optional()};
+  for(const [suffix,method,args,title] of [
+    ["","companyTracking",filters,"Read company facts, milestones, evidence and coverage"],
+    [".detail","companyTrackingDetail",{item_id:z.string()},"Read item revisions and checks"],
+    [".changes","companyTrackingChanges",{...filters,industry:z.string().optional(),after_sequence:z.number().int().nonnegative().optional()},
+      "Read company changes using a fixed sequence watermark"]
+  ]) registerTool(server,"atlas.company.tracking"+suffix,{
+    title,description:title+". Supply a company ID or exchange and symbol. as_of uses recorded time.",
+    inputSchema:z.strictObject({...trackingScope,...args})
+  },withReader(method,capabilities[method]));
+
   registerTool(server, "atlas.company.get", {
     title: "Get canonical company",
     description: "Resolve and return a canonical company profile with official identifiers and lineage.",
@@ -253,6 +267,17 @@ function buildAtlasMcpServer(capabilities, { searchReader, store }, httpSignal) 
     description: "Return a bounded company snapshot with completeness, events, Stories, and evidence.",
     inputSchema: z.object({ ...companyLocatorSchema, limit: boundedLimit(12) })
   }, capabilities.companySnapshot);
+
+  const list = z.array(z.string()).max(114).optional(), text = z.string().optional();
+  const topics = z.array(z.string()).max(topicCatalog.length).optional();
+  for (const [name,kind,schema,title] of [
+    ["atlas_topics","topics",{},"Browse the versioned topic and object catalog"],
+    ["atlas_timeline","timeline",{q:text,exclude:list,topics,groups:list,objects:list,sources:list,
+      domain:text,language:text,from:text,to:text,mode:z.enum(["all","events","leads"]).optional(),
+      type:text,status:text,active:z.boolean().optional(),upcoming:z.boolean().optional(),
+      limit:z.number().int().min(1).max(100).optional(),cursor:text},"Search all indexed events and leads. Claims do not prove execution"],
+    ["atlas_timeline_detail","timelineDetail",{documentId:z.string()},"Read the recorded revisions and event evidence"]
+  ]) registerTool(server,name,{title,description:title,inputSchema:z.strictObject(schema)},withReader(kind,capabilities[kind]));
 
   registerJsonResource(server, "atlas-domains", "atlas://domains", "Atlas domain registry", capabilities.domains);
   registerJsonResource(server, "atlas-source-status", "atlas://sources/status", "Atlas source status", capabilities.sourceStatus);

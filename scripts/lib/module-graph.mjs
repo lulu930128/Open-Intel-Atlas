@@ -13,7 +13,7 @@ const boundaries = [
   [/^src\/(?:core\/|sources\/definition\.js|sources\/finance\/usIssuerIdentity\.js|macro\/statisticsDates\.js)/,
     name => store.test(name) || services.test(name) || transport.test(name) || provider.test(name)],
   [store, name => provider.test(name) || services.test(name) || transport.test(name)],
-  [/^src\/(?:atlasNewsroom|newsroom\/(?!editionWorker)[^/]+|entities\/(?:coverage|companyIntelligence|equityReports))\.js$/,
+  [/^src\/(?:atlasNewsroom|newsroom\/(?!editionWorker)[^/]+|entities\/(?:coverage|companyIntelligence|equityReports|tracking(?:Schema|Rules|Read)?))\.js$/,
     name => provider.test(name) || store.test(name) || transport.test(name) || services.test(name)],
   [/^src\/atlasCapabilities\.js$/, name => provider.test(name) || store.test(name) || transport.test(name)],
   [/^src\/atlasSearchReader\.js$/, name => !/^src\/(?:contracts|core)\//.test(name)]

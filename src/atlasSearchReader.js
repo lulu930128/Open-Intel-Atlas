@@ -15,110 +15,125 @@ function startReader(forkProcess) {
   });
 }
 
-// A JS timeout alone can't interrupt a native SQLite step. Own at most one
-// disposable reader process, and wait for it to exit before starting another.
-// Queue time counts towards the deadline, leaving room in the 29s gateway budget.
-export function createSearchReader({ dbPath, clock, allowPersonalContent, timeoutMs = 24000, maxQueued = 4, forkProcess = fork }) {
-  const queue = [];
-  let active, closed = false;
+// Each slot has an independent process so a blocked native SQLite step can
+// be cancelled without interrupting unrelated queries. Queue time counts.
+export function createSearchReader({ dbPath, clock, allowPersonalContent,
+  timeoutMs=24000, maxQueued=4, concurrency=1, forkProcess=fork }) {
+  if (!Number.isInteger(concurrency) || concurrency<1 || concurrency>8) throw new RangeError("Invalid reader concurrency");
+  const queue=[], pool=new Set();
+  let closed=false, sequence=0;
+  const metrics={forks:0,completed:0,busy:0,cancelled:0,timeouts:0,maxQueued:0,maxWaitMs:0};
 
-  function finish(job, error, body) {
+  function finish(job,error,body) {
     if (job.done) return;
-    job.done = true;
+    job.done=true;
     clearTimeout(job.timer);
-    job.signal?.removeEventListener("abort", job.abort);
-    if (error) job.reject(error);
-    else job.resolve(body);
+    job.signal?.removeEventListener("abort",job.abort);
+    if(error) job.reject(error);
+    else { metrics.completed++; job.resolve(body); }
   }
 
-  function cancel(job, error) {
-    if (job.done) return;
-    finish(job, error);
-    if (active === job) {
-      if (job.child.exitCode != null || job.child.signalCode != null) job.stopped();
-      else if (!job.child.kill("SIGKILL") && job.child.connected) job.child.disconnect();
-    } else {
-      const index = queue.indexOf(job);
-      if (index !== -1) queue.splice(index, 1);
+  function retire(slot) {
+    if(slot.stopping) return;
+    slot.stopping=true;
+    const child=slot.child;
+    if(child.exitCode!=null || child.signalCode!=null) slot.stopped();
+    else if(!child.kill("SIGKILL") && child.connected) child.disconnect();
+  }
+  function cancel(job,error) {
+    if(job.done) return;
+    if(error?.code==="search_timeout") metrics.timeouts++;
+    else metrics.cancelled++;
+    finish(job,error);
+    if(job.slot) retire(job.slot);
+    else {
+      const i=queue.indexOf(job);
+      if(i!==-1) queue.splice(i,1);
     }
   }
 
-  function dispatch() {
-    if (closed || active || !queue.length) return;
-    const job = queue.shift();
-    const remaining = job.deadline - performance.now();
-    if (remaining <= 0) {
-      finish(job, timeout());
-      return dispatch();
-    }
-    try {
-      job.child = startReader(forkProcess);
-    } catch {
-      finish(job, unavailable());
-      return dispatch();
-    }
-    active = job;
-    const child = job.child;
-    let reply;
-    const exited = Promise.withResolvers();
-    job.exited = exited.promise;
-    job.stopped = code => {
-      if (active !== job) return;
-      active = null;
-      if (!job.done) {
-        if (performance.now() >= job.deadline) finish(job, timeout());
-        else if (code !== 0 || !reply) finish(job, unavailable());
-        else if (reply.error) {
-          const { status, code, message } = reply.error;
-          finish(job, new ApiError(status, code, message));
-        } else if (Buffer.isBuffer(reply.body)) finish(job, null, reply.body);
-        else finish(job, unavailable());
-      }
+  function createSlot() {
+    const child=startReader(forkProcess);
+    metrics.forks++;
+    const exited=Promise.withResolvers();
+    const slot={child,exited:exited.promise};
+    pool.add(slot);
+    slot.stopped=()=>{
+      if(!pool.delete(slot)) return;
+      if(slot.job) finish(slot.job,unavailable());
       exited.resolve();
       dispatch();
     };
-    child.once("message", result => { reply = result; });
-    child.on("error", () => cancel(job, unavailable()));
-    // On Windows a disconnected IPC channel can produce exit without close.
-    // A clean exit can precede the last buffered message. Let close drain it.
-    child.once("exit", code => {
-      if (code !== 0 || job.done || reply) job.stopped(code);
+    child.once("exit",slot.stopped);
+    child.once("close",slot.stopped);
+    child.on("error",()=>{
+      if(slot.job) finish(slot.job,unavailable());
+      retire(slot);
     });
-    child.once("close", job.stopped);
-    try {
-      child.send({
-        dbPath, kind: job.kind, input: job.input, now: clock?.().toISOString(),
-        // Only the server may grant access. Never forward the provider config.
-        personalContent: job.kind === "companyIntelligence" && allowPersonalContent?.() === true,
-        expiresAt: Date.now() + Math.ceil(remaining)
-      }, error => { if (error) cancel(job, unavailable()); });
-    } catch {
-      cancel(job, unavailable());
-    }
+    child.on("message",reply=>{
+      const job=slot.job;
+      if(slot.stopping || !job || reply?.id!==job.id) return;
+      slot.job=null;
+      if(performance.now()>=job.deadline) finish(job,timeout());
+      else if(reply.error) {
+        const {status,code,message}=reply.error;
+        finish(job,new ApiError(status,code,message));
+      } else if(Buffer.isBuffer(reply.body)) finish(job,null,reply.body);
+      else finish(job,unavailable());
+      dispatch();
+    });
+    return slot;
   }
 
+  function dispatch() {
+    while(!closed && queue.length) {
+      let slot=[...pool].find(s=>!s.job&&!s.stopping);
+      if(!slot && pool.size>=concurrency) return;
+      const job=queue.shift();
+      const remaining=job.deadline-performance.now();
+      if(remaining<=0) {finish(job,timeout());continue;}
+      try { slot??=createSlot(); }
+      catch {finish(job,unavailable());continue;}
+      metrics.maxWaitMs=Math.max(metrics.maxWaitMs,Math.round(timeoutMs-remaining));
+      slot.job=job;
+      job.slot=slot;
+      try {
+        slot.child.send({
+          id:job.id,dbPath,kind:job.kind,input:job.input,now:clock?.().toISOString(),
+          personalContent:["companyIntelligence","timeline","timelineDetail","topics"].includes(job.kind)
+            && allowPersonalContent?.()===true,
+          expiresAt:Date.now()+Math.ceil(remaining)
+        },error=>{if(error)cancel(job,unavailable());});
+      } catch {cancel(job,unavailable());}
+    }
+  }
   return {
-    async read(kind, input, signal) {
-      if (closed || !dbPath || dbPath === ":memory:") throw unavailable();
+    status:()=>({...metrics,workers:pool.size,active:[...pool].filter(slot=>slot.job).length,waiting:queue.length}),
+    async read(kind,input,signal) {
+      if(closed||!dbPath||dbPath===":memory:") throw unavailable();
       signal?.throwIfAborted();
-      if (active && queue.length >= maxQueued) throw new ApiError(503, "search_busy", "Search queue is full");
-      return new Promise((resolve, reject) => {
-        const job = { kind, input, signal, resolve, reject, deadline: performance.now() + timeoutMs };
-        job.abort = () => cancel(job, signal.reason);
-        signal?.addEventListener("abort", job.abort, { once: true });
-        job.timer = setTimeout(() => cancel(job, timeout()), timeoutMs);
+      if(pool.size>=concurrency && queue.length>=maxQueued && ![...pool].some(s=>!s.job&&!s.stopping)) {
+        metrics.busy++;
+        throw new ApiError(503,"search_busy","Search queue is full");
+      }
+      return new Promise((resolve,reject)=>{
+        const job={id:++sequence,kind,input,signal,resolve,reject,deadline:performance.now()+timeoutMs};
+        job.abort=()=>cancel(job,signal.reason);
+        signal?.addEventListener("abort",job.abort,{once:true});
+        job.timer=setTimeout(()=>cancel(job,timeout()),timeoutMs);
         queue.push(job);
         dispatch();
+        metrics.maxQueued=Math.max(metrics.maxQueued,queue.length);
       });
     },
     async close() {
-      closed = true;
-      for (const job of queue.splice(0)) finish(job, unavailable());
-      if (active) {
-        const current = active;
-        cancel(current, unavailable());
-        await current.exited;
-      }
+      closed=true;
+      for(const job of queue.splice(0)) finish(job,unavailable());
+      await Promise.all([...pool].map(slot=>{
+        if(slot.job) finish(slot.job,unavailable());
+        retire(slot);
+        return slot.exited;
+      }));
     }
   };
 }

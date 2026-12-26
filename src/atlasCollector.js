@@ -1,13 +1,19 @@
+import { buildCatchupWindow, completionState, saveRecovery } from "./atlasRecovery.js";
+import { trackingSlice } from "./entities/tracking.js";
 import { performance } from "node:perf_hooks";
 import { macroNextDue, pendingWatchReleases, wakeMacroSchedules } from "./macro/scheduler.js";
 import { randomUUID } from "node:crypto";
 import { createSourceResult } from "./atlasContracts.js";
 import { boundedJson } from "./core/utils.js";
-import { processSourceResultCooperatively } from "./atlasPipeline.js";
+import { processSourceResultCooperatively, refreshPublisherLinks } from "./atlasPipeline.js";
 import { buildPublisherMatcher, buildTargetIdentityContext, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
+
+export { buildCatchupWindow };
+const recoveryEvidence = Symbol("recoveryEvidence");
 
 export function createCollector({ store, registry, http, config, logger = console, clock = () => new Date(), beforeCollect, afterPersist }) {
   const active = new Set();
+  const reviewedPublishers = new Set();
   const lastResults = new Map();
   const nowIso = () => clock().toISOString();
 
@@ -30,15 +36,17 @@ export function createCollector({ store, registry, http, config, logger = consol
 
     active.add(sourceId);
     const started = performance.now();
+    let responded = false;
     let targetExecution = null;
     let targetRunsFinalized = false;
     try {
       const archive = store.externalRaw?.status();
       if (archive && !archive.available) throw new Error(archive.reason);
       if (typeof beforeCollect === "function") await beforeCollect({ source });
-      const sourceHttp = conditionalHttpForSource(store, http, source.id);
+      const sourceHttp = conditionalHttpForSource(store, http, source.id,
+        () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
-      if (source.id === "cna-finance") sourceContext.matchTitle = buildPublisherMatcher(store);
+      if (source.matchPublisherTitle) sourceContext.matchTitle = buildPublisherMatcher(store, source.id);
       if (source.issuerListing) {
         const { exchange, symbol, companyId } = source.issuerListing;
         if (store.resolveStockNewsIdentity(exchange, symbol).stock?.company_id !== companyId) {
@@ -57,6 +65,14 @@ export function createCollector({ store, registry, http, config, logger = consol
       }
       const persisted = await processSourceResultCooperatively(store, runId, sourceResult, nowIso());
       const derivedWarnings = [];
+      if (sourceContext.matchTitle && !reviewedPublishers.has(source.id)) {
+        try {
+          await refreshPublisherLinks(store, source.id, sourceContext.matchTitle, nowIso());
+          reviewedPublishers.add(source.id);
+        } catch (error) {
+          derivedWarnings.push("publisher_relink_failed:" + String(error.message).slice(0, 240));
+        }
+      }
       if (typeof afterPersist === "function") {
         try {
           const derived = afterPersist({ source, sourceResult, persisted });
@@ -99,6 +115,10 @@ export function createCollector({ store, registry, http, config, logger = consol
         not_modified:
           sourceResult.fetches.length > 0 && sourceResult.fetches.every((fetch) => Number(fetch.http_status) === 304)
       };
+      if (options.schedulerOwner) result[recoveryEvidence] = {
+        responded, completeness_status: persisted.completeness?.status, window_page: sourceResult.window_page,
+        anchor_keys: (sourceResult.documents || []).map(doc => doc.external_id || doc.id).filter(Boolean)
+      };
       store.finishSourceRun(runId, {
         finishedAt,
         status: result.status,
@@ -138,6 +158,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         retry_after_at: error?.retryAfterAt || null,
         http_status: error?.status ?? null
       };
+      if (options.schedulerOwner) result[recoveryEvidence] = { responded };
       store.finishSourceRun(runId, {
         finishedAt,
         status,
@@ -354,7 +375,12 @@ function finalizeTargetRuns(store, outcomes, config, finishedAt, persistenceErro
   }
 }
 
-function conditionalHttpForSource(store, http, sourceId) {
+function conditionalHttpForSource(store, http, sourceId, onResponse, requireBody) {
+  async function request(method, url, options) {
+    const fetch = await http[method](url, requireBody ? options : withConditionalHeaders(url, options));
+    if ((fetch.status >= 200 && fetch.status < 300) || fetch.status === 304) onResponse();
+    return fetch;
+  }
   const withConditionalHeaders = (url, options = {}) => {
     if (options.conditional === false) return options;
     const validator = store.getHttpValidator(sourceId, url, options.conditional === "successful_only");
@@ -370,13 +396,13 @@ function conditionalHttpForSource(store, http, sourceId) {
   };
   return {
     getBytes(url, options = {}) {
-      return http.getBytes(url, withConditionalHeaders(url, options));
+      return request("getBytes",url,options);
     },
     getJson(url, options = {}) {
-      return http.getJson(url, withConditionalHeaders(url, options));
+      return request("getJson",url,options);
     },
     getText(url, options = {}) {
-      return http.getText(url, withConditionalHeaders(url, options));
+      return request("getText",url,options);
     }
   };
 }
@@ -394,8 +420,10 @@ export function startCollectorScheduler({
   let timer = null;
   let stopped = false;
   const activeRuns = new Map();
+  const requested = new Set();
   let lastTickAt = null;
   let lastDueTickAt = null;
+  let archiveWait = null;
   let lastTickResults = [];
   const nowIso = () => clock().toISOString();
 
@@ -425,28 +453,59 @@ export function startCollectorScheduler({
       } catch (error) {
         logger.error?.("[atlas] scheduler tick failed", error);
       } finally {
-        if (!timer) arm(config.collector.pollMs);
+        if (!timer) {
+          let delay=config.collector.pollMs;
+          if(store.db && !researchTimer) {
+            const next=store.db.prepare(`SELECT min(next_at) at FROM ct_due
+              WHERE owner IS NULL AND (SELECT enabled FROM ct_control)=1`).get()?.at;
+            if(next) delay=Math.min(delay,Math.max(5,Date.parse(next)-clock().getTime()));
+          }
+          arm(delay);
+        }
       }
     }, Math.max(0, delayMs));
     timer.unref();
   }
 
+  let researchTimer;
+  function researchStep() {
+    researchTimer = null;
+    if (stopped || !store.db) return;
+    try {
+      if (trackingSlice(store,owner,nowIso())) {
+        researchTimer=setTimeout(researchStep,5);
+        researchTimer.unref();
+      }
+    } catch (error) { logger.error?.("[atlas] tracking slice interrupted",error); }
+  }
   function tick() {
     if (stopped) return;
     const tickAt = nowIso();
     lastTickAt = tickAt;
+    // Do not claim leases or synthesize failures while the archive is
+    // recovering its WAL. Keep the original due windows until it is ready.
+    const archive = store.externalRaw?.status();
+    if (archive && !archive.available) {
+      archiveWait = { since: archiveWait?.since ?? tickAt, reason: archive.reason };
+      return;
+    }
+    archiveWait = null;
     store.recoverExpiredSchedules(tickAt, owner, [...activeRuns.keys()]);
     wakeMacroSchedules(store, registry, tickAt);
+    if (!researchTimer) researchStep();
     const due = store.listDueSchedules(tickAt, registry.enabled.length)
       .filter(schedule => !activeRuns.has(schedule.source_id));
-    // Retain next_due_at order within each class. Reconsider the whole due set
+    // Honor explicit single-source requests within each class. Automatic
+    // recovery remains ordered by the oldest due time. Reconsider the whole due set
     // when any slot becomes free, including while other fetches are waiting.
     due.sort((a, b) => Number(Boolean(registry.get(b.source_id)?.macroGroup))
-      - Number(Boolean(registry.get(a.source_id)?.macroGroup)));
+      - Number(Boolean(registry.get(a.source_id)?.macroGroup))
+      || Number(requested.has(b.source_id))-Number(requested.has(a.source_id)));
     if (due.length > 0) lastDueTickAt = tickAt;
     for (const schedule of due) {
       if (activeRuns.size >= config.collector.concurrency) break;
       const id = schedule.source_id;
+      requested.delete(id);
       const run = runScheduledSource(schedule, nowIso()).then(result => {
         lastTickResults = [...lastTickResults.filter(item => item.source_id !== id), result];
         arm(0);
@@ -464,12 +523,14 @@ export function startCollectorScheduler({
     const claimed = store.claimSchedule(source.id, owner, tickAt, leaseExpiresAt);
     if (!claimed) return { source_id: source.id, status: "not_claimed" };
 
-    const catchup = buildCatchupWindow(source, claimed, tickAt, config.collector.maxCatchupMs);
+    const previous = store.db?.prepare("SELECT * FROM source_recovery WHERE source_id=?").get(source.id);
+    const catchup = buildCatchupWindow(source, claimed, tickAt, config.collector.maxCatchupMs, previous);
     let result;
     try {
       result = await collector.runSource(source.id, {
         triggerKind: catchup.gapStatus === "none" ? "scheduler" : "catchup",
         schedulerOwner: owner,
+        retryPartial: claimed.last_outcome === "partial",
         scheduledForAt: claimed.next_due_at,
         catchupMode: source.catchupMode,
         catchupFrom: catchup.from,
@@ -500,11 +561,32 @@ export function startCollectorScheduler({
         FROM source_targets WHERE source_id=? AND enabled=1`).get(source.id).at;
       if (next && next < outcome.nextDueAt) outcome.nextDueAt = next;
     }
+    if (["skipped","not_claimed"].includes(result.status)) {
+      outcome.gapStatus = claimed.last_gap_status;
+      outcome.catchupFrom = claimed.last_catchup_from;
+      outcome.catchupTo = claimed.last_catchup_to;
+      store.completeSchedule(source.id, owner, outcome);
+      return { ...result, next_due_at: outcome.nextDueAt, gap_status: previous?.gap_status || outcome.gapStatus };
+    }
+    const state = completionState(previous, catchup, { ...result, ...result[recoveryEvidence] }, finishedAt);
+    delete result[recoveryEvidence];
+    // Legacy CHECK supports bounded and recoverable_partial, not unknown.
+    outcome.gapStatus = state.gap_status === "unknown" ? "bounded" :
+      state.gap_status === "recovering" ? "recoverable_partial" : "none";
+    if (state.gap_status === "recovering" && !outcome.backoffUntil &&
+        !state.refresh_due && (!catchup.refresh || source.id === "gdelt-doc") && ["partial","success"].includes(result.status)) {
+      const delay = Math.max(15000,config.collector.pollMs);
+      outcome.nextDueAt = new Date(Math.min(Date.parse(outcome.nextDueAt), Date.parse(finishedAt)+delay)).toISOString();
+    }
     if (result.retry_after_at && result.retry_after_at > outcome.nextDueAt) {
       outcome.nextDueAt = outcome.backoffUntil = result.retry_after_at;
     }
-    store.completeSchedule(source.id, owner, outcome);
-    return { ...result, next_due_at: outcome.nextDueAt, gap_status: catchup.gapStatus };
+    if (store.db) {
+      store.transaction(() => {
+        if (store.completeSchedule(source.id, owner, outcome)) saveRecovery(store.db, source.id, state);
+      });
+    } else store.completeSchedule(source.id, owner, outcome);
+    return { ...result, next_due_at: outcome.nextDueAt, gap_status: state.gap_status };
   }
 
   arm(config.collector.collectOnStart ? 250 : config.collector.pollMs);
@@ -517,6 +599,7 @@ export function startCollectorScheduler({
         enabled: true,
         owner,
         last_tick_at: lastTickAt,
+        archive_wait: archiveWait,
         last_due_tick_at: lastDueTickAt,
         last_tick_results: lastTickResults,
         schedules: store.listScheduleStates()
@@ -525,45 +608,17 @@ export function startCollectorScheduler({
     requestRun(sourceIds = registry.enabled.map((source) => source.id)) {
       const ids = [...new Set(sourceIds)].filter((sourceId) => registry.get(sourceId)?.enabled);
       const queued = store.markSchedulesDue(ids, nowIso());
+      if (queued > 0 && ids.length===1 && !activeRuns.has(ids[0])) requested.add(ids[0]);
       if (queued > 0) arm(0);
       return { queued_sources: queued, source_ids: ids };
     },
     async stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      clearTimeout(researchTimer);
       await Promise.allSettled(activeRuns.values());
       store.releaseScheduleLeases(owner, nowIso());
     }
-  };
-}
-
-export function buildCatchupWindow(source, schedule, now, maxCatchupMs) {
-  const nowMs = Date.parse(now);
-  const lastSuccessMs = Date.parse(schedule.last_success_at || "");
-  const cadenceMs = Math.max(60_000, Number(source.cadenceMs || schedule.cadence_ms || 0));
-  const overdue = Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs > cadenceMs * 2;
-  const lowerBoundMs = nowMs - maxCatchupMs;
-  const mode = source.catchupMode || "latest_only";
-
-  if (mode === "window") {
-    const requestedFromMs = Number.isFinite(lastSuccessMs) ? lastSuccessMs : lowerBoundMs;
-    const fromMs = Math.max(requestedFromMs, lowerBoundMs);
-    return {
-      mode,
-      from: new Date(fromMs).toISOString(),
-      to: now,
-      gapStatus: requestedFromMs < lowerBoundMs ? "recoverable_partial" : overdue ? "bounded" : "none",
-      missedIntervals: Number.isFinite(lastSuccessMs) ? Math.max(0, Math.floor((nowMs - lastSuccessMs) / cadenceMs) - 1) : 0
-    };
-  }
-
-  const gapStatus = overdue ? (mode === "provider_history" ? "bounded" : "unrecoverable") : "none";
-  return {
-    mode,
-    from: Number.isFinite(lastSuccessMs) && gapStatus !== "none" ? new Date(Math.max(lastSuccessMs, lowerBoundMs)).toISOString() : null,
-    to: gapStatus !== "none" ? now : null,
-    gapStatus,
-    missedIntervals: Number.isFinite(lastSuccessMs) ? Math.max(0, Math.floor((nowMs - lastSuccessMs) / cadenceMs) - 1) : 0
   };
 }
 

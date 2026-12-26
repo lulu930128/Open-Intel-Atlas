@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>即時新聞｜ATLAS</title>
+  <link rel="stylesheet" href="/newsroom.css">
+  <link rel="stylesheet" href="/wideNewsroom.css">
+  <link rel="stylesheet" href="/wire.css">
+  <script type="module" src="/wire.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#reports">跳到新聞</a>
+  <header class="site-header"><div class="page-shell masthead">
+    <a class="wordmark" href="/" aria-label="ATLAS 首頁"><span class="wordmark__atlas">ATLAS<span class="wordmark__dot">.</span></span></a>
+    <p class="masthead__statement">即時新聞<span>依刊登時間排序，時間皆為台北時間。</span></p>
+  </div></header>
+  <nav class="desk-nav atlas-navigation" aria-label="主要導覽"><div class="page-shell desk-nav__inner">
+    <a href="/">首頁</a><a href="/wire.html" aria-current="page">即時新聞</a>
+    <a href="/domain.html?domain=politics">政治</a><a href="/domain.html?domain=technology">科技</a>
+    <a href="/domain.html?domain=finance">金融</a><a href="/domain.html?domain=hazards">災害</a>
+    <a href="/stocks.html">股票</a><a href="/macro.html">經濟</a><a class="nav-utility" href="/atlas.html">地圖</a>
+  </div></nav>
+  <main class="page-shell wire">
+    <div class="wire-head"><h1>即時新聞</h1>
+      <form role="search">
+        <input id="keyword" type="search" maxlength="60" aria-label="搜尋新聞" placeholder="搜尋公司、議題或地點">
+        <button type="submit">搜尋</button><button type="button" id="follow">追蹤關鍵字</button>
+      </form>
+    </div>
+    <div id="following" hidden aria-label="本機追蹤清單"></div>
+    <div id="sections" role="group" aria-label="選擇新聞版面">
+      <button value="all" aria-pressed="true">全部</button><button value="finance">財經</button>
+      <button value="technology">科技</button><button value="politics">國際與政治</button>
+      <button value="life">社會生活</button><button value="culture">文體娛樂</button><button value="latest">綜合快訊</button>
+    </div>
+    <div class="wire-meta"><span id="status" role="status"></span><button id="refresh">重新整理</button></div>
+    <section id="reports" aria-label="新聞列表" tabindex="-1"></section>
+    <button id="more" hidden>載入較早新聞</button>
+  </main>
+</body>
+</html>

@@ -320,3 +320,32 @@ test("建立失敗或子程序意外退出時回報 503，沒有同步回退或�
   }
   assert.equal((await get("search?q=基礎")).status, 200);
 });
+
+test("pooled REST and MCP keep independent cancellation, deadlines and snapshots", async t => {
+  const children=[];
+  const {runtime,get,mcp}=await fixture(t,{concurrency:3,maxQueued:12,forkProcess(...args){
+    const child=fork(...args);
+    children.push(child);
+    return child;
+  }});
+  const burst=await Promise.all(Array.from({length:12},(_,i)=>i%2
+    ? get("timeline?limit=4").then(r=>r.status)
+    : mcp("atlas.search",{q:"基礎",limit:4}).then(r=>r.isError?500:200)));
+  assert.deepEqual(burst,Array(12).fill(200));
+  assert.equal(children.length,3);
+  const reader=runtime.searchReader;
+  assert.equal(reader.status().busy,0);
+  installSlowView(runtime);
+  const controller=new AbortController();
+  const slow=reader.read("entities",{q:"基礎"},controller.signal);
+  const other=await get("documents?q=基礎");
+  assert.equal(other.status,200);
+  const cancelled=assert.rejects(slow,{name:"AbortError"});
+  controller.abort();
+  await cancelled;
+  runtime.store.db.exec("DROP VIEW entities; ALTER TABLE fixture_entities RENAME TO entities");
+  assert.equal((await get("search?q=基礎")).status,200);
+  assert.equal(reader.status().cancelled,1);
+  assert.ok(children.length<=4);
+  assert.equal(reader.status().waiting,0);
+});

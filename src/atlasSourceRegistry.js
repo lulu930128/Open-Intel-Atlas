@@ -3,6 +3,8 @@ import { taiwanIssuerNews, usIssuerNews } from "./sources/finance/usIssuerNews.j
 import { stockSources } from "./sources/finance/usStockTargets.js";
 import { marketFeeds } from "./sources/finance/marketFeeds.js";
 import { newsroomFeeds } from "./sources/news/publisherFeeds.js";
+import { pressIndexes } from "./sources/news/pressIndexes.js";
+import { nasdaqHalts } from "./sources/finance/nasdaqHalts.js";
 import { macroSources } from "./macro/sources/usBls.js";
 import { beaSources } from "./macro/sources/usBea.js";
 import { expandedMacroSources } from "./macro/sources/expandedSources.js";
@@ -17,9 +19,11 @@ import { taiwanCompanySources } from "./sources/finance/taiwanCompanies.js";
 import { taiwanCompanyNewsSources } from "./sources/finance/taiwanCompanyNews.js";
 import { normalizeCoverage } from "./sources/definition.js";
 
+import { expandedSources } from "./sources/expanded/index.js";
+
 export { publicSourceDefinition } from "./sources/definition.js";
 
-const DEFINITIONS = [...politicsSources, ...technologySources, ...financeSources, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars, ...newsroomFeeds];
+const DEFINITIONS = [...expandedSources, ...politicsSources, ...technologySources, ...financeSources, nasdaqHalts, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars, ...newsroomFeeds, ...pressIndexes];
 const CATCHUP_MODES = new Set(["latest_only", "window", "provider_history"]);
 
 export function buildSourceRegistry(config) {
@@ -28,7 +32,8 @@ export function buildSourceRegistry(config) {
     if (ids.has(definition.id)) {
       throw new Error(`Duplicate source id: ${definition.id}`);
     }
-    if (!Array.isArray(definition.domains) || definition.domains.length === 0 || definition.domains.some((domain) => !isDomain(domain))) {
+    const generalNews = definition.documentType === "news" && ["life", "culture", "latest"].includes(definition.newsSection);
+    if (!Array.isArray(definition.domains) || (!generalNews && definition.domains.length === 0) || definition.domains.some((domain) => !isDomain(domain))) {
       throw new Error(`Invalid domains for source: ${definition.id}`);
     }
     const catchupMode = definition.catchupMode || "latest_only";

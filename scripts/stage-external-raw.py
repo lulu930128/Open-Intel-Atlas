@@ -1,4 +1,4 @@
-"""Stage a dual SQLite pair from a checkpointed offline schema-13 snapshot.
+"""Stage a dual SQLite pair from a checkpointed offline schema-13/14/15/16 snapshot.
 
 Outputs stay in a private work directory. Reuse it only with the same immutable
 snapshot and final paths. Copy and verify the staged files before publication.
@@ -55,7 +55,7 @@ def stage(source, work, main_path, archive_path):
     archive_id = identity["archive_id"]
     raw_path = work / "raw_payloads.sqlite"
     with closing(sqlite3.connect(source.as_uri() + "?immutable=1", uri=True)) as old, closing(sqlite3.connect(raw_path)) as raw:
-        assert old.execute("SELECT max(version) FROM schema_migrations").fetchone() == (13,)
+        assert old.execute("SELECT max(version) FROM schema_migrations").fetchone() in ((13,), (14,), (15,), (16,))
         assert not old.execute("SELECT 1 FROM raw_fetch_records WHERE payload_text IS NOT NULL LIMIT 1").fetchone(), "undrained inline payloads"
         check(old)
         original_counts = counts(old)

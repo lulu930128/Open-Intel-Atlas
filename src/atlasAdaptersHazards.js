@@ -1,5 +1,6 @@
-import { asArray, cleanText, safeNumber, toIsoTimestamp } from "./core/utils.js";
-import { sourceFetchResult } from "./atlasContracts.js";
+import { windowResult } from "./atlasRecovery.js";
+import { asArray, canonicalizeUrl, cleanText, contentHash, safeNumber, toIsoTimestamp } from "./core/utils.js";
+import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems, readTag, walkObjects } from "./atlasParsers.js";
 import { createIntelDocument, dedupeDocuments } from "./documents/normalize.js";
 
@@ -462,11 +463,14 @@ async function fetchUsgs({ source, http, catchup, now }) {
   const url = catchup?.from && catchup?.to
     ? usgsCatchupUrl(catchup.from, catchup.to)
     : "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson";
+  const offset = catchup?.page || 1;
+  if (offset > 1) url.searchParams.set("offset", String(offset));
   const fetch = await http.getJson(url, {
     timeoutMs: source.timeoutMs
   });
   const fetchedAt = now();
-  const documents = (Array.isArray(fetch.data?.features) ? fetch.data.features : []).slice(0, 100).map((feature) => {
+  if (!Array.isArray(fetch.data?.features)) throw new Error("Invalid USGS window structure");
+  const documents = fetch.data.features.map((feature) => {
     const properties = feature.properties || {};
     const coordinates = Array.isArray(feature.geometry?.coordinates) ? feature.geometry.coordinates : [];
     const magnitude = safeNumber(properties.mag);
@@ -509,7 +513,12 @@ async function fetchUsgs({ source, http, catchup, now }) {
       fetchedAt
     );
   });
-  return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const result = sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  return windowResult(result, catchup, {
+    next: documents.length === 200 ? offset + 200 : null,
+    invalid: documents.length > 200 || result.documents.length !== documents.length ||
+      fetch.data.features.some(item => !item.id && !item.properties?.code)
+  });
 }
 
 function usgsCatchupUrl(from, to) {
@@ -561,47 +570,103 @@ async function fetchEonet({ source, http, now }) {
   return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
 }
 
+// Only scalar display fields belong in document text. Keep provider objects
+// intact in raw_metadata and the original response behind the raw fetch.
+function gdacsText(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  return text && !/^\[object Object\]$/i.test(text) ? text : null;
+}
+
+function gdacsCountries(item, affected) {
+  const primary = gdacsText(item.iso3)?.toUpperCase();
+  const tags = new Set();
+  const matches = new Set();
+  if (/^[A-Z]{3}$/.test(primary)) tags.add(primary);
+  for (const country of affected) {
+    const name = gdacsText(country?.countryname) || gdacsText(country);
+    const iso3 = gdacsText(country?.iso3)?.toUpperCase();
+    const iso2 = gdacsText(country?.iso2)?.toUpperCase();
+    if (/^[A-Z]{3}$/.test(iso3)) {
+      tags.add(iso3);
+      if (iso3 === primary && /^[A-Z]{2}$/.test(iso2)) matches.add(iso2);
+    }
+    if (name) tags.add(name);
+  }
+  // Affected countries are not ordered by the location of the centroid.
+  const countryCode = iso3ToIso2(primary) || (matches.size === 1 ? [...matches][0] : null);
+  return { tags, countryCode };
+}
+
+function gdacsLocation(item, geometry, countryCode) {
+  const label = gdacsText(item.country) || gdacsText(item.countryonland) ||
+    gdacsText(item.polygonlabel) || gdacsText(item.name);
+  const coordinates = geometry?.coordinates;
+  if ((!geometry?.type || geometry.type === "Point") && Array.isArray(coordinates)) {
+    const [longitude, latitude] = coordinates.slice(0, 2).map(value =>
+      (typeof value === "number" || gdacsText(value)) ? Number(value) : NaN);
+    if (Math.abs(longitude) <= 180 && Math.abs(latitude) <= 90) {
+      return { label, countryCode, longitude, latitude, precision: "gdacs-centroid", confidence: 0.9 };
+    }
+  }
+  return { label, countryCode, precision: "country", confidence: 0.8 };
+}
+
 async function fetchGdacs({ source, http, now }) {
   const startedAt = now();
   const fetch = await http.getJson("https://www.gdacs.org/gdacsapi/api/Events/geteventlist/EVENTS4APP", {
-    timeoutMs: source.timeoutMs
+    timeoutMs: source.timeoutMs, conditional: "successful_only"
   });
   const fetchedAt = now();
-  const documents = (Array.isArray(fetch.data?.features) ? fetch.data.features : []).slice(0, 100).map((feature) => {
-    const item = feature.properties || {};
-    const coordinates = Array.isArray(feature.geometry?.coordinates) ? feature.geometry.coordinates : [];
-    const eventId = `${item.eventtype || "event"}:${item.eventid || ""}`;
+  if (fetch.status === 304) return createSourceResult({
+    source, fetches: fetch, startedAt, finishedAt: fetchedAt,
+    counts: { upstream_item_count: null }, completeness: { status: "unknown" }
+  });
+  if (!Array.isArray(fetch.data?.features)) throw new Error("Invalid GDACS feature collection");
+  const rows = fetch.data.features.map((feature) => {
+    const item = feature?.properties || {};
+    const type = gdacsText(item.eventtype);
+    const id = Number.isSafeInteger(item.eventid) ? String(item.eventid) : gdacsText(item.eventid);
+    if (!type || !id) return null;
+    const eventId = `${type}:${id}`;
     const affected = Array.isArray(item.affectedcountries) ? item.affectedcountries : [];
-    return createIntelDocument(
+    const { tags, countryCode } = gdacsCountries(item, affected);
+    const origin = gdacsText(item.source);
+    const level = gdacsText(item.alertlevel);
+    const candidate = gdacsType(type);
+    // Preserve the code and the known hazard name, never the fallback as a provider tag.
+    const hazard = candidate === "hazards.storm" ? null : candidate.slice("hazards.".length);
+    const labels = [...new Set(["gdacs", type, hazard, level, ...tags].filter(Boolean))];
+    const location = gdacsLocation(item, feature.geometry, countryCode);
+    const title = gdacsText(item.name) || gdacsText(item.eventname) || gdacsText(item.description);
+    const summary = cleanText(gdacsText(item.htmldescription) || gdacsText(item.description) ||
+      gdacsText(item.severitydata?.severitytext), 1200);
+    const url = [item.url?.report, item.url?.details].map(value => canonicalizeUrl(gdacsText(value)))
+      .find(value => value && value !== source.homepage);
+    const document = createIntelDocument(
       source,
       {
         externalId: eventId,
-        canonicalUrl: item.url?.report || item.url?.details || source.homepage,
-        title: item.name || item.eventname || item.description,
-        summary: cleanText(item.htmldescription || item.description || item.severitydata?.severitytext, 1200),
-        publishedAt: item.fromdate,
-        observedAt: item.datemodified || item.todate || item.fromdate,
+        canonicalUrl: url,
+        title,
+        summary,
+        publishedAt: gdacsText(item.fromdate),
+        observedAt: gdacsText(item.datemodified) || gdacsText(item.todate) || gdacsText(item.fromdate),
         fetchedAt,
-        publisher: item.source || "GDACS",
-        publisherKey: item.source ? `gdacs-origin:${String(item.source).toLowerCase()}` : "gdacs",
+        publisher: origin || "GDACS",
+        publisherKey: origin ? `gdacs-origin:${origin.toLowerCase()}` : "gdacs",
         language: "en",
         domains: [{ domain: "hazards", confidence: 1 }],
-        eventTypeCandidate: gdacsType(item.eventtype),
+        eventTypeCandidate: candidate,
         eventKey: `gdacs:${eventId}`,
-        rawSeverity: gdacsSeverity(item.alertlevel),
-        tags: ["gdacs", item.eventtype, item.alertlevel, item.iso3, ...affected],
-        location:
-          coordinates.length >= 2 && Number.isFinite(Number(coordinates[0])) && Number.isFinite(Number(coordinates[1]))
-            ? {
-                label: item.country || item.countryonland || item.polygonlabel || item.name,
-                countryCode: iso3ToIso2(item.iso3),
-                longitude: Number(coordinates[0]),
-                latitude: Number(coordinates[1]),
-                precision: "gdacs-centroid",
-                confidence: 0.9
-              }
-            : { label: item.country || item.name, countryCode: iso3ToIso2(item.iso3), precision: "country", confidence: 0.8 },
+        rawSeverity: gdacsSeverity(level),
+        tags: labels,
+        location,
         rawMetadata: {
+          // A new episode replaces the previous set of country and alert tags.
+          revision_hash: contentHash(JSON.stringify([title, summary, labels, location, origin,
+            item.episodeid, item.alertscore, item.severitydata])),
+          episode_id: item.episodeid ?? null,
           event_eligible: true,
           event_type: item.eventtype,
           alert_level: item.alertlevel,
@@ -613,8 +678,30 @@ async function fetchGdacs({ source, http, now }) {
       },
       fetchedAt
     );
+    // Distinct fires can have identical names and descriptions. Neither the
+    // shared homepage nor a body hash identifies an event without a report.
+    if (document && !document.canonical_url) document.dedupe_key = document.raw_metadata.event_key;
+    return document;
   });
-  return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const documents = dedupeDocuments(rows);
+  // Only an exact repeat is a safe skip. A URL collision across distinct
+  // event IDs or a second version of the same event leaves a coverage gap.
+  const retained = new Set(documents);
+  const originals = new Map();
+  let invalid = 0, conflicts = 0;
+  rows.forEach((row, index) => {
+    const feature = fetch.data.features[index];
+    if (!row) invalid++;
+    else if (retained.has(row)) originals.set(row.id, feature);
+    else if (JSON.stringify(originals.get(row.id)) !== JSON.stringify(feature)) conflicts++;
+  });
+  const failed = invalid + conflicts;
+  return createSourceResult({
+    source, fetches: fetch, documents, startedAt, finishedAt: fetchedAt,
+    counts: { upstream_item_count: rows.length, failed_count: failed,
+      intentionally_skipped_count: rows.length - failed - documents.length },
+    warnings: [invalid && "invalid_gdacs_identity_or_title", conflicts && "gdacs_identity_conflict"].filter(Boolean)
+  });
 }
 
 async function fetchReliefWeb({ source, http, config, now }) {
@@ -809,9 +896,12 @@ function hazardTypeFromText(value) {
 
 function ncdrHazardType(value) {
   const text = String(value || "").toLowerCase();
+  // Exclude only meteorological phrases, not an independent warning in the same CAP.
+  const warning = text.replace(/輻射\s*(?:冷卻|降溫)|(?:太陽|日照|短波|長波|紫外線)\s*輻射/g, " ");
+  if (/核子事故|輻射\s*(?:外洩|洩漏|泄漏)/.test(warning)) return "hazards.radiological";
   if (/停電|停水|道路封閉|水庫放流|交通|鐵路|公路/.test(text)) return "hazards.infrastructure";
   if (/疏散|避難/.test(text)) return "hazards.evacuation";
-  if (/輻射|核子事故/.test(text)) return "hazards.radiological";
+  if (/輻射/.test(warning)) return "hazards.radiological";
   if (/火災|火警/.test(text)) return "hazards.fire";
   if (/雷雨|雷擊/.test(text)) return "hazards.storm";
   const inferred = hazardTypeFromText(text);

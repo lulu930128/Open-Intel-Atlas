@@ -96,7 +96,7 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
   const health = await healthResponse.json();
   assert.equal(health.version, "1.4.0");
   assert.equal(health.contract_version, "1.2");
-  assert.equal(health.storage.schema_version, 13);
+  assert.equal(health.storage.schema_version, 16);
   assert.equal(health.api_reads_since_start.slow_threshold_ms, 500);
   assert.equal(health.storage.events, 1);
   assert.equal(health.coverage.status, "full");
@@ -266,14 +266,24 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
     "atlas.company.list",
     "atlas.company.disclosures",
     "atlas.company.intelligence",
+    "atlas.company.tracking",
+    "atlas.company.tracking.detail",
+    "atlas.company.tracking.changes",
     "atlas.company.get",
     "atlas.company.events",
     "atlas.company.evidence",
     "atlas.company.relations",
     "atlas.company.news",
-    "atlas.company.snapshot"
+    "atlas.company.snapshot", "atlas_topics", "atlas_timeline", "atlas_timeline_detail"
   ]);
   assert.ok(tools.result.tools.every((tool) => tool.annotations.readOnlyHint === true));
+  const sources = await (await fetch(baseUrl+"/api/v1/sources")).json();
+  const statusResponse = await modernMcpRequest(baseUrl, "tools/call",
+    {name:"atlas.sources.status",arguments:{}}, "atlas.sources.status");
+  const statusRows = (await readMcpJson(statusResponse)).result.structuredContent.data;
+  assert.ok(statusRows.length && statusRows.every(row=>Object.hasOwn(row,"recovery")));
+  const bySource = rows => rows.map(row=>[row.id,row.recovery]);
+  assert.deepEqual(bySource(statusRows),bySource(sources.data));
   const latestTool = tools.result.tools.find((tool) => tool.name === "atlas.latest");
   const briefTool = tools.result.tools.find((tool) => tool.name === "atlas.brief");
   assert.ok(latestTool.inputSchema.properties.country, "atlas.latest must disclose the country filter");

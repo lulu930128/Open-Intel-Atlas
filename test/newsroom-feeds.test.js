@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createCollector } from "../src/atlasCollector.js";
+import { createAtlasRuntime } from "../src/atlasServer.js";
+import { join } from "node:path";
+import { verificationRoot } from "../scripts/lib/verification-output.mjs";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { loadConfig } from "../src/config.js";
@@ -13,6 +16,32 @@ const URL_CNA = "https://www.cna.com.tw/news/aopl/202612190001.aspx";
 const LEAD = "（中央社台北19日電）晶片業者公布新款處理器，預計下季上市。";
 const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" });
 const registry = buildSourceRegistry(config);
+
+test("public news stream supports unclassified stories, pagination, keyword and enabled channel filtering without collection", async t => {
+  const options = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial",
+    ATLAS_DB_PATH: join(verificationRoot(), "stream.sqlite"), SOURCE_CNA_LOCAL_ENABLED: "false" });
+  options.port = 0;
+  let calls = 0;
+  const runtime = createAtlasRuntime({config: options, clock: () => new Date(NOW), http: { async getText(url) {
+    calls++;
+    const data = wrap(rss(URL_CNA, { title:"新書分享會", description: LEAD }) +
+      rss(URL_CNA.replace("0001", "0002"), { title:"週末音樂會" }));
+    return { url, status:200, data, rawPayload:data };
+  } }});
+  t.after(() => runtime.close());
+  const base = "http://127.0.0.1:" + (await runtime.listen()).port + "/api/v1/documents?";
+  assert.equal((await runtime.collector.runSource("cna-culture")).status, "success");
+  const read = async params => (await fetch(base + params)).json();
+  const first = await read("stream=all&limit=1");
+  const second = await read("stream=culture&limit=1&cursor=" + encodeURIComponent(first.pagination.next_cursor));
+  assert.notEqual(first.data[0].id, second.data[0].id);
+  assert.equal((await read("stream=culture&q=週末")).data.length, 1);
+  assert.deepEqual((await read("stream=culture&q=週末")).data[0].domains, []);
+  assert.equal((await read("stream=life")).data.length, 0);
+  assert.equal((await fetch(base + "stream=invalid")).status, 400);
+  assert.equal(calls, 1);
+  assert.equal(runtime.store.db.prepare("SELECT COUNT(*) n FROM events").get().n, 0);
+});
 
 function rss(link, { title = "晶片業者公布新款處理器", date = DAY, description = "", extra = "" } = {}) {
   return "<item><title>" + title + "</title><link>" + link + "</link><pubDate>" + date +
@@ -44,26 +73,27 @@ async function project(id, ...rows) {
   } });
 }
 
-test("新增九條來源共用既有個人用途與逐來源開關，不以媒體國別充當事件地點", () => {
+test("新聞來源共用既有個人用途與逐來源開關，不以媒體國別充當事件地點", () => {
   const blocked = buildSourceRegistry(loadConfig({ SOURCE_CNA_WORLD_ENABLED: "true" }));
   for (const entry of newsroomFeeds) {
     assert.equal(blocked.get(entry.id).enabled, false);
     const source = registry.get(entry.id);
-    assert.equal(source.enabled, true);
+    assert.equal(source.enabled, entry.id !== "sk-hynix-newsroom");
     assert.equal(source.catchupMode, "latest_only");
     assert.equal(source.coverage.guarantee, "best_effort");
     if (source.authorityClass !== "official") assert.deepEqual(source.countries, []);
   }
-  assert.equal(newsroomFeeds.filter(entry => entry.domains[0] === "technology").length, 6);
-  assert.equal(newsroomFeeds.filter(entry => entry.domains[0] === "politics").length, 3);
+  for (const section of ["technology", "finance", "politics", "life", "culture", "latest"]) {
+    assert.ok(newsroomFeeds.some(entry => entry.newsSection === section));
+  }
   const off = buildSourceRegistry(loadConfig({
     ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial", SOURCE_ITHOME_TECHNOLOGY_ENABLED: "false"
   }));
   assert.equal(off.get("ithome-technology").enabled, false);
 });
 
-test("中央社三條 feed 共用出版者、保留帶訊頭的完整前言，財經語意維持原標題", async () => {
-  for (const id of ["cna-technology", "cna-world", "cna-finance"]) {
+test("中央社各 feed 共用出版者、保留帶訊頭的完整前言，財經語意維持原標題", async () => {
+  for (const id of ["cna-technology", "cna-world", "cna-finance", "cna-politics", "cna-mainland"]) {
     const { documents: [document] } = await project(id, rss(URL_CNA, { description: LEAD }));
     const { rights } = document.raw_metadata;
     assert.equal(document.publisher_key, "cna.com.tw");

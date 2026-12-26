@@ -20,11 +20,13 @@ export function bindExternalRaw(db, mainPath, readOnly) {
     url.searchParams.set("mode", readOnly ? "ro" : "rw");
     const candidate = new DatabaseSync(url.href, { readOnly });
     try {
+      // Identity is the first SQLite read and can itself encounter WAL recovery.
+      candidate.exec("PRAGMA busy_timeout=5000");
       if (candidate.prepare("SELECT archive_id FROM raw_archive_identity WHERE singleton=1").get()?.archive_id !== binding.archive_id)
         throw new Error("RAW_ARCHIVE_IDENTITY_MISMATCH");
       lookup = candidate.prepare("SELECT CAST(payload_text AS BLOB) AS bytes FROM raw_payloads WHERE digest=?");
       if (!readOnly) {
-        candidate.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL");
+        candidate.exec("PRAGMA synchronous=FULL");
         insert = candidate.prepare("INSERT INTO raw_payloads(digest,payload_text) VALUES(?,CAST(coalesce(?,X'') AS TEXT))");
       }
       archive = candidate;

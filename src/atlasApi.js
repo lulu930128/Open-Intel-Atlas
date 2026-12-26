@@ -23,6 +23,38 @@ export async function handleV1Api(request, response, requestUrl, context) {
   const { pathname } = requestUrl;
   if (!pathname.startsWith("/api/v1")) return false;
 
+  const watch = /^\/api\/v1\/watches(?:\/([a-f0-9-]{36}))?$/.exec(pathname);
+  const detail = /^\/api\/v1\/timeline\/([^/]+)$/.exec(pathname);
+  if (watch || requestUrl.searchParams.has("watchId")) {
+    if (!isLoopbackRequest(request) || request.headers.origin || request.headers["x-atlas-personal"] !== "1"
+        || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host || "")) {
+      throw new ApiError(403,"personal_only","Private server access required");
+    }
+  }
+  if (watch) {
+    const method = request.method, id = watch[1];
+    if (!id && method === "GET") return sendJson(response,context.capabilities.watches());
+    if (id ? !["PUT","DELETE"].includes(method) : method !== "POST") throw new ApiError(405,"method_not_allowed","Invalid watch method");
+    let body;
+    if (method !== "DELETE") {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of request) {
+        if ((size += chunk.length) > 16384) throw new ApiError(413,"too_large","Watch is too large");
+        chunks.push(chunk);
+      }
+      try { body = JSON.parse(Buffer.concat(chunks).toString()); }
+      catch { throw new ApiError(400,"invalid_json","Expected JSON"); }
+    }
+    return sendJson(response,await context.capabilities.saveWatch({method,id,body}));
+  }
+  if (request.method === "GET" && (pathname === "/api/v1/topics" || pathname === "/api/v1/timeline" || detail)) {
+    const input = Object.fromEntries(requestUrl.searchParams);
+    if (Object.keys(input).length !== requestUrl.searchParams.size) throw new ApiError(400,"duplicate_filter","Repeated filter");
+    if (detail) return sendCollection(response,context,"timelineDetail",{documentId:decodePathId(detail[1])});
+    return sendCollection(response,context,pathname.slice(8),input);
+  }
+
   if (request.method === "GET" && pathname.startsWith("/api/v1/macro/")) {
     const routes = { calendar: "macroCalendar", releases: "macroReleases", indicators: "macroIndicators", observations: "macroObservations" };
     const tail = pathname.slice("/api/v1/macro/".length);
@@ -40,7 +72,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
       storage: publicStats(stats),
       event_loop_since_start: context.loopDelay(),
       ...(["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.socket?.remoteAddress) && context.readTimings
-        ? { api_reads_since_start: context.readTimings.read() } : {}),
+        ? { api_reads_since_start: context.readTimings.read(), search_readers:context.searchReader?.status?.() } : {}),
       collector: context.collector.status(),
       scheduler: context.scheduler.status()
     }, context);
@@ -80,6 +112,14 @@ export async function handleV1Api(request, response, requestUrl, context) {
 
   if (request.method === "GET" && pathname === "/api/v1/documents") {
     const filters = listFilters(requestUrl.searchParams, { document: true });
+    const stream = enumValue(requestUrl.searchParams.get("stream"),
+      new Set(["all", "finance", "technology", "politics", "life", "culture", "latest"]), "stream");
+    if (stream) {
+      filters.streamSources = context.registry.enabled.filter(source => source.documentType === "news"
+        && (source.newsSection || ["publisher", "issuer_newsroom"].includes(source.sourceClass))
+        && (stream === "all" || (source.newsSection || source.domains[0]) === stream)).map(source => source.id);
+      filters.document_type = "news";
+    }
     return sendCollection(response, context, "documents", filters);
   }
 
@@ -122,6 +162,19 @@ export async function handleV1Api(request, response, requestUrl, context) {
       markets: requestUrl.searchParams.getAll("market"), cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit"), 20), profile: optional(requestUrl.searchParams.get("profile"))
     }));
+  }
+
+  const tracking=/^\/api\/v1\/company-tracking(?:\/(changes)|\/items\/(ct-[a-f0-9]{64}))?$/.exec(pathname);
+  if (request.method==="GET" && tracking) {
+    const kind=tracking[1]?"companyTrackingChanges":tracking[2]?"companyTrackingDetail":"companyTracking";
+    const input={};
+    for(const [key,value] of requestUrl.searchParams) {
+      if(!["exchange","symbol","company_id","industry","as_of","cursor","limit","after_sequence","kind","state","profile"].includes(key)
+          || Object.hasOwn(input,key) || !value) throw new ApiError(400,"invalid_scope","Invalid tracking input");
+      input[key]=value;
+    }
+    if(tracking[2]) input.item_id=tracking[2];
+    return sendCollection(response,context,kind,input);
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-intelligence") {
@@ -398,6 +451,12 @@ export function collectionPayload(context, kind, input) {
     case "events": return pagePayload(capabilities.eventsPage(input), context, input.domain);
     case "latest": return capabilities.latest(input);
     case "companies": return capabilities.companyList(input);
+    case "topics":
+    case "timeline":
+    case "timelineDetail":
+    case "companyTracking":
+    case "companyTrackingChanges":
+    case "companyTrackingDetail": return capabilities[kind](input);
     case "companyIntelligence": return capabilities.companyIntelligence(input);
     case "entities": return pagePayload(store.listEntities(input), context);
     case "brief": return capabilities.brief(input);

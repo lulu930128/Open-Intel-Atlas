@@ -1,3 +1,4 @@
+import { syncListings } from "./entities/tracking.js";
 import { rebuildEventForStory } from "./atlasEvents.js";
 import { attachDocumentToStory } from "./atlasStories.js";
 import { normalizeEntityMaster, normalizeEntityRelation } from "./entities/normalize.js";
@@ -19,6 +20,24 @@ export async function processSourceResultCooperatively(store, runId, result, now
     if (step.done) return step.value;
     await setImmediate();
   }
+}
+
+// Re-evaluate a bounded recent window on collector startup, including HTTP 304.
+// A new match is not a new observation or a reason to republish an event.
+export async function refreshPublisherLinks(store, sourceId, matchTitle, now) {
+  const since = new Date(Date.parse(now) - 7 * 86400000).toISOString();
+  let changed = 0;
+  for (const { id } of store.recentPublisherDocuments(sourceId, since)) {
+    store.transaction(() => {
+      const update = store.updatePublisherHints(id, matchTitle);
+      if (!update) return;
+      resolveDocumentEntities(store, update.document, update.lineage, now);
+      for (const story of update.stories) store.refreshStoryEntityLinks(story.story_id, now);
+      changed++;
+    });
+    await setImmediate();
+  }
+  return changed;
 }
 
 function* processSourceResultSteps(store, runId, result, now) {
@@ -123,25 +142,32 @@ function* processSourceResultSteps(store, runId, result, now) {
     }
   }
 
+  if (structured.entityIds.length) {
+    if (store.db.prepare("SELECT started_at FROM ct_control").get()?.started_at)
+      store.transaction(()=>syncListings(store.db,new Date().toISOString()));
+    yield* resumeEvidence(store,now,true);
+  }
   for (const document of result.documents || []) {
     const rawFetchIndex = Number(document.raw_metadata?.raw_fetch_index);
     const rawFetchId = Number.isInteger(rawFetchIndex) && rawFetchIndex >= 0 ? rawFetchIds[rawFetchIndex] : rawFetchIds[0];
-    const saved = store.upsertDocument(document, runId, rawFetchId || null, now);
+    const saved = store.transaction(() => {
+      const saved = store.upsertDocument(document, runId, rawFetchId || null, now);
+      store.saveDocumentObservation(saved.document.id, {
+        sourceId: result.source_id,
+        sourceRunId: runId,
+        rawFetchId: rawFetchId || null,
+        sourceTargetId: document.raw_metadata?.source_target_id || null,
+        discoveredUrl: document.raw_metadata?.discovered_url || document.canonical_url || null,
+        observedAt: document.observed_at || document.fetched_at || now,
+        metadata: {
+          discovery_provider: document.raw_metadata?.discovery_provider || null,
+          provider_query_scope: document.raw_metadata?.provider_query_scope || null
+        }
+      }, now);
+      return saved;
+    });
     if (saved.inserted) insertedCount += 1;
     else updatedCount += 1;
-
-    store.saveDocumentObservation(saved.document.id, {
-      sourceId: result.source_id,
-      sourceRunId: runId,
-      rawFetchId: rawFetchId || null,
-      sourceTargetId: document.raw_metadata?.source_target_id || null,
-      discoveredUrl: document.raw_metadata?.discovered_url || document.canonical_url || null,
-      observedAt: document.observed_at || document.fetched_at || now,
-      metadata: {
-        discovery_provider: document.raw_metadata?.discovery_provider || null,
-        provider_query_scope: document.raw_metadata?.provider_query_scope || null
-      }
-    }, now);
 
     if (saved.observationOnly) { yield; continue; }
 
@@ -150,6 +176,11 @@ function* processSourceResultSteps(store, runId, result, now) {
       sourceRunId: runId,
       rawFetchId: rawFetchId || null
     }, now);
+    if (saved.linksOnly) {
+      for (const story of store.companyNewsStories([saved.document.id])) store.refreshStoryEntityLinks(story.id, now);
+      yield;
+      continue;
+    }
     const story = attachDocumentToStory(store, saved.document, now);
     store.refreshStoryEntityLinks(story.storyId, now);
     const event = rebuildEventForStory(store, story.storyId, now);
@@ -172,4 +203,25 @@ function* processSourceResultSteps(store, runId, result, now) {
     relationCount: structured.relationCount,
     snapshotId: structured.snapshotId
   };
+}
+
+// Restart and master reconciliation use the normal resolver, never a new fetch.
+export function* resumeEvidence(store,now,includeUnresolved = false) {
+  const states = includeUnresolved ? "('pending','unresolved')" : "('pending')";
+  const rows = store.db.prepare(`SELECT seq,document_id FROM ct_input i WHERE state IN ${states}
+    AND NOT EXISTS (SELECT 1 FROM ct_input WHERE document_id=i.document_id AND seq>i.seq)
+    ORDER BY seq`).all();
+  for (const row of rows) {
+    store.transaction(() => {
+      const job = store.db.prepare(`SELECT * FROM ct_input WHERE seq=? AND state IN ${states}
+        AND NOT EXISTS (SELECT 1 FROM ct_input WHERE document_id=? AND seq>?)`).get(row.seq,row.document_id,row.seq);
+      if (!job) return;
+      const document = store.getDocument(job.document_id,true);
+      resolveDocumentEntities(store,document,{
+        sourceId:job.source_id,sourceRunId:job.source_run_id,rawFetchId:job.raw_fetch_id
+      },now);
+      for (const story of store.companyNewsStories([document.id])) store.refreshStoryEntityLinks(story.id,now);
+    });
+    yield row.seq;
+  }
 }

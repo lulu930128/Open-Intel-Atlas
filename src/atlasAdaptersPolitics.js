@@ -1,7 +1,48 @@
-import { sourceFetchResult } from "./atlasContracts.js";
+import { windowResult } from "./atlasRecovery.js";
+import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems, parseGdeltTimestamp } from "./atlasParsers.js";
 import { cleanText, toIsoTimestamp } from "./core/utils.js";
 import { createIntelDocument, dedupeDocuments } from "./documents/normalize.js";
+
+const inspectionAgencies = new Set(["industry-and-security-bureau", "trade-representative-office-of-united-states",
+  "international-trade-administration", "international-trade-commission", "executive-office-of-the-president"]);
+
+async function fetchTradeInspection({ source, http, now }) {
+  const startedAt = now();
+  const response = await http.getJson("https://www.federalregister.gov/api/v1/public-inspection-documents/current.json",
+    { timeoutMs: source.timeoutMs, conditional: "successful_only", retries: 0 });
+  const finishedAt = now();
+  if (response.status === 304) return createSourceResult({ source, startedAt, finishedAt, fetches: response,
+    counts: { upstream_item_count: null }, completeness: { status: "unknown" }, warnings: ["not_modified_reuses_prior_feed"] });
+  const entries = response.data?.results;
+  if (!Array.isArray(entries) || response.data.count !== entries.length) throw new Error("Invalid public inspection list");
+  let failed = 0;
+  const rows = [];
+  for (const item of entries) {
+    if (!Array.isArray(item?.agencies)) { failed++; continue; }
+    const agencies = item.agencies.filter(a => inspectionAgencies.has(a?.slug));
+    if (!agencies.length) continue;
+    const number = item.document_number;
+    const url = URL.parse(item.html_url);
+    if (!/^\d{4}-\d+$/.test(number) || !item.title?.trim() || !url || url.origin !== "https://www.federalregister.gov" ||
+        url.username || url.password || !url.pathname.startsWith("/public-inspection/" + number + "/") ||
+        !/(?:Z|[+-]\d\d:\d\d)$/.test(item.filed_at) || !Number.isFinite(Date.parse(item.filed_at)) ||
+        Date.parse(item.filed_at) > Date.parse(finishedAt)) { failed++; continue; }
+    rows.push(createIntelDocument(source, {
+      externalId: number, canonicalUrl: url.href, title: "[Public inspection] " + item.title,
+      observedAt: item.filed_at, fetchedAt: finishedAt, eventKey: "federal-register:" + number,
+      publisher: source.attribution, publisherKey: "federal-register", tags: agencies.map(a => a.slug),
+      rawMetadata: { event_eligible: false, evidence_support: false, document_number: number,
+        timestamp_semantics: "filed_at", scheduled_publication_day: item.publication_date, filing_type: item.filing_type }
+    }, finishedAt));
+  }
+  if (failed && !rows.length) throw new Error("Invalid public inspection entries");
+  const documents = dedupeDocuments(rows);
+  return createSourceResult({ source, startedAt, finishedAt, documents, fetches: response,
+    counts: { upstream_item_count: entries.length, processed_item_count: documents.length,
+      failed_count: failed, intentionally_skipped_count: entries.length - documents.length - failed },
+    warnings: failed ? ["invalid_inspection_filing"] : [] });
+}
 
 export const politicsSources = [
   {
@@ -45,6 +86,16 @@ export const politicsSources = [
     defaultEnabled: true,
     requiredConfig: [],
     run: fetchBbc
+  },
+  {
+    id: "us-trade-public-inspection", name: "美國聯邦公報貿易與出口管制預覽",
+    providerType: "json_api", sourceClass: "government_api", authorityClass: "official",
+    documentType: "government_notice", domains: ["politics", "finance"], countries: ["US"], languages: ["en"],
+    homepage: "https://www.federalregister.gov/public-inspection/current",
+    docsUrl: "https://www.federalregister.gov/developers/documentation/api/v1",
+    attribution: "Office of the Federal Register", cadenceMs: 15 * 60000, timeoutMs: 15000,
+    policyNote: "Prepublication filing, not proof of publication, approval or effective date. Discovery only.",
+    catchupMode: "latest_only", run: fetchTradeInspection
   },
   {
     id: "federal-register",
@@ -241,14 +292,16 @@ async function fetchGdelt({ source, http, catchup, now }) {
   url.searchParams.set("query", "(conflict OR sanctions OR diplomacy OR military OR election OR protest OR regulation)");
   url.searchParams.set("mode", "ArtList");
   url.searchParams.set("format", "json");
-  url.searchParams.set("maxrecords", "40");
+  const limit = catchup ? 250 : 40;
+  url.searchParams.set("maxrecords", String(limit));
   url.searchParams.set("sort", "HybridRel");
   if (catchup?.from && catchup?.to) {
     url.searchParams.set("startdatetime", gdeltDate(catchup.from));
     url.searchParams.set("enddatetime", gdeltDate(catchup.to));
   }
   const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs });
-  const articles = Array.isArray(fetch.data?.articles) ? fetch.data.articles : [];
+  if (!Array.isArray(fetch.data?.articles)) throw new Error("Invalid GDELT window structure");
+  const articles = fetch.data.articles;
   const fetchedAt = now();
   const documents = articles.map((article, index) =>
     createIntelDocument(
@@ -278,7 +331,8 @@ async function fetchGdelt({ source, http, catchup, now }) {
     )
   );
 
-  return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const result = sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  return windowResult(result, catchup, { split: articles.length >= limit });
 }
 
 async function fetchBbc({ source, http, now }) {
@@ -315,13 +369,21 @@ async function fetchBbc({ source, http, now }) {
 async function fetchFederalRegister({ source, http, catchup, now }) {
   const startedAt = now();
   const url = new URL("https://www.federalregister.gov/api/v1/documents.json");
+  const page = catchup?.page || 1;
+  if (page > 1) url.searchParams.set("page", String(page));
   url.searchParams.set("per_page", "40");
   url.searchParams.set("order", "newest");
   if (catchup?.from) url.searchParams.set("conditions[publication_date][gte]", catchup.from.slice(0, 10));
   if (catchup?.to) url.searchParams.set("conditions[publication_date][lte]", catchup.to.slice(0, 10));
   const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs });
   const fetchedAt = now();
-  const documents = (Array.isArray(fetch.data?.results) ? fetch.data.results : []).map((item) => {
+  // The provider omits results on a zero-publication day. Never infer an
+  // empty page from a missing field while resuming an earlier nonempty set.
+  const empty = page === 1 && fetch.data?.count === 0 && !Object.hasOwn(fetch.data, "results")
+    && fetch.data.next_page_url == null && [undefined, null, 0, 1].includes(fetch.data.total_pages);
+  const results = empty ? [] : fetch.data?.results;
+  if (!Array.isArray(results)) throw new Error("Invalid Federal Register window structure");
+  const documents = results.map((item) => {
     const agencies = Array.isArray(item.agencies) ? item.agencies.map((agency) => agency.name).filter(Boolean) : [];
     const domains = [{ domain: "politics", confidence: 0.9 }];
 
@@ -354,7 +416,19 @@ async function fetchFederalRegister({ source, http, catchup, now }) {
     );
   });
 
-  return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const result = sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const total = finiteInteger(fetch.data.count);
+  const pages = finiteInteger(fetch.data.total_pages);
+  const count = documents.length;
+  const expected = total === null ? null : Math.max(0, Math.min(40, total - (page-1)*40));
+  const more = !!fetch.data.next_page_url || (pages !== null && pages > page)
+    || (total !== null ? page*40 < total : pages === null && count >= 40);
+  return windowResult(result, catchup, {
+    total, next: more ? page+1 : null,
+    invalid: (expected !== null && expected !== count) || (more && count !== 40)
+      || (page > 1 && total !== null && total < (page-1)*40) || result.documents.length !== count
+      || results.some(item => !item.document_number)
+  });
 }
 
 function gdeltDate(value) {
@@ -491,12 +565,18 @@ async function fetchJapanNdlDietMeetings({ source, http, catchup, now }) {
   const url = new URL("https://kokkai.ndl.go.jp/api/meeting_list");
   url.searchParams.set("from", range.from);
   url.searchParams.set("until", range.until);
+  const offset = catchup?.page || 1;
+  if (offset > 1) url.searchParams.set("startRecord", String(offset));
   url.searchParams.set("maximumRecords", "30");
   url.searchParams.set("recordPacking", "json");
   const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs, retries: 0 });
   const fetchedAt = now();
   const meetings = Array.isArray(fetch.data?.meetingRecord) ? fetch.data.meetingRecord.slice(0, 30) : [];
-  const resultTotal = finiteInteger(fetch.data?.numberOfRecords);
+  const resultTotal = fetch.data?.numberOfRecords == null ? null : finiteInteger(fetch.data.numberOfRecords);
+  if (!Array.isArray(fetch.data?.meetingRecord) && resultTotal !== 0) {
+    return createSourceResult({ source, fetches:fetch, startedAt, finishedAt:fetchedAt, documents:[],
+      completeness:{status:"partial"}, warnings:["invalid_ndl_window_structure"] });
+  }
   const nextRecordPosition = finiteInteger(fetch.data?.nextRecordPosition);
   const documents = meetings.map((meeting) => {
     const speeches = Array.isArray(meeting.speechRecord) ? meeting.speechRecord : [];
@@ -549,7 +629,15 @@ async function fetchJapanNdlDietMeetings({ source, http, catchup, now }) {
     );
   });
 
-  return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const result = sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
+  const reached = offset - 1 + meetings.length;
+  const more = resultTotal !== null ? reached < resultTotal : Boolean(nextRecordPosition) || meetings.length >= 30;
+  return windowResult(result, catchup, {
+    total:resultTotal, next: more ? reached+1 : null,
+    invalid: (resultTotal !== null && reached > resultTotal) || (more && meetings.length === 0)
+      || (fetch.data.startRecord != null && Number(fetch.data.startRecord) !== offset)
+      || result.documents.length !== meetings.length || meetings.some(meeting => !meeting.issueID)
+  });
 }
 
 async function fetchJapanMetiLatest({ source, http, now }) {

@@ -13,7 +13,9 @@ export function rollbackRawArchive(db, { localOnly = false } = {}) {
   db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
   try {
     const version = db.prepare("SELECT max(version) v FROM schema_migrations").get().v;
-    if (![12,13].includes(version)) throw new Error("Expected schema 12 or 13");
+    if (![12,13,14,15,16].includes(version)) throw new Error("Expected schema 12 through 16");
+    if (version>=15 && !localOnly && db.prepare("SELECT 1 FROM ct_control WHERE enabled OR started_at IS NOT NULL").get())
+      throw new Error("Tracking requires a compatible reader. Refusing schema downgrade.");
     if (external) {
       db.exec("ALTER TABLE raw_payloads ADD COLUMN payload_text TEXT NOT NULL DEFAULT ''");
       const write = db.prepare("UPDATE raw_payloads SET payload_text=CAST(coalesce(?,X'') AS TEXT) WHERE digest=?");
@@ -40,10 +42,10 @@ export function rollbackRawArchive(db, { localOnly = false } = {}) {
     db.exec(`DROP VIEW raw_fetches; DROP INDEX idx_raw_unarchived;
       ALTER TABLE raw_fetch_records DROP COLUMN payload_digest;
       ALTER TABLE raw_fetch_records RENAME TO raw_fetches;
-      DROP TABLE raw_payloads; DELETE FROM schema_migrations WHERE version IN (12,13);`);
+      DROP TABLE raw_payloads; DELETE FROM schema_migrations WHERE version IN (12,13,14,15,16);`);
     if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Foreign key mismatch after rollback");
     db.exec("COMMIT");
-    return {from:version,to:11,restored,retained_change_journal:version===13};
+    return {from:version,to:11,restored,retained_change_journal:version>=13};
   } catch (error) { db.exec("ROLLBACK"); throw error; } finally { external?.close(); }
 }
 

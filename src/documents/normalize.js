@@ -72,7 +72,7 @@ export function createIntelDocument(source, input, now = new Date().toISOString(
     publisher,
     publisher_key: publisherKey,
     title_hash: titleHash,
-    content_hash: bodyHash,
+    content_hash: /^[a-f0-9]{64}$/i.test(metadata.revision_hash || "") ? metadata.revision_hash : bodyHash,
     dedupe_key: canonicalUrl ? `url:${canonicalUrl}` : `content:${bodyHash}`,
     title_tokens: titleTokens(title),
     domains,

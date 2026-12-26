@@ -1,3 +1,4 @@
+import { resumeEvidence } from "./atlasPipeline.js";
 import { createCollector, startCollectorScheduler } from "./atlasCollector.js";
 import { createHttpClient } from "./atlasHttp.js";
 import { recoverEmployment } from "./macro/recoverEmployment.js";
@@ -8,6 +9,7 @@ export function createCollection({config,registry,store,clock,options={}}) {
   store.registerSources(registry.all, clock().toISOString());
   store.registerSourceTargets(registry.all, clock().toISOString());
   registerStockTargets(store, registry, config, clock().toISOString());
+  for (const seq of resumeEvidence(store,clock().toISOString())) void seq;
   const targetRegistry = options.targetRegistry || createCompanyNewsTargetRegistry({ store, registry, config, clock });
   targetRegistry.reconcile();
   const http = options.http || createHttpClient(config.http);

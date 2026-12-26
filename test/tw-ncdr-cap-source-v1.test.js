@@ -8,6 +8,8 @@ import { hazardSources } from "../src/atlasAdaptersHazards.js";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { loadConfig } from "../src/config.js";
+import { documentNewsTime, DOCUMENT_NEWS_TIME_SQL } from "../src/documents/time.js";
+import { DatabaseSync } from "node:sqlite";
 
 const NOW = "2026-08-30T12:00:00.000Z";
 
@@ -123,6 +125,62 @@ test("NCDR isolated store 重跑冪等，只建立 TW relevance、不建立假 l
   const taiwanBrief = runtime.capabilities.brief({ presentation: "taiwan_focus", limit: 5 }).data;
   assert.equal(taiwanBrief.event_count, 1);
   assert.equal(taiwanBrief.highlights[0].location ?? null, null);
+});
+
+test("CAP 預告按發送時間排序，重抓修正既有事件，生效後不重發", async t => {
+  const root = mkdtempSync(join(verificationRoot(), "scheduled-alert-"));
+  const config = loadConfig({ ATLAS_DB_PATH: join(root, "atlas.sqlite"), ATLAS_AUTO_COLLECT: "false", ATLAS_COLLECT_ON_START: "false" });
+  const source = buildSourceRegistry(config).get("tw-ncdr-active-cap-alerts");
+  const registry = { all: [source], enabled: [source], get: id => id === source.id ? source : null };
+  const issued = "2026-12-21T06:04:59.000Z", effective = "2026-12-21T09:00:14.000Z";
+  let now = "2026-12-21T06:06:31.000Z";
+  const xml = ncdrFixture({ onlyActive: true })
+    .replace("2026-08-30T19:22:55+08:00", "2026-12-21T14:04:59+08:00")
+    .replace("2026/8/30 下午 07:20:00", "2026/12/21 下午 05:00:14")
+    .replace("2026/8/31 上午 05:00:00", "2026/12/22 上午 11:00:00");
+  const runtime = createAtlasRuntime({ config, registry, clock: () => new Date(now),
+    http: { getText: async url => fetchFixture(url, xml) } });
+  t.after(() => runtime.close());
+  const { store, collector } = runtime;
+  const check = () => {
+    const event = store.listEvents({ domain: "hazards" }).items[0];
+    assert.equal(event.last_updated_at, issued);
+    assert.equal(event.first_seen_at, issued);
+    assert.equal(event.occurred_at, effective);
+    assert.equal(store.listEvents({ from: "2026-12-21T07:00:00.000Z" }).items.length, 0);
+    const story = store.listStories().items[0];
+    assert.equal(story.first_seen_at, issued);
+    assert.equal(story.last_seen_at, issued);
+    const doc = store.getDocument(event.representative_document_id, true);
+    assert.equal(doc.raw_metadata.cap_effective, effective);
+    assert.equal(doc.published_at, issued);
+    assert.equal(doc.observed_at, effective);
+    return event.id;
+  };
+  assert.equal((await collector.runSource(source.id)).inserted_count, 1);
+  const id = check();
+  store.db.prepare("UPDATE stories SET first_seen_at=?,last_seen_at=?").run(effective, effective);
+  store.db.prepare("UPDATE events SET first_seen_at=?,last_updated_at=?").run(effective, effective);
+  for (now of ["2026-12-21T08:00:00.000Z", "2026-12-21T10:00:00.000Z"]) {
+    assert.equal((await collector.runSource(source.id)).inserted_count, 0);
+    assert.equal(check(), id);
+  }
+});
+
+test("警報缺發布時間時 SQL 與 JS 均保留首見時間，其他觀測仍使用觀測時間", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const stmt = db.prepare(`SELECT ${DOCUMENT_NEWS_TIME_SQL} AS at FROM
+    (SELECT ? source_id, 'hazard_observation' document_type, '{}' raw_metadata_json,
+      ? published_at, ? observed_at, ? first_seen_at, ? fetched_at) d`);
+  for (const source_id of ["tw-ncdr-active-cap-alerts", "cwa-weather-warnings", "nws-alerts", "usgs-earthquake"]) {
+    for (const published_at of [null, "2026-08-30T11:00:00.000Z"]) {
+      const observed_at = "2026-08-30T14:00:00.000Z", first_seen_at = "2026-08-30T11:01:00.000Z";
+      const expected = source_id === "usgs-earthquake" ? observed_at : published_at || first_seen_at;
+      assert.equal(documentNewsTime({source_id, published_at, observed_at, first_seen_at, fetched_at: NOW}), expected);
+      assert.equal(stmt.get(source_id, published_at, observed_at, first_seen_at, NOW).at, expected);
+    }
+  }
 });
 
 function getSource() {

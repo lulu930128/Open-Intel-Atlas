@@ -1,4 +1,7 @@
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { createWorkerHttpClient } from "./atlasHttp.js";
+import { rebuildBatch, projectionBudget } from "./documents/projection.js";
+import { writeWatch } from "./documents/timeline.js";
 import { once } from "node:events";
 import { createCollection } from "./atlasCollection.js";
 import { openAtlasStore } from "./atlasStore.js";
@@ -32,7 +35,7 @@ export async function startCollectionWorker() {
     });
   }
   return {
-    collector: {status: () => ({...snapshot.collector,observed_at:snapshot.as_of}), runSource: id => request("runSource",id), runCycle: () => request("runCycle")},
+    collector: {writeWatch: data => request("writeWatch",data), status: () => ({...snapshot.collector,observed_at:snapshot.as_of}), runSource: id => request("runSource",id), runCycle: () => request("runCycle")},
     scheduler: {enabled: snapshot.scheduler.enabled, status: () => ({...snapshot.scheduler,observed_at:snapshot.as_of}),
       requestRun: ids => request("requestRun",ids),
       async stop() { stopping = true; const exit = once(worker,"exit"); await request("stop"); await exit; }}
@@ -42,11 +45,59 @@ export async function startCollectionWorker() {
 if (!isMainThread && workerData?.role === "atlas-collection") {
   const config = loadConfig(), registry = buildSourceRegistry(config);
   const store = openAtlasStore(config.dbPath);
-  const {scheduler,collector} = createCollection({config,registry,store,clock:() => new Date()});
+  // Keep hot projection / evidence index pages in the writer across batches.
+  store.db.exec("PRAGMA cache_size=-65536");
+  const restoreBudget=projectionBudget(store.db);
+  // Establish the writable archive binding before the HTTP/edition readers
+  // open their connections. A transient failure leaves work due for tick().
+  store.externalRaw?.status();
+  const http = createWorkerHttpClient(config.http);
+  const {scheduler,collector} = createCollection({config,registry,store,clock:() => new Date(),options:{http}});
   let stopping = false, archiveTimer;
-  const publish = () => parentPort.postMessage({snapshot: {as_of:new Date().toISOString(),collector:collector.status(),scheduler:scheduler.status()}});
+  const projection = {batch_ms:0,max_batch_ms:0,deferred:0,wal_pending_pages:0};
+  const publish = () => parentPort.postMessage({snapshot: {as_of:new Date().toISOString(),collector:collector.status(),
+    scheduler:{...scheduler.status(),projection}}});
   const timer = setInterval(publish, Math.min(config.collector.pollMs,1000));
   const active = new Set();
+  let rebuildTimer, checkIn = 0, deferredSince = 0;
+  // Avoid accumulating hundreds of MB of uncheckpointed pages behind a
+  // long-lived snapshot. PASSIVE never waits for a reader to release its lock.
+  // Bound the pause even when a consumer keeps its transaction open.
+  function backlogged() {
+    if (checkIn-- > 0 || !store.db.prepare("SELECT 1 FROM topic_changes LIMIT 1 OFFSET 160").get()) return false;
+    const {log,checkpointed} = store.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+    projection.wal_pending_pages = Math.max(0,log-checkpointed);
+    if (projection.wal_pending_pages > 4096) {
+      deferredSince ||= Date.now();
+      if (Date.now()-deferredSince < 5000) {
+        projection.deferred++;
+        return true;
+      }
+    } else checkIn=7;
+    deferredSince=0;
+    return false;
+  }
+  function project() {
+    if (stopping) return;
+    let delay = 1000;
+    try {
+      if (backlogged()) delay = 250;
+      else {
+        const start=performance.now();
+        const state = rebuildBatch(store.db,160);
+        restoreBudget(state);
+        if (state.remaining) {
+          projection.batch_ms=Math.round(performance.now()-start);
+          projection.max_batch_ms=Math.max(projection.max_batch_ms,projection.batch_ms);
+          delay=15;
+        }
+      }
+    } catch (error) {
+      console.error("[atlas] topic batch interrupted",error.message);
+      delay = 15000;
+    }
+    rebuildTimer = setTimeout(project,delay);
+  }
   function archive() {
     if (stopping) return;
     try {
@@ -63,12 +114,15 @@ if (!isMainThread && workerData?.role === "atlas-collection") {
       if (method === "stop") {
         stopping = true;
         clearInterval(timer);
+        clearTimeout(rebuildTimer);
         clearImmediate(archiveTimer);
         clearTimeout(archiveTimer);
         await scheduler.stop();
         await Promise.allSettled(active);
+        await http.close();
         store.close();
       } else if (stopping) throw new Error("Atlas collection owner is stopping");
+      else if (method === "writeWatch") result = writeWatch(store.db,args);
       else if (method === "requestRun") result = scheduler.requestRun(args);
       else {
         if (!["runSource","runCycle"].includes(method)) throw new Error("Unknown collection operation");
@@ -83,4 +137,5 @@ if (!isMainThread && workerData?.role === "atlas-collection") {
   });
   publish();
   archiveTimer = setImmediate(archive);
+  rebuildTimer = setTimeout(project,200);
 }

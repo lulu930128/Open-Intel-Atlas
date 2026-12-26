@@ -6,14 +6,14 @@ import test from "node:test";
 
 import { createCollector } from "../src/atlasCollector.js";
 import { createSourceResult } from "../src/atlasContracts.js";
-import { processSourceResult } from "../src/atlasPipeline.js";
+import { processSourceResult, refreshPublisherLinks } from "../src/atlasPipeline.js";
 import { createAtlasRuntime } from "../src/atlasServer.js";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { loadConfig } from "../src/config.js";
 import { createIntelDocument } from "../src/documents/normalize.js";
 import { fetchYahooTwStockNewsTarget } from "../src/sources/finance/taiwanCompanyNews.js";
-import { buildTargetIdentityContext, classifyTargetRelevance, relevanceMetadata } from "../src/entities/companyNewsRelevance.js";
+import { buildPublisherMatcher, buildTargetIdentityContext, classifyTargetRelevance, relevanceMetadata } from "../src/entities/companyNewsRelevance.js";
 import { planCompanyNewsRemediation, applyCompanyNewsRemediation } from "../src/entities/remediateCompanyNews.js";
 import { mergeDocumentMetadata } from "../src/atlasStore.js";
 
@@ -75,7 +75,10 @@ test("historical repair retracts false mentions atomically, preserves documents 
     assert.throws(() => applyCompanyNewsRemediation(store, plan), /injected failure/);
     assert.deepEqual(planCompanyNewsRemediation(store), plan, "outer transaction rolls back metadata and resolution runs");
     store.replaceDocumentEntityMentions = original;
+    assert.equal(store.db.prepare("SELECT count(*) n FROM ct_association").get().n,2);
     applyCompanyNewsRemediation(store, plan);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM ct_evidence").get().n,2);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM ct_association").get().n,4);
     assert.equal(store.db.prepare("SELECT COUNT(*) count FROM documents").get().count, 2);
     assert.equal(store.db.prepare("SELECT COUNT(*) count FROM document_entity_mentions WHERE document_id = ?").get(documents[0].id).count, 0);
     const positive = store.db.prepare("SELECT method, confidence FROM document_entity_mentions WHERE document_id = ?").get(documents[1].id);
@@ -609,7 +612,88 @@ function feedFetch(ticker, link) {
   };
 }
 
-function seedMaster(store, source, market, tickers) {
+test("general headlines require issuer context for short names and reject sponsors and ticker conflicts", () => {
+  const rows = ["鴻海","華碩","統一","福邦證","廣達","緯創","緯穎","英業達","長榮","長榮航"].map((alias, i) =>
+    ({ alias, scope: "TWSE", issuer: "issuer", symbol: String(2000 + i) }));
+  rows.push({ alias: "海灣", scope: "TWSE", issuer: "issuer", symbol: "2010" });
+  const match = buildPublisherMatcher({ db: { prepare: () => ({ all: () => rows }) },
+    resolveStockNewsIdentity: () => ({ stock: { company_id: "issuer" } }) }, "cna-world");
+  for (const title of ["鴻海首次參展CES", "施崇棠：華碩主動暫停出貨", "焦點股》華碩：AI伺服器訂單"]) {
+    assert.equal(match(title)[0].provenance.source_id, "cna-world");
+  }
+  for (const title of ["統一發票開獎", "張先生拿到2000元", "其他公司受邀參加福邦證券舉辦之法說會", "華碩（2000）出貨"]) {
+    assert.deepEqual(match(title), []);
+  }
+  assert.deepEqual(match("廣達、緯創、緯穎及英業達同步擴產").map(h => h.matched_text), ["廣達","緯創","緯穎","英業達"]);
+  assert.deepEqual(match("長榮航營收創高").map(h => h.matched_text), ["長榮航"]);
+  assert.deepEqual(match("集保結算所攜手海灣繪本館發表新書"), []);
+  assert.equal(match("海灣公布股利").length, 1);
+  assert.equal(match("海灣股東會通過配息").length, 1);
+});
+
+test("first 304 after master availability links archived titles without changing observation times or event eligibility", async t => {
+  const store = openAtlasStore(":memory:");
+  t.after(() => store.close());
+  const config = loadConfig({ ATLAS_AUTO_COLLECT: "false", ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" });
+  const registry = buildSourceRegistry(config);
+  store.registerSources(registry.all, NOW);
+  const source = registry.get("cna-local");
+  const xml = "<rss><channel><item><title>鴻海首次參展CES</title><link>https://www.cna.com.tw/news/aloc/202609060001.aspx</link>" +
+    "<pubDate>Sun, 06 Sep 2026 09:00:00 GMT</pubDate></item></channel></rss>";
+  let requests = 0;
+  const http = { async getText(url) {
+    return requests++ ? { url, status: 304, data: null, rawPayload: "" } : { url, status: 200, data: xml, rawPayload: xml, etag: "v1" };
+  } };
+  const collector = createCollector({ store, registry, config, http, clock: () => new Date(Date.parse(NOW) + requests * 60000) });
+  assert.equal((await collector.runSource(source.id)).status, "success");
+  const original = () => store.db.prepare("SELECT id, source_run_id, raw_fetch_id, fetched_at, last_seen_at, published_at FROM documents").get();
+  const before = original();
+  assert.ok(before);
+  seedMaster(store, registry.get("twse-company-master"), "TWSE", ["2317"], { 2317: ["鴻海"] });
+  assert.equal((await collector.runSource(source.id)).http_status, 304);
+  assert.deepEqual(original(), before);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM document_observations").get().n, 1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM events").get().n, 0);
+  assert.equal(store.db.prepare("SELECT method FROM document_entity_mentions").get()?.method, "content_identity_match");
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM story_entity_links").get().n, 1);
+  assert.equal(store.listDocuments({streamSources: [source.id]}).items[0].companies[0].securities[0].ticker, "2317");
+  assert.deepEqual(store.listDocuments({streamSources: []}).items, []);
+  assert.equal(store.listDocuments().items[0].companies, undefined);
+});
+
+test("section and ticker feeds keep one Yahoo document and independently retract their evidence", t => {
+  const store = openAtlasStore(":memory:");
+  t.after(() => store.close());
+  const registry = buildSourceRegistry(loadConfig({ ATLAS_CONTENT_USAGE_CONTEXT: "personal_noncommercial" }));
+  store.registerSources(registry.all, NOW);
+  const id = { namespace: "ticker", authority: "TWSE", scope: "TWSE", value: "2330" };
+  const title = "台積電法說會";
+  function ingest(sourceId, evidence) {
+    const source = registry.get(sourceId);
+    const runId = store.beginSourceRun(source, NOW);
+    const doc = createIntelDocument(source, { title, canonicalUrl: "https://tw.stock.yahoo.com/news/example",
+      rawMetadata: { discovery_provider: "Yahoo Taiwan Stock", event_eligible: false, ...evidence } }, NOW);
+    processSourceResult(store, runId, createSourceResult({ source, documents: [doc], startedAt: NOW, finishedAt: NOW }), NOW);
+  }
+  const section = "yahoo-tw-market";
+  ingest(section, {entity_hints: [{identifier:id, provenance:{source_id:section,validator:"publisher-title-v2"}}]});
+  const target = {identifier:id};
+  ingest("yahoo-tw-stock-news", relevanceMetadata({title}, target, {identifier:id, names:["台積電"]}));
+  const metadata = () => JSON.parse(store.db.prepare("SELECT raw_metadata_json FROM documents").get().raw_metadata_json);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM documents").get().n, 1);
+  assert.equal(store.db.prepare("SELECT COUNT(DISTINCT source_id) n FROM document_observations").get().n, 2);
+  assert.equal(metadata().entity_hints.length, 2);
+  ingest(section, {entity_hints:[]});
+  assert.equal(metadata().entity_hints[0].provenance.target_scope, "TWSE:2330");
+  ingest("yahoo-tw-stock-news", relevanceMetadata({title}, target, null));
+  assert.deepEqual(metadata().entity_hints, []);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM ct_evidence").get().n,1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM ct_input").get().n,1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM ct_input WHERE state='pending'").get().n,0);
+  assert.equal(store.db.prepare("SELECT source_id FROM ct_association ORDER BY seq DESC").get().source_id,"yahoo-tw-stock-news");
+});
+
+function seedMaster(store, source, market, tickers, aliases = {}) {
   const masterItems = tickers.map((ticker) => {
     const companyId = `company:tw:fixture-${market.toLowerCase()}-${ticker}`;
     const securityId = `security:${market.toLowerCase()}:${ticker}`;
@@ -622,7 +706,7 @@ function seedMaster(store, source, market, tickers) {
           canonical_name: `測試公司 ${ticker}`,
           country_code: "TW",
           master_authority: "official",
-          aliases: [],
+          aliases: aliases[ticker] || [],
           identifiers: [{ namespace: "business_registration", authority: "Taiwan MOEA", scope: "TW", value: `${market}${ticker}` }]
         },
         {
@@ -668,3 +752,23 @@ async function json(url) {
   if (!response.ok) assert.fail(`HTTP ${response.status}: ${await response.text()}`);
   return response.json();
 }
+
+test("T04 startup publisher reassessment changes only the association",async t=>{
+  const store=openAtlasStore(":memory:");
+  t.after(()=>store.close());
+  const registry=buildSourceRegistry(loadConfig({ATLAS_CONTENT_USAGE_CONTEXT:"personal_noncommercial"}));
+  store.registerSources(registry.all,NOW);
+  seedMaster(store,registry.get("twse-company-master"),"TWSE",["2330"]);
+  const source=registry.get("yahoo-tw-market");
+  const run=store.beginSourceRun(source,NOW);
+  const doc=createIntelDocument(source,{title:"測試公司 2330",canonicalUrl:"https://example.test/startup",
+    rawMetadata:{event_eligible:false,discovery_provider:"Yahoo Taiwan Stock"}},NOW);
+  processSourceResult(store,run,createSourceResult({source,documents:[doc],startedAt:NOW,finishedAt:NOW}),NOW);
+  const match=()=>[{identifier:{namespace:"ticker",authority:"TWSE",scope:"TWSE",value:"2330"},
+    provenance:{source_id:source.id,validator:"publisher-title-v2"}}];
+  await refreshPublisherLinks(store,source.id,match,NOW);
+  await refreshPublisherLinks(store,source.id,match,NOW);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM ct_evidence").get().n,1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM ct_association").get().n,2);
+  assert.match(store.db.prepare("SELECT links_json FROM ct_association ORDER BY seq DESC").get().links_json,/2330/);
+});

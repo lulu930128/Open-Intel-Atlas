@@ -6,7 +6,11 @@ import { migrateRawArchive } from "./rawArchive.js";
 
 import { migrateChangeJournal } from "./macro/changeJournal.js";
 
-export const SCHEMA_VERSION = 13;
+import { migrateEvidence } from "./entities/evidence.js";
+import { migrateTracking } from "./entities/trackingSchema.js";
+import { initializeRecovery } from "./atlasRecovery.js";
+import { installProjection } from "./documents/projection.js";
+export const SCHEMA_VERSION = 16;
 
 export function initializeAtlasSchema(db) {
   const rawTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_fetch_records'").get()
@@ -592,6 +596,8 @@ export function initializeAtlasSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_source_runs_source_started ON source_runs(source_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_source_runs_status ON source_runs(status, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_source_schedule_due ON source_schedule_state(next_due_at, lease_expires_at);
+    CREATE INDEX IF NOT EXISTS idx_target_outcome ON source_targets(source_id,last_outcome);
+    CREATE INDEX IF NOT EXISTS idx_target_success ON source_targets(source_id,last_success_at);
     CREATE INDEX IF NOT EXISTS idx_source_targets_due ON source_targets(source_id, enabled, next_due_at, backoff_until, priority_tier);
     CREATE INDEX IF NOT EXISTS idx_source_targets_identifier ON source_targets(identifier_namespace, identifier_authority, identifier_scope, identifier_value);
     CREATE INDEX IF NOT EXISTS idx_source_target_runs_target ON source_target_runs(source_target_id, started_at DESC);
@@ -615,6 +621,11 @@ export function initializeAtlasSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_documents_type_time ON documents(
       document_type, COALESCE(published_at, observed_at, fetched_at) DESC, id DESC
     );
+    CREATE INDEX IF NOT EXISTS idx_doc_reported ON documents(source_id,id)
+      WHERE published_at IS NULL AND json_extract(raw_metadata_json,'$.reported_announcement_at') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_docs_search ON documents(
+      COALESCE(published_at,observed_at,fetched_at) DESC,id DESC,title,summary);
+    CREATE INDEX IF NOT EXISTS idx_stories_search ON stories(last_seen_at DESC,id DESC,canonical_title);
     CREATE INDEX IF NOT EXISTS idx_documents_latest ON documents(
       COALESCE(published_at, observed_at, fetched_at) DESC, id DESC
     );
@@ -684,6 +695,25 @@ export function initializeAtlasSchema(db) {
   migrateMacroV11(db, now);
   migrateRawArchive(db, now);
   migrateChangeJournal(db, now);
+  migrateEvidence(db, now);
+  migrateTracking(db, now);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    initializeRecovery(db);
+    installProjection(db);
+    db.exec("CREATE INDEX IF NOT EXISTS timeline_order ON topic_projection(version,sort_at DESC,document_id DESC,revision,usage_context)");
+    db.exec("CREATE INDEX IF NOT EXISTS topic_by_source ON topic_projection(version,source_id,document_id)");
+    db.exec(`CREATE INDEX IF NOT EXISTS story_event_changes ON story_updates(event_id,sequence);
+    CREATE INDEX IF NOT EXISTS historical_document ON topic_history(document_id,revision);
+    CREATE TABLE IF NOT EXISTS personal_watches (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL,
+      muted INTEGER NOT NULL CHECK(muted IN(0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    db.prepare("INSERT OR IGNORE INTO schema_migrations VALUES(16,?)").run(now);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 function migrateSourcesV2(db) {

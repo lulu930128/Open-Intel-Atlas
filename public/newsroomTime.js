@@ -13,6 +13,13 @@ export function newsTime(value, label, { eventDate = false, now = Date.now() } =
   return `<time datetime="${escape(value)}">${escape(label)} ${escape(text)}</time>${note ? `<span class="date-warning">${note}</span>` : ""}`;
 }
 
+export function eventDateLabel(event, fallback, now = Date.now()) {
+  if (event.representative_document_id?.startsWith("doc:tw-ncdr-active-cap-alerts:")
+      && Date.parse(event.occurred_at) > now && Date.parse(event.last_updated_at) <= now) return "預定生效";
+  return fallback;
+}
+
 export function eventTimeMarkup(event, options) {
-  return `<div class="news-time">${newsTime(event.last_updated_at, "更新", options)}${event.occurred_at ? newsTime(event.occurred_at, "事件", { ...options, eventDate: true }) : ""}</div>`;
+  const label = eventDateLabel(event, "事件", options?.now);
+  return `<div class="news-time">${newsTime(event.last_updated_at, "更新", options)}${event.occurred_at ? newsTime(event.occurred_at, label, { ...options, eventDate: true }) : ""}</div>`;
 }

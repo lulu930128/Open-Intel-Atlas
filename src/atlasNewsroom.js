@@ -56,7 +56,7 @@ function rank(row, desk, now) {
     + (desk === "world" ? 0 : 2) + (row.event_severity === "critical" ? 3 : 0) + (priority ? 4 : 0);
 }
 
-function canDisplay(row) {
+export function canDisplay(row) {
   const field = (text, limit) => typeof text === "string" && text.trim() && text.length <= limit && !/[\x00-\x1f]/.test(text);
   if (!field(row.title, 2048) || !field(row.representative_url, 4096) || !field(row.representative_source, 512)) return false;
   if (row.credit_author != null && !field(row.credit_author, 256)) return false;
@@ -67,7 +67,7 @@ function canDisplay(row) {
     isPublicHostname(url.hostname) && url.hostname !== "local" && url.href.length <= 4096;
 }
 
-function byline(row) {
+export function byline(row) {
   const { title, source_id, representative_source, source_attribution, representative_url, published_at,
     license_url, credit_author } = row;
   return { title, source_id, representative_source, representative_url, published_at,

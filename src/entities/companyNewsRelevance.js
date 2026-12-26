@@ -4,9 +4,48 @@ import { normalizeEntityText } from "./normalize.js";
 export const NEWS_MATCH_VERSION = "yahoo-content-identity-v1";
 export const NEWS_SOURCE = "yahoo-tw-stock-news";
 
-// A general publisher feed has no issuer-specific query. Require an unambiguous
-// official Chinese abbreviation, or a short name and an explicit ticker together.
-export function buildPublisherMatcher(store) {
+// Short Chinese names are also ordinary words. Never expand an industry
+// keyword into a company. Require a local issuer cue or an adjacent ticker.
+const commonWords = new Set("世界 統一 大同 中華 南亞 東方 中國 台灣 臺灣 大眾 大成 台南 國產 建國 第一 中央 聯合 精英 新興 安心 成功 全國 新光 中興 和平 日月 開發 高端 亞太 東南 大地 正道 健康 三商 全家 永續 合一 國際 未來 友好 文化 大量 更正 光明 華南 長春 大山 生活 安全 中美 中日 中環 東海 中聯 亞光 長期 先進 聯發 通用 聯邦 大展 大統 新世紀 中信 世紀 民生 東北 國光 國泰 中正".split(" "));
+const issuerCue = /^(?:股價|股票|股利|股息|股東|股臨會|股漲|股跌|股轉|法說|董事|董座|總經理|執行長|創辦人|財報|營收|獲利|毛利|每股|盈餘|配息|除權|除息|增資|減資|庫藏股|盤中|收盤|漲停|跌停|漲逾|跌逾|擴產|擴廠|接單|訂單|出貨|投資|宣布|宣佈|發布|發表|推出|研發|攜手|聯手|進軍|參展|出席|參加|回應|證實|澄清|否認|暫停|看好|看旺|拿下|取得|簽約|併購|收購|Q[1-4]|EPS|ADR|[0-9]+月營收|第[一二三四1-4]季)/i;
+const contextCue = /(?:財報|個股|焦點股|熱門股|概念股|集團|子公司|供應商|代工廠|大廠|晶圓廠|面板廠|品牌廠|航運股|買超|賣超|調升|調降|加碼|持有|看好|點名|入股|收購|投資|攜手|聯手|轉單|董事長|董事會)[\s》」】︰:、]*$/u;
+
+function nameEvidence(text, name, row, names) {
+  let start = -1;
+  while ((start = text.indexOf(name, start + 1)) >= 0) {
+    const before = text.slice(0, start), after = text.slice(start + name.length);
+    const adjacent = /^\s*\(\s*(\d{4,6})\s*\)/.exec(after);
+    if (adjacent && adjacent[1] !== row.symbol) continue;
+    if (adjacent || before.trimEnd().endsWith("(" + row.symbol + ")")) return "explicit_ticker";
+    // Do not match a shorter alias inside another listed company's name.
+    let shadowed = false;
+    for (let left = Math.max(0, start - 9); left <= start && !shadowed; left++) {
+      for (let right = start + name.length; right <= Math.min(text.length, left + 10); right++) {
+        if (right - left > name.length && names.has(text.slice(left, right))) { shadowed = true; break; }
+      }
+    }
+    if (shadowed) continue;
+    if (/(受邀|參加|出席|參與)$/.test(before) && /^(?:券|證券)?(?:所)?(?:舉辦|主辦|召開)/.test(after)) continue;
+    if (commonWords.has(name)) {
+      if (/^(?:法說會|董事長|股東會|股價|月營收|除息|漲停|跌停|股份有限公司)/.test(after)) return "issuer_context";
+      continue;
+    }
+    if (name.length >= 3) return "canonical_name_or_alias";
+    const following = after.replace(/^\s*(?:首次|首度|主動|正式|今年|明年|今日|去年|最新|同步|將|再|已|擬|今|昨|正|也|將於|將在|傳|急|大幅|可望|重磅){0,3}\s*/, "");
+    // A cue before the name cannot establish where it ends (攜手海灣繪本館).
+    const independent = !after || /^[^\p{Script=Han}]|^(?:與|及|和|等|集團|公司|股份|同步|將|擬|獲|今年|去年|本季|上季)/u.test(after);
+    if (issuerCue.test(following.replace(/^公布/, "")) || (contextCue.test(before) && independent)) return "issuer_context";
+    if ((!before || /[：:》【「、，\s]$/.test(before)) && /^[:：]/.test(after) &&
+        /財報|股|訂單|營收|伺服器|資本支出|出貨|晶片|供應鏈|投資/.test(after)) return "issuer_context";
+    // A coordinated list of listed issuers with a common business predicate.
+    const list = /^(?:[、與及和][\p{Script=Han}]{2,10})+/u.exec(after)?.[0];
+    if (list && /擴產|出貨|營收|股價|訂單|漲停|買超|賣超|上漲|下跌/.test(text) &&
+        [...names.keys()].some(other => other !== name && list.startsWith(list[0] + other) && names.get(other))) return "issuer_list";
+  }
+  return null;
+}
+
+export function buildPublisherMatcher(store, sourceId = "cna-finance") {
   const rows = store.db.prepare(
     "SELECT a.alias, t.scope, t.normalized_value symbol, r.from_entity_id issuer FROM entity_aliases a " +
     "JOIN entity_relations r ON r.from_entity_id=a.entity_id AND r.status='active' AND r.relation_type='listed_as' " +
@@ -18,16 +57,19 @@ export function buildPublisherMatcher(store) {
     if (!/^\p{Script=Han}{2,10}$/u.test(row.alias)) continue;
     names.set(row.alias, names.has(row.alias) ? null : row);
   }
+  if (!names.size) return null;
   return title => {
+    const text = cleanText(title, 1000).normalize("NFKC");
     const hints = [];
     for (const [name, row] of names) {
-      if (!row || !title.includes(name)) continue;
+      if (!row || !text.includes(name)) continue;
+      const evidence = nameEvidence(text, name, row, names);
+      if (!evidence) continue;
       const identifier = { namespace: "ticker", authority: row.scope, scope: row.scope, value: row.symbol };
-      const match = classifyTargetRelevance({ title }, { names: [name], identifier });
-      if (name.length < 3 && !match.matches.some(m => m.kind === "explicit_ticker")) continue;
       if (store.resolveStockNewsIdentity(row.scope, row.symbol).stock?.company_id !== row.issuer) continue;
-      hints.push({ identifier, matched_text: name, role: "mentioned", confidence: 0.9,
-        provenance: { source_id: "cna-finance", validator: "publisher-title-v1", matches: match.matches } });
+      if (hints.some(hint => hint.identifier.scope === row.scope && hint.identifier.value === row.symbol)) continue;
+      hints.push({ identifier, matched_text: name, role: "mentioned", confidence: evidence.startsWith("issuer_") ? 0.8 : 0.9,
+        provenance: { source_id: sourceId, validator: "publisher-title-v2", matches: [{ field: "title", text: name, kind: evidence }] } });
     }
     return hints;
   };

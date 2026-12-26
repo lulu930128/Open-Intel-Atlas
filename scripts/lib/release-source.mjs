@@ -9,10 +9,14 @@ export const requiredEntries = [
   ...rootInputs,
   "scripts/atlas-scheduled.pyw", "scripts/atlas-tray-recovery.ps1", "scripts/atlas-tray.ps1",
   "scripts/install-atlas-logon-task.ps1", "scripts/start-atlas-tray.vbs", "scripts/run-atlas.ps1",
+  "src/documents/projection.js", "src/documents/timeline.js", "src/atlasTopics.js",
+  "src/atlasHttpWorker.js", "src/atlasRecovery.js", "src/sources/expanded/index.js",
   "src/atlasServer.js", "src/atlasSearchReader.js", "src/atlasSearchWorker.js",
-  "src/atlasCollectionWorker.js", "src/newsroom/editionWorker.js",
+  "src/atlasCollectionWorker.js", "src/newsroom/editionWorker.js", "src/newsroom/daily.js",
+  "src/entities/tracking.js", "src/entities/trackingSchema.js", "src/entities/trackingRules.js", "src/entities/trackingRead.js",
   "public/index.html", "public/domain.html", "public/stocks.html", "public/macro.html",
-  "public/atlas.html", "public/atlas/world-countries-lite.geojson"
+  "public/atlas.html", "public/atlas/world-countries-lite.geojson",
+  "public/wire.html", "public/wire.css", "public/wire.js"
 ];
 
 const protectedPath = /(?:^|\/)(?:node_modules|data|logs|\.tmp|temp|__pycache__)(?:\/|$)|(?:^|\/)\.env(?:\.|$)|\.(?:db|sqlite3?|pyc|log)(?:-(?:wal|shm|journal))?$/i;

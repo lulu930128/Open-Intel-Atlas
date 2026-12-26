@@ -47,7 +47,7 @@ test("schema v1 database upgrades to current schema without losing source runs",
     legacy.close();
 
     const store = openAtlasStore(dbPath);
-    assert.equal(store.getStats().schema_version, 13);
+    assert.equal(store.getStats().schema_version, 16);
     assert.equal(store.getStats().source_runs, 1);
     assert.equal(store.db.prepare("SELECT status FROM source_runs WHERE id = ?").get("run:legacy").status, "success");
     const sourceColumns = store.db.prepare("PRAGMA table_info(sources)").all().map((column) => column.name);
@@ -111,7 +111,8 @@ test("catch-up windows are bounded and latest-only gaps remain explicit", () => 
     now,
     24 * 60 * 60 * 1000
   );
-  assert.equal(window.from, "2026-08-22T12:00:00.000Z");
+  assert.equal(window.from, "2026-08-20T11:55:00.000Z");
+  assert.equal(window.to, "2026-08-21T11:55:00.000Z");
   assert.equal(window.gapStatus, "recoverable_partial");
 
   const latestOnly = buildCatchupWindow(
@@ -120,7 +121,7 @@ test("catch-up windows are bounded and latest-only gaps remain explicit", () => 
     now,
     24 * 60 * 60 * 1000
   );
-  assert.equal(latestOnly.gapStatus, "unrecoverable");
+  assert.equal(latestOnly.gapStatus, "bounded");
 
   const failed = computeScheduleOutcome({
     result: { status: "failed" },

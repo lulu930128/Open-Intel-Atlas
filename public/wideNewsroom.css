@@ -315,3 +315,13 @@ body[data-page='atlas'] .world-map.full { border-radius:var(--radius); backgroun
  html { scroll-behavior:auto; }
  *,*::before,*::after { animation:none!important; transition:none!important; }
 }
+
+.daily-desk { padding:16px 0; overflow-wrap:anywhere; }
+.daily-desk small { font-size:13px; font-weight:400; display:inline-block; }
+.daily-grid { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:24px; }
+.daily-grid summary { cursor:pointer; padding:6px 0; display:flex; justify-content:space-between; gap:8px; font-size:14px; }
+.daily-grid summary::before { content:"＋"; }
+.daily-grid details[open] summary::before { content:"－"; }
+.daily-grid summary b { margin-right:auto; }
+.daily-grid a { text-decoration:underline; }
+.daily-grid p { margin:6px 0 12px; line-height:1.65; }

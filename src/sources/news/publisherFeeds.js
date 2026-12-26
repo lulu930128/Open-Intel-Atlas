@@ -9,7 +9,67 @@ const cna = {
   homepage: "https://www.cna.com.tw/", docsUrl: "https://www.cna.com.tw/about/rss.aspx",
   policy: "Personal RSS. Preserve the complete CNA dateline and lead, original title, credit and link."
 };
+const ltn = {
+  publisher: "自由時報", publisherKey: "ltn.com.tw", country: "TW", language: "zh-TW",
+  rights: "headline", homepage: "https://news.ltn.com.tw/", docsUrl: "https://service.ltn.com.tw/RSS",
+  policy: "Personal non-commercial RSS. Preserve the original headline, link and attribution."
+};
+const yahoo = {
+  publisher: "Yahoo股市", publisherKey: "unknown", country: "TW", language: "zh-TW", domain: "finance",
+  rights: "headline", homepage: "https://tw.stock.yahoo.com/", docsUrl: "https://tw.stock.yahoo.com/rss-help",
+  minutes: 5, discovery: true, linkedHosts: ["tw.news.yahoo.com"],
+  policy: "Personal non-commercial RSS. Unmodified headline and link, credit Yahoo股市. Discovery only, original publisher unknown."
+};
 const sources = [
+  ...[
+    ["lifehealth", "生活", "life"], ["social", "社會", "life"], ["local", "地方", "life"],
+    ["culture", "文化", "culture"], ["sport", "運動", "culture"], ["stars", "娛樂", "culture"]
+  ].map(([slug, label, section]) => ({
+    ...cna, id: "cna-" + slug, name: "中央通訊社" + label + "新聞", section, general: true,
+    feed: "https://feeds.feedburner.com/rsscna/" + slug, minutes: 15
+  })),
+  { ...ltn, id: "ltn-latest", name: "自由時報即時新聞", section: "latest", general: true,
+    linkedHosts: ["talk", "sports", "health", "ent", "estate", "art", "auto", "3c", "features", "playing", "food", "istyle", "ec", "stock"].map(h => h + ".ltn.com.tw"),
+    feed: "https://news.ltn.com.tw/rss/all.xml", minutes: 5 },
+  { ...ltn, id: "ltn-world", name: "自由時報國際新聞", domain: "politics",
+    feed: "https://news.ltn.com.tw/rss/world.xml", minutes: 10 },
+  { ...ltn, id: "ltn-defense", name: "自由時報軍武新聞", domain: "politics",
+    feed: "https://news.ltn.com.tw/rss/def.xml", minutes: 15 },
+  { ...yahoo, id: "yahoo-tw-latest", name: "Yahoo股市最新新聞", feed: "https://tw.stock.yahoo.com/rss?category=news" },
+  { ...yahoo, id: "yahoo-tw-market", name: "Yahoo股市台股動態", feed: "https://tw.stock.yahoo.com/rss?category=tw-market" },
+  { ...yahoo, id: "yahoo-tw-international", name: "Yahoo股市國際財經", feed: "https://tw.stock.yahoo.com/rss?category=intl-markets" },
+  { ...cna, id: "cna-politics", name: "中央通訊社政治新聞", domain: "politics",
+    feed: "https://feeds.feedburner.com/rsscna/politics", minutes: 11 },
+  { ...cna, id: "cna-mainland", name: "中央通訊社兩岸新聞", domain: "politics",
+    feed: "https://feeds.feedburner.com/rsscna/mainland", minutes: 17 },
+  { id: "ltn-finance", name: "自由財經", domain: "finance", country: "TW", language: "zh-TW",
+    publisher: "自由時報・自由財經", publisherKey: "ltn.com.tw", homepage: "https://ec.ltn.com.tw/",
+    docsUrl: "https://service.ltn.com.tw/RSS", feed: "https://news.ltn.com.tw/rss/business.xml",
+    minutes: 5, rights: "headline", policy: "Personal non-commercial RSS. Original headline, publisher credit and link only." },
+  { id: "twse-news", name: "臺灣證券交易所新聞", domain: "finance", country: "TW", language: "zh-TW",
+    agency: true, publisher: "臺灣證券交易所", homepage: "https://www.twse.com.tw/",
+    docsUrl: "https://www.twse.com.tw/zh/terms/rss.html", feed: "https://www.twse.com.tw/rwd/zh/news/feed?type=rss",
+    minutes: 10, rights: "headline", policy: "Exchange news for personal reading only. Separate from listed issuer disclosures." },
+  { id: "tw-trade-press", name: "經濟部國際貿易署新聞稿", domain: "finance", country: "TW", language: "zh-TW",
+    agency: true, publisher: "經濟部國際貿易署", homepage: "https://www.trade.gov.tw/",
+    docsUrl: "https://www.trade.gov.tw/RSS.aspx", feed: "https://www.trade.gov.tw/RSS/List.aspx?nodeID=40",
+    minutes: 30, rights: "headline", policy: "Agency press headlines and links. Not a complete export control register." },
+  { id: "boj-news", name: "日本銀行最新消息", domain: "finance", country: "JP", agency: true,
+    publisher: "Bank of Japan", homepage: "https://www.boj.or.jp/en/", docsUrl: "https://www.boj.or.jp/en/tips.htm",
+    feed: "https://www.boj.or.jp/en/rss/whatsnew.xml", minutes: 5, rights: "headline",
+    policy: "Official headline and link. Includes research and operational notices, not just policy decisions." },
+  { id: "ecb-press", name: "歐洲央行新聞與演講", domain: "finance", country: "EU", agency: true,
+    publisher: "European Central Bank", homepage: "https://www.ecb.europa.eu/",
+    docsUrl: "https://www.ecb.europa.eu/home/html/rss.en.html", feed: "https://www.ecb.europa.eu/rss/press.html",
+    minutes: 5, rights: "headline", policy: "ECB press, speech and interview headlines with original links." },
+  { id: "samsung-semiconductors", name: "Samsung 半導體新聞室", domain: "technology", country: "KR", firstParty: true,
+    publisher: "Samsung Electronics", homepage: "https://news.samsung.com/global/",
+    docsUrl: "https://news.samsung.com/global/terms", feed: "https://news.samsung.com/global/category/products/semiconductors/feed",
+    minutes: 30, rights: "headline", policy: "Personal informational use. Original headline and link only." },
+  { id: "sk-hynix-newsroom", name: "SK hynix 新聞室", domain: "technology", country: "KR", firstParty: true,
+    publisher: "SK hynix", homepage: "https://news.skhynix.com/en/", docsUrl: "https://news.skhynix.com/en/terms-of-use/",
+    feed: "https://news.skhynix.com/en/feed/", minutes: 30, rights: "headline", defaultEnabled: false,
+    policy: "Disabled pending explicit permission for automated RSS access and retention. Headline and link only." },
   { ...cna, id: "cna-technology", name: "中央通訊社科技新聞", domain: "technology",
     feed: "https://feeds.feedburner.com/rsscna/technology", minutes: 23 },
   { ...cna, id: "cna-world", name: "中央通訊社國際新聞", domain: "politics",
@@ -76,16 +136,22 @@ function articleCredit(def, item) {
   return { author, summary, local: true };
 }
 
-function projectItem(def, source, item, fetchedAt) {
+function projectItem(def, source, item, fetchedAt, matchTitle) {
   // Undefined marks feed drift/malformed rows. Null means ineligible by policy.
   const time = toIsoTimestamp(item.publishedAt);
   if (!time || time > fetchedAt || !/(?:Z|GMT|UTC|[+-]\d\d:?\d\d)$/i.test(item.publishedAt)) return undefined;
   // A feed may retain old articles syndicated from other sites. An out-of-
   // window entry is ineligible before its publisher is considered.
   if (Date.parse(fetchedAt) - Date.parse(time) > 7 * 86400000) return null;
-  const url = URL.parse(item.link);
-  if (!item.title || item.title.length >= 1000 || !url || url.origin !== new URL(def.homepage).origin
-      || url.username || url.password || url.search || url.hash || url.pathname === "/") return undefined;
+  const url = def.id === "twse-news" && /^\/rwd\/zh\/news\/newsDetail\/[a-z0-9]+$/i.test(item.link)
+    ? URL.parse(item.link, def.homepage) : URL.parse(item.link);
+  if (url?.protocol === "http:" && ["tw-trade-press", "boj-news"].includes(def.id)) url.protocol = "https:";
+  const tradeLink = def.id === "tw-trade-press" && url && /^\/Pages\/Detail\.aspx\?nodeid=40&pid=\d+$/i.test(url.pathname + url.search);
+  const linked = url?.protocol === "https:" && !url.port && def.linkedHosts?.includes(url.hostname);
+  if (!item.title || item.title.length >= 1000 || !url || (!linked && url.origin !== new URL(def.homepage).origin)
+      || url.username || url.password || (url.search && !tradeLink) || url.hash || url.pathname === "/") return undefined;
+  // Leave finance, international and military URLs to the dedicated editions.
+  if (def.id === "ltn-latest" && (url.hostname === "ec.ltn.com.tw" || /^\/news\/(world|def)\//.test(url.pathname))) return null;
   // CNA sometimes includes /news/afe stories in its technology feed. Preserve
   // the original company-title matcher and canonical owner in cna-finance.
   if (def.rights === "cna" && !/^\/news\/(?!afe\/)[a-z]+\/\d+\.aspx$/i.test(url.pathname)) return null;
@@ -94,13 +160,17 @@ function projectItem(def, source, item, fetchedAt) {
   if (!credit) return null;
   const updatedOnly = def.atom && !readTag(item.raw, "published");
   return createIntelDocument(source, {
-    externalId: item.link, canonicalUrl: item.link, title: item.title, summary: credit.summary,
+    externalId: item.link, canonicalUrl: url.href, title: item.title, summary: credit.summary,
     publishedAt: updatedOnly ? null : time, observedAt: time, fetchedAt,
-    author: credit.author, publisher: def.publisher,
+    author: credit.author, publisher: def.discovery ? "Unknown publisher" : def.publisher,
     publisherKey: def.publisherKey || url.hostname.replace(/^www\./, ""),
-    language: def.language || "en", domains: [{ domain: def.domain, confidence: 0.85 }],
+    language: def.language || "en", domains: def.general ? [] : [{ domain: def.domain, confidence: 0.85 }],
     rawMetadata: {
       source_feed: def.feed, publisher_country: def.country, timestamp_semantics: updatedOnly ? "updated" : "published",
+      ...(def.general && { domain_hints: [], event_eligible: false, evidence_support: false }),
+      ...(def.discovery && { discovery_provider: "Yahoo Taiwan Stock", discovery_source_id: source.id,
+        event_eligible: false, evidence_support: false, discovered_url: url.href }),
+      ...(matchTitle && { entity_hints: matchTitle(item.title) }),
       rights: {
         usage_context: "personal_noncommercial", full_text_stored: false, attribution_required: true,
         advertising_allowed: false, source_link_required: true, requires_unmodified_display: !credit.local,
@@ -111,7 +181,7 @@ function projectItem(def, source, item, fetchedAt) {
   }, fetchedAt);
 }
 
-async function readFeed(def, { source, http, now }) {
+async function readFeed(def, { source, http, now, matchTitle }) {
   const startedAt = now();
   const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0, conditional: "successful_only" });
   const finishedAt = now();
@@ -122,7 +192,7 @@ async function readFeed(def, { source, http, now }) {
   if (!/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
   const items = parseFeedItems(response.data);
   if (!items.length) throw new Error("No parseable newsroom entries");
-  const projected = items.slice(0, 40).map(item => projectItem(def, source, item, finishedAt));
+  const projected = items.slice(0, def.discovery ? 50 : 40).map(item => projectItem(def, source, item, finishedAt, matchTitle));
   const malformed = projected.filter(item => item === undefined).length;
   if (malformed === projected.length) throw new Error("Newsroom feed has no valid dated publisher links");
   const documents = dedupeDocuments(projected);
@@ -151,13 +221,17 @@ async function readFeed(def, { source, http, now }) {
 
 export const newsroomFeeds = sources.map(def => ({
   id: def.id, name: def.name, providerType: def.atom ? "atom" : "rss",
-  sourceClass: def.agency ? "official_feed" : def.firstParty ? "issuer_newsroom" : "publisher",
-  authorityClass: def.agency ? "official" : def.firstParty ? "primary_statement" : "professional_media",
+  sourceClass: def.discovery ? "news_aggregator" : def.agency ? "official_feed" : def.firstParty ? "issuer_newsroom" : "publisher",
+  authorityClass: def.discovery ? "aggregator" : def.agency ? "official" : def.firstParty ? "primary_statement" : "professional_media",
   documentType: def.agency ? "official_statement" : "news",
-  domains: [def.domain], languages: [def.language || "en"], countries: def.agency ? [def.country] : [],
+  domains: def.general ? [] : [def.domain],
+  languages: [def.language || "en"], countries: def.agency ? [def.country] : [],
   homepage: def.homepage, docsUrl: def.docsUrl, attribution: def.publisher, policyNote: def.policy,
-  allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: true, requiredConfig: [],
+  allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: def.defaultEnabled ?? true, requiredConfig: [],
   cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: "latest_only",
-  coverage: { guarantee: "best_effort", notes: "Latest feed only. At most 40 items, last seven days, subject to rights." },
+  newsSection: def.section || def.domain,
+  matchPublisherTitle: def.language === "zh-TW" && !def.agency,
+  coverage: { guarantee: "best_effort", notes: "Latest feed only. Last seven days, subject to rights.",
+    ...(def.language === "zh-TW" && !def.agency && { capabilities: ["company.news"], markets: ["TWSE", "TPEX"] }) },
   run: context => readFeed(def, context)
 }));

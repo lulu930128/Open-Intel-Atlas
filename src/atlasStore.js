@@ -1,3 +1,4 @@
+import { recoveryRows } from "./atlasRecovery.js";
 import { randomUUID } from "node:crypto";
 import { createRawArchive } from "./rawArchive.js";
 import { bindExternalRaw } from "./externalRawArchive.js";
@@ -7,7 +8,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { boundedJson, parseJson, redactUrl, stableId } from "./core/utils.js";
-import { macroChangeRow } from "./macro/changeJournal.js";
+import { capture, preserveBaseline, recordLinks } from "./entities/evidence.js";
+import { macroChangeRow, macroProducers } from "./macro/changeJournal.js";
 import { initializeAtlasSchema } from "./atlasSchema.js";
 import { publicSourceDefinition } from "./sources/definition.js";
 import { applyEffectiveMediaPolicy, selectRepresentativeMedia } from "./documents/media.js";
@@ -64,6 +66,31 @@ class AtlasStore {
 
   saveMacroBatch(batch, lineage) {
     return this.transaction(() => saveMacroBatch(this, batch, lineage));
+  }
+
+  dailyDocuments(company, sources, since, now) {
+    const filings = ["twse-material-info","sec-current-filings","sec-issuer-submissions"];
+    const direct = sources.filter(id => !filings.includes(id));
+    const marks = direct.map(() => "?").join(",");
+    const selected = sources.map(() => "?").join(",");
+    return this.db.prepare(`
+      SELECT ${NEWSROOM_DOCUMENT}, d.first_seen_at, d.external_id,
+        json_extract(d.raw_metadata_json,'$.document_type') AS federal_type
+      FROM documents d JOIN sources s ON d.source_id=s.id
+      WHERE d.id IN (
+        SELECT id FROM documents WHERE source_id IN (${marks})
+        UNION SELECT document_id FROM document_entity_mentions WHERE entity_id=? AND role='issuer'
+      ) -- Unary + keeps SQLite on document IDs instead of scanning all SEC filings per issuer.
+      AND +d.source_id IN (${selected}) AND d.first_seen_at BETWEEN ? AND ?
+        AND (d.published_at IS NULL OR d.published_at<=?)
+      ORDER BY COALESCE(d.published_at,d.first_seen_at) DESC,d.id
+    `).all(...direct, company, ...sources, since, now, now);
+  }
+
+  priorReading(indicator, period, now) {
+    return this.db.prepare(`SELECT actual,reference_period FROM macro_observations
+      WHERE indicator_id=? AND reference_period<? AND fetched_at<=?
+      ORDER BY period_end DESC, sequence DESC LIMIT 1`).get(indicator,period,now);
   }
 
   listMacroReleases(filters) { return listMacroReleases(this.db, filters); }
@@ -980,6 +1007,7 @@ class AtlasStore {
 
   replaceDocumentEntityMentions(documentId, mentions, unresolved, lineage, resolutionRunId, now = new Date().toISOString()) {
     this.transaction(() => {
+      preserveBaseline(this.db,documentId);
       this.db.prepare("DELETE FROM document_entity_mentions WHERE document_id = ?").run(documentId);
       this.db.prepare("DELETE FROM unresolved_entity_mentions WHERE document_id = ? AND resolved_at IS NULL").run(documentId);
       const mentionStatement = this.db.prepare(`
@@ -1002,6 +1030,7 @@ class AtlasStore {
         stableId("unresolved", `${documentId}|${item.normalized_text}|${resolutionRunId}`), documentId,
         item.mention_text, item.normalized_text, item.reason, boundedJson(item.candidates || []), resolutionRunId, now
       );
+      recordLinks(this.db,documentId,lineage,resolutionRunId);
     });
   }
 
@@ -1048,22 +1077,63 @@ class AtlasStore {
   }
 
   upsertDocument(document, runId, rawFetchId, now = new Date().toISOString()) {
-    return this.transaction(() => this._upsertDocument(document, runId, rawFetchId, now));
+    return this.transaction(() => {
+      const saved = this._upsertDocument(document, runId, rawFetchId, now);
+      if (!saved.observationOnly) capture(this.db,saved.document.id,
+        document.raw_metadata?.macro_release_id ? "macro" : "pending",
+        {sourceId: document.source_id,sourceRunId: runId ?? null,rawFetchId: rawFetchId ?? null});
+      return saved;
+    });
+  }
+
+  recentPublisherDocuments(sourceId, since) {
+    return this.db.prepare(`SELECT id FROM documents WHERE source_id=? AND document_type='news'
+      AND observed_at>=? ORDER BY observed_at DESC LIMIT 500`).all(sourceId, since);
+  }
+
+  updatePublisherHints(id, matchTitle) {
+    const row = this.db.prepare("SELECT title, source_id, source_run_id, raw_fetch_id, raw_metadata_json FROM documents WHERE id=?").get(id);
+    if (!row) return null;
+    const hints = matchTitle(row.title);
+    const original = parseJson(row.raw_metadata_json, {});
+    if (!hints.length && !original.entity_hints?.length) return null;
+    const metadata = mergeDocumentMetadata(original, { entity_hints: hints }, row.source_id);
+    const encoded = JSON.stringify(metadata);
+    if (encoded === row.raw_metadata_json || encoded.length > 32000) return null;
+    this.db.prepare("UPDATE documents SET raw_metadata_json=? WHERE id=?").run(encoded, id);
+    return { document: this.getDocument(id, true),
+      lineage: { sourceId: row.source_id, sourceRunId: row.source_run_id, rawFetchId: row.raw_fetch_id },
+      stories: this.db.prepare("SELECT story_id FROM story_documents WHERE document_id=?").all(id) };
   }
 
   _upsertDocument(document, runId, rawFetchId, now = new Date().toISOString()) {
     document = withDocumentClassification(document);
-    const byId = this.db.prepare("SELECT id, source_id, raw_metadata_json FROM documents WHERE id = ?").get(document.id);
+    const byId = this.db.prepare("SELECT id, source_id, title, raw_metadata_json FROM documents WHERE id = ?").get(document.id);
     const byDedupe = byId
       ? null
-      : this.db.prepare("SELECT id, source_id, raw_metadata_json FROM documents WHERE source_id = ? AND dedupe_key = ? ORDER BY first_seen_at LIMIT 1").get(document.source_id, document.dedupe_key);
+      : this.db.prepare("SELECT id, source_id, title, raw_metadata_json FROM documents WHERE source_id = ? AND dedupe_key = ? ORDER BY first_seen_at LIMIT 1").get(document.source_id, document.dedupe_key);
     const byCanonical = byId || byDedupe || !document.canonical_url
       ? null
-      : this.db.prepare("SELECT id, source_id, raw_metadata_json FROM documents WHERE canonical_url = ? ORDER BY first_seen_at, id LIMIT 1").get(document.canonical_url);
+      : this.db.prepare("SELECT id, source_id, title, raw_metadata_json FROM documents WHERE canonical_url = ? ORDER BY first_seen_at, id LIMIT 1").get(document.canonical_url);
     const existing = byId || byDedupe || byCanonical;
     const id = existing?.id || document.id;
     const inserted = !existing;
+    if (existing) preserveBaseline(this.db,id);
     if (byCanonical && byCanonical.source_id !== document.source_id) {
+      // Keep a single article. A ticker feed may discover the same Yahoo URL
+      // after a section feed (or vice versa). Only transfer matching evidence.
+      const original = parseJson(byCanonical.raw_metadata_json, {});
+      const incoming = document.raw_metadata;
+      if (original.discovery_provider === "Yahoo Taiwan Stock" && incoming.discovery_provider === original.discovery_provider
+          && byCanonical.title === document.title) {
+        const { entity_hints, entity_hint_retractions, target_relevance, discovery_targets } = incoming;
+        const merged = mergeDocumentMetadata(original, { entity_hints, entity_hint_retractions, target_relevance, discovery_targets }, document.source_id);
+        const encoded = JSON.stringify(merged);
+        if (encoded.length <= 32000 && encoded !== byCanonical.raw_metadata_json) {
+          this.db.prepare("UPDATE documents SET raw_metadata_json=?,last_seen_at=? WHERE id=?").run(encoded, now, id);
+          return { inserted: false, linksOnly: true, document: this.getDocument(id, true) };
+        }
+      }
       // The fast feed can arrive before the issuer master. Keep the original
       // Document and add the submission details and resolved issuer on replay.
       if (byCanonical.source_id === "sec-current-filings" && document.source_id === "sec-issuer-submissions") {
@@ -1079,7 +1149,13 @@ class AtlasStore {
       }
       return { inserted: false, observationOnly: true, document: this.getDocument(byCanonical.id, true) };
     }
-    const metadata = mergeDocumentMetadata(parseJson(existing?.raw_metadata_json, {}), document.raw_metadata || {}, document.source_id);
+    const prior = parseJson(existing?.raw_metadata_json, {});
+    if (prior.discovery_provider === "Yahoo Taiwan Stock" && existing.title !== document.title) {
+      // Independently observed ticker scopes own their own retractions.
+      prior.entity_hints = (prior.entity_hints || []).filter(hint =>
+        !["publisher-title-v1", "publisher-title-v2"].includes(hint.provenance?.validator));
+    }
+    const metadata = mergeDocumentMetadata(prior, document.raw_metadata || {}, document.source_id);
     const location = metadata.location || null;
     const promotionDecision = evaluateDocumentPromotion(document, now);
     const statement = this.db.prepare(`
@@ -1718,9 +1794,10 @@ class AtlasStore {
       )
       ORDER BY s.enabled DESC, s.name
     `).all();
+    const recovery = recoveryRows(this.db);
     return rows.map(row => ({
       id: row.id, domains: parseJson(row.domains_json, []),
-      enabled: Boolean(row.enabled), cadence_ms: Number(row.cadence_ms), health: sourceHealth(row)
+      enabled: Boolean(row.enabled), cadence_ms: Number(row.cadence_ms), health: sourceHealth(row, recovery.get(row.id))
     }));
   }
 
@@ -1745,7 +1822,8 @@ class AtlasStore {
       FROM sources s LEFT JOIN source_schedule_state ss ON ss.source_id = s.id
       ORDER BY s.enabled DESC, s.name
     `).all();
-    return rows.map(sourceRow);
+    const recovery = recoveryRows(this.db);
+    return rows.map(row => sourceRow(row, recovery.get(row.id) || null));
   }
 
   listDocuments(filters = {}) {
@@ -1809,7 +1887,7 @@ class AtlasStore {
           (SELECT json_group_array(json_object('domain', dd3.domain, 'confidence', dd3.confidence))
            FROM story_documents sd3 JOIN document_domains dd3 ON dd3.document_id = sd3.document_id
            WHERE sd3.story_id = s.id) AS domains_json
-        FROM stories s LEFT JOIN documents d ON d.id = s.representative_document_id
+        FROM stories s ${textScan(filters,this.db,"idx_stories_search")} LEFT JOIN documents d ON d.id = s.representative_document_id
         WHERE ${clauses.join(" AND ")}
         ORDER BY s.last_seen_at DESC, s.id DESC LIMIT ?
       `)
@@ -1866,8 +1944,10 @@ class AtlasStore {
   listStoryUpdates(filters = {}) {
     const limit = clampLimit(filters.limit);
     const afterSequence = Math.max(0, Number(filters.after_sequence) || 0);
-    const clauses = ["sequence > ?"];
-    const values = [afterSequence];
+    // Keep the sequence range scan. The producer/key index would require a full sort.
+    const readable = ["story_updates", ...macroProducers];
+    const clauses = ["sequence > ?", "+producer IN (" + readable.map(() => "?").join(",") + ")"];
+    const values = [afterSequence,...readable];
     const recent = filters.before_sequence != null;
     if (recent) {
       clauses.push("sequence < ?");
@@ -1910,7 +1990,7 @@ class AtlasStore {
     return {
       items: selected.map(row => row.producer === "story_updates"
         ? { ...storyUpdateRow(this.db.prepare("SELECT * FROM story_updates WHERE id=?").get(row.evidence_key)), sequence: row.sequence }
-        : macroChangeRow(this.db, row)),
+        : decodeMacro(this.db, row)),
       after_sequence: afterSequence,
       next_sequence: nextSequence,
       min_sequence: Number(bounds.min_sequence || 0),
@@ -1943,7 +2023,7 @@ class AtlasStore {
         AND (e.occurred_at IS NULL OR e.occurred_at <= ?)
         AND (d.published_at IS NULL OR d.published_at <= ?)
         AND d.source_id NOT IN ('sec-current-filings', 'sec-issuer-submissions', 'osv-dev', 'cisa-kev')
-      ORDER BY e.last_updated_at DESC, e.id DESC LIMIT 240
+      ORDER BY e.last_updated_at DESC, e.id DESC
     `).all(domain, from, now, now, now);
   }
 
@@ -2016,7 +2096,7 @@ class AtlasStore {
                   'reason_codes', json(rr.reason_codes_json), 'evidence', json(rr.evidence_json),
                   'method', rr.method, 'version', rr.version, 'evaluated_at', rr.evaluated_at
                 )) FROM event_regional_relevance rr WHERE rr.event_id = e.id) AS regional_relevance_json
-        FROM events e
+        FROM events e ${textScan(filters)}
         LEFT JOIN documents d ON d.id = e.representative_document_id
         LEFT JOIN sources s ON s.id = d.source_id
          LEFT JOIN event_locations el ON el.event_id = e.id AND el.is_primary = 1
@@ -2120,9 +2200,9 @@ class AtlasStore {
       values.push(filters.type);
     }
     if (filters.q) {
-      clauses.push(`(canonical_name LIKE ? OR EXISTS (SELECT 1 FROM entity_aliases ea WHERE ea.entity_id = entities.id AND ea.alias LIKE ?)
-        OR EXISTS (SELECT 1 FROM entity_relations er JOIN entity_identifiers ei ON ei.entity_id = er.to_entity_id
-          WHERE er.from_entity_id = entities.id AND er.relation_type = 'listed_as' AND er.status = 'active'
+      clauses.push(`(canonical_name LIKE ? OR entities.id IN (SELECT ea.entity_id FROM entity_aliases ea WHERE ea.alias LIKE ?)
+        OR entities.id IN (SELECT er.from_entity_id FROM entity_relations er JOIN entity_identifiers ei ON ei.entity_id = er.to_entity_id
+          WHERE er.relation_type = 'listed_as' AND er.status = 'active'
             AND ei.namespace = 'ticker' AND ei.status = 'active' AND ei.normalized_value = ?))`);
       values.push(`%${filters.q}%`, `%${filters.q}%`, String(filters.q).trim().toUpperCase());
     }
@@ -2403,7 +2483,10 @@ class AtlasStore {
         ON d.id = mention.document_id
       WHERE (mention.method = 'content_identity_match' OR (mention.role = 'issuer' AND d.source_id IN ('mediatek-newsroom','globalwafers-newsroom')))
         ${scopedEntities ? `AND mention.entity_id IN (${scopedEntities.map(() => "?").join(",") || "NULL"})` : ""}
-        AND d.source_id IN ('yahoo-tw-stock-news','cna-finance','mediatek-newsroom','globalwafers-newsroom') AND d.document_type = 'news'
+        AND d.source_id IN (SELECT src.id FROM sources src
+          WHERE EXISTS (SELECT 1 FROM json_each(src.coverage_json,'$.capabilities') WHERE value='company.news')
+          AND EXISTS (SELECT 1 FROM json_each(src.coverage_json,'$.markets') WHERE value IN ('TWSE','TPEX')))
+        AND d.document_type = 'news'
       GROUP BY mention.entity_id`).all(...(scopedEntities || []));
     const articles = new Map(articleRows.map(row => [row.entity_id, row]));
     const latestRuns = new Map(this.db.prepare(`
@@ -2807,6 +2890,12 @@ class AtlasStore {
       clauses.push("d.source_id = ?");
       values.push(filters.source);
     }
+    if (filters.streamSources) {
+      const ids = filters.streamSources.map(() => "?").join(",") || "NULL";
+      clauses.push(`(d.source_id IN (${ids}) OR EXISTS (SELECT 1 FROM document_observations obs
+        WHERE obs.document_id=d.id AND obs.source_id IN (${ids})))`);
+      values.push(...filters.streamSources, ...filters.streamSources);
+    }
     if (filters.domain) {
       clauses.push("EXISTS (SELECT 1 FROM document_domains dd WHERE dd.document_id = d.id AND dd.domain = ?)");
       values.push(filters.domain);
@@ -2815,25 +2904,27 @@ class AtlasStore {
       clauses.push("d.document_type = ?");
       values.push(filters.document_type);
     }
-    if (filters.from) {
-      clauses.push("COALESCE(d.published_at, d.observed_at, d.fetched_at) >= ?");
-      values.push(filters.from);
-    }
-    if (filters.to) {
-      clauses.push("COALESCE(d.published_at, d.observed_at, d.fetched_at) <= ?");
-      values.push(filters.to);
-    }
     if (filters.q) {
       clauses.push("(d.title LIKE ? OR d.summary LIKE ?)");
       values.push(`%${filters.q}%`, `%${filters.q}%`);
     }
+    if (filters.from) {
+      clauses.push("DOC_CLOCK >= ?");
+      values.push(filters.from);
+    }
+    if (filters.to) {
+      clauses.push("DOC_CLOCK <= ?");
+      values.push(filters.to);
+    }
     if (cursor) {
-      clauses.push("(COALESCE(d.published_at, d.observed_at, d.fetched_at) < ? OR (COALESCE(d.published_at, d.observed_at, d.fetched_at) = ? AND d.id < ?))");
+      clauses.push("(DOC_CLOCK < ? OR (DOC_CLOCK = ? AND d.id < ?))");
       values.push(cursor.time, cursor.time, cursor.id);
     }
+    const selection = documentSelection(this.db, filters, clauses.join(" AND "), [...values, limit + 1]);
     const rows = this.db
       .prepare(`
-      SELECT d.*, s.name AS source_name, s.attribution AS source_attribution, s.policy_note AS source_policy_note,
+      ${selection.prefix}
+      SELECT d.*, ${selection.time} AS page_time, s.name AS source_name, s.attribution AS source_attribution, s.policy_note AS source_policy_note,
         s.authority_class, s.source_class, s.countries_json AS source_countries_json, s.media_policy_json,
           (SELECT json_group_array(json_object('domain', dd.domain, 'confidence', dd.confidence))
            FROM document_domains dd WHERE dd.document_id = d.id) AS domains_json,
@@ -2851,12 +2942,20 @@ class AtlasStore {
             'method', pd.method, 'version', pd.version, 'evaluated_at', pd.evaluated_at,
             'details', json(pd.details_json)
           ) FROM document_promotion_decisions pd WHERE pd.document_id = d.id) AS promotion_decision_json
-        FROM documents d JOIN sources s ON s.id = d.source_id
-        WHERE ${clauses.join(" AND ")}
-        ORDER BY COALESCE(d.published_at, d.observed_at, d.fetched_at) DESC, d.id DESC LIMIT ?
+        FROM ${selection.from} JOIN sources s ON s.id = d.source_id
+        WHERE ${selection.where}
+        ORDER BY page_time DESC, d.id DESC LIMIT ?
       `)
-      .all(...values, limit + 1);
-    return page(rows, limit, (row) => this.documentRow(row, includeMetadata), (row) => row.published_at || row.observed_at || row.fetched_at);
+      .all(...selection.params);
+    const result = page(rows, limit, row => this.documentRow(row, includeMetadata), "page_time");
+    if (filters.streamSources && result.items.length) {
+      const linked = new Set(this.db.prepare("SELECT DISTINCT document_id FROM document_entity_mentions WHERE document_id IN (SELECT value FROM json_each(?))")
+        .all(JSON.stringify(result.items.map(item => item.id))).map(row => row.document_id));
+      for (const item of result.items) {
+        item.companies = linked.has(item.id) ? this.getDocumentCompanyContexts(item.id, ["TWSE", "TPEX", "NASDAQ", "NYSE"]) : [];
+      }
+    }
+    return result;
   }
 
   representativeMediaForStories(storyIds) {
@@ -3018,7 +3117,7 @@ class AtlasStore {
   }
 }
 
-function sourceHealth(row) {
+function sourceHealth(row, recovery) {
   const lastSuccess = Date.parse(row.last_success_at || "");
   const ageMs = Number.isFinite(lastSuccess) ? Math.max(0, Date.now() - lastSuccess) : null;
   const freshnessStatus = !Number.isFinite(lastSuccess)
@@ -3043,12 +3142,13 @@ function sourceHealth(row) {
     last_checked_at: row.last_checked_at || null,
     last_success_at: row.last_success_at || null,
     last_error: row.last_error || null,
-    last_gap_status: row.last_gap_status || "none"
+    last_gap_status: recovery?.gap_status === "unknown" ? "unknown" : row.last_gap_status || "none"
   };
 }
 
-function sourceRow(row) {
+function sourceRow(row, recovery) {
   return {
+    recovery,
     id: row.id,
     name: row.name,
     provider_type: row.provider_type,
@@ -3070,7 +3170,7 @@ function sourceRow(row) {
     cadence_ms: Number(row.cadence_ms),
     timeout_ms: Number(row.timeout_ms),
     health: {
-      ...sourceHealth(row),
+      ...sourceHealth(row, recovery),
       expected_next_at: row.next_due_at || null,
       last_failure_at: row.last_failure_at || null,
       last_item_count: Number(row.last_item_count || 0),
@@ -3133,6 +3233,12 @@ function sourceTargetRow(row) {
 
 export function mergeDocumentMetadata(previous, current, sourceId) {
   const merged = { ...(previous || {}), ...(current || {}) };
+  // An amended notice replaces its assertions. Historical evidence lives in topic_history.
+  if (current?.revision_hash && previous?.revision_hash !== current.revision_hash) {
+    for (const key of ["claims", "withdrawn", "provider_status", "original_url", "original_verified", "reported_announcement_at", "weekly_refresh_unchanged"]) {
+      if (!Object.hasOwn(current,key)) delete merged[key];
+    }
+  }
   if (sourceId === "sec-issuer-submissions" && previous?.filing?.report
       && current?.filing?.accession === previous.filing.accession && current.filing.cik === previous.filing.cik
       && current.filing.report_date === previous.filing.report_date && !current.filing.report) {
@@ -3143,12 +3249,19 @@ export function mergeDocumentMetadata(previous, current, sourceId) {
     merged.target_relevance = { ...(previous?.target_relevance || {}), ...(current?.target_relevance || {}) };
   }
   for (const field of ["entity_hints", "discovery_targets", "tags"]) {
+    if (field === "tags" && current?.revision_hash && current.revision_hash !== previous?.revision_hash) {
+      merged.tags = Array.isArray(current.tags) ? current.tags : [];
+      continue;
+    }
     const old = Array.isArray(previous?.[field]) ? previous[field] : [];
-    const retained = field === "entity_hints" ? old.filter(hint => !retractions.some(retraction => isRetractableNewsHint(hint, retraction))) : old;
+    const retained = field === "entity_hints" ? old.filter(hint => {
+      if (Array.isArray(current.entity_hints) && hint.provenance?.source_id === sourceId
+          && ["publisher-title-v1", "publisher-title-v2"].includes(hint.provenance.validator)) return false;
+      return !retractions.some(retraction => isRetractableNewsHint(hint, retraction));
+    }) : old;
     const values = [...retained, ...(Array.isArray(current?.[field]) ? current[field] : [])];
     if (values.length > 0 || (field === "entity_hints" && retractions.length)) {
-      merged[field] = sourceId === "cna-finance" && field === "entity_hints" ? current[field] || []
-        : values.filter((value, index) => values.findIndex((candidate) => boundedJson(candidate, 2000) === boundedJson(value, 2000)) === index);
+      merged[field] = values.filter((value, index) => values.findIndex(candidate => boundedJson(candidate, 2000) === boundedJson(value, 2000)) === index);
     }
   }
   delete merged.entity_hint_retractions;
@@ -3470,6 +3583,44 @@ function locationRow(row) {
   };
 }
 
+const documentClock = "COALESCE(d.published_at, d.observed_at, d.fetched_at)";
+const announcement = "json_extract(d.raw_metadata_json,'$.reported_announcement_at')";
+const reportedClock = `COALESCE(d.published_at,
+  CASE WHEN json_valid(d.raw_metadata_json) THEN
+    CASE WHEN COALESCE(json_extract(d.raw_metadata_json,'$.time_precision'),'second')
+         NOT IN ('minute','second','millisecond') THEN NULL
+         WHEN ${announcement} GLOB '????-??-??T??:??*Z'
+           OR ${announcement} GLOB '????-??-??T??:??*[+-]??:??'
+      THEN strftime('%Y-%m-%dT%H:%M:%fZ', ${announcement}) END
+  END, d.observed_at, d.fetched_at)`;
+
+// Ordinary results remain ordered by the covering text index. Only the
+// sparse publisher announcements need a different clock. Rank both sets
+// after applying identical filters and the keyset boundary, then merge.
+function documentSelection(db, filters, where, params) {
+  const predicate = clock => where.replaceAll("DOC_CLOCK", clock);
+  const scan = textScan(filters, db, "idx_docs_search");
+  if (!filters.q || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_doc_reported'").get()) {
+    const time = filters.q ? reportedClock : documentClock;
+    return { prefix: "", from: "documents d " + scan, where: predicate(time), time, params };
+  }
+  const prefix = `WITH reported AS MATERIALIZED (
+      SELECT rowid AS rid FROM documents INDEXED BY idx_doc_reported
+      WHERE published_at IS NULL AND json_extract(raw_metadata_json,'$.reported_announcement_at') IS NOT NULL
+    ), ordinary AS MATERIALIZED (
+      SELECT d.rowid AS rid, ${documentClock} AS sort_time FROM documents d ${scan}
+      WHERE ${predicate(documentClock)} AND d.rowid NOT IN (SELECT rid FROM reported)
+      ORDER BY sort_time DESC, d.id DESC LIMIT ?
+    ), matching AS (
+      SELECT rid, sort_time FROM ordinary
+      UNION ALL
+      SELECT d.rowid, ${reportedClock} FROM reported r CROSS JOIN documents d ON d.rowid=r.rid
+      WHERE ${predicate(reportedClock)}
+    )`;
+  return { prefix, from: "matching m CROSS JOIN documents d ON d.rowid=m.rid", time:"m.sort_time",
+    where: "1=1", params:[...params, ...params] };
+}
+
 function page(rows, limit, mapper, timeSelector) {
   const hasMore = rows.length > limit;
   const selected = rows.slice(0, limit);
@@ -3525,6 +3676,22 @@ function latestIso(values) {
 
 // Shared Event predicate: Stories must satisfy all Event constraints on the same
 // linked Event. Every predicate is applied in SQL before pagination/candidate LIMIT.
+// A leading wildcard cannot seek a B-tree. For an unrestricted substring
+// search, walking the latest-time index costs a random table read per row
+// on a miss. Let SQLite scan sequentially and keep its bounded top-N sort.
+// Leave scoped requests free to choose selective source/time/type indexes.
+function textScan(filters, db, index) {
+  const global = filters.q && !filters.source && !filters.streamSources && !filters.domain &&
+    !filters.document_type && !filters.event_type && !filters.from && !filters.to &&
+    !filters.status && !filters.verification && !filters.brief_before;
+  if (!global) return "";
+  // Match directly against ordered text keys. Only fetch wide rows for
+  // matches. Older read-only databases can still scan in physical order.
+  if (index && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(index))
+    return "INDEXED BY " + index;
+  return "NOT INDEXED";
+}
+
 function appendEventFilters(clauses, values, filters, regions) {
   if (filters.domain) {
     clauses.push(filters.domain_match === "primary" ? "e.primary_domain = ?"
@@ -3569,4 +3736,9 @@ function appendEventFilters(clauses, values, filters, regions) {
         AND document.source_id=json_extract(evidence.value,'$.source_id')
       WHERE rr.event_id=e.id AND rr.region_code IN (${placeholders})))`);
   values.push(...countries,...countries);
+}
+
+function decodeMacro(db,row) {
+  if (!macroProducers.includes(row.producer)) throw new Error("Unsupported change producer");
+  return macroChangeRow(db,row);
 }

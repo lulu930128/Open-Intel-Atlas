@@ -107,7 +107,7 @@ test("date-only CBC meetings overlap a midday query without becoming overdue at 
 });
 
 test("issuer RSS excludes non-issuer links and stores metadata only",async()=>{
-  const source=usIssuerNews[0];
+  const source=usIssuerNews.find(entry => entry.id === "apple-newsroom");
   const body='<rss><item><title>Official</title><link>https://www.apple.com/newsroom/story/</link><description>private full text</description></item><item><title>Other</title><link>https://example.org/</link></item></rss>';
   const result=await source.run({source,http:{getText:async()=>({url:source.docsUrl,status:200,data:body,rawPayload:body})},now:()=>new Date().toISOString()});
   assert.equal(result.counts.failed_count,1);

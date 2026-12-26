@@ -16,6 +16,8 @@ const producers = [
   { table: "macro_artifacts", key: "id", type: "'macro_artifact_added'", at: "fetched_at", release: "release_id" }
 ];
 
+export const macroProducers = Object.freeze(producers.map(p => p.table));
+
 function projection(p, prefix) {
   return ["'"+p.table+"'", prefix+"."+p.key, p.type.replace("r.",prefix+"."), "'finance'",
     prefix+"."+p.release, prefix+"."+p.at].join(",");

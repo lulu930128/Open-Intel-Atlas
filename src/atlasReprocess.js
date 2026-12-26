@@ -2,6 +2,9 @@ import { deriveEventForStory } from "./atlasEvents.js";
 import { evaluateDocumentPromotion } from "./atlasPromotion.js";
 import { withDocumentClassification } from "./atlasClassification.js";
 
+// Online topic rebuild has its own cursor and never executes legacy event replay.
+export { rebuildBatch, projectionStatus } from "./documents/projection.js";
+
 const MAX_REPROCESS_ITEMS = 10_000;
 
 // Administrative only. Callers must use an explicitly selected database copy.

@@ -4,10 +4,29 @@
 
 ## 現行儲存結構
 
-[初始化與遷移順序](../../src/atlasSchema.js)目前到 schema 13。舊版檢查點保留當時欄位的引入背景。
+[初始化與遷移順序](../../src/atlasSchema.js)目前到 schema 15。舊版檢查點保留當時欄位的引入背景。
 
 - Schema 12 的[原始資料封存](../../src/rawArchive.js)將原始請求記錄保存在 `raw_fetch_records`，透過 `payload_digest` 和 `raw_payloads` 共用已封存內容，保留 `raw_fetches` 查詢介面。外部封存是額外設定，依[綁定](../../src/externalRawArchive.js)核對主庫路徑與封存身分。
 - Schema 13 的[變更紀錄](../../src/macro/changeJournal.js)以 `atlas_change_sequence` 排定不同資料類型的變更順序。原有故事序號與總經觀測保留在各自的資料模型。使用者透過範圍限定的 `/api/v1/changes` 游標讀取。
+
+## 文件版本與關聯（schema 14）
+
+[證據紀錄](../../src/entities/evidence.js)只在原 Store 寫入。公司修訂由下一階段的處理交易發布。文件更新前先保全既有內容，首次接觸舊資料時以 `legacy_current_only` 標示今日可確認的基準。遷移不掃全庫，也無法重建已被覆蓋的舊稿。
+
+- `ct_evidence` 按來源、原始識別、內容版本與文件定位去重。保留連結、發布／觀測／寫入時間、權利、標題及摘要雜湊與 run、raw 參照。沒有原文時保留 `NO_RAW_REFERENCE`、`RAW_MISSING` 或 `RAW_TRUNCATED`。即使有參照，`RAW_UNVERIFIED` 仍須另驗重建結果。禁止拿現行文件代替舊版。
+- `ct_input` 在同一交易記錄版本進入的順序與處理進度。相同內容重播沿用輸入，A → B → A 再次引用第一份證據。新版接手後，舊版的 pending 或 unresolved 改為 superseded，既有關聯歷史保留。
+- `ct_association` 只追加解析規則與關聯快照，保存待解原因與候選識別。關聯可見時間採實際寫入時間，同時寫入按序號排序。啟動時接續未完成解析，主檔補齊後重試待解身分。讀取不啟動這些工作。
+
+回退演練應先備份 SQLite 主庫及配對 raw，驗證 archive_id、digest 涵蓋及外鍵。停寫後保留三表與共用序列，優先用相容讀者唯讀開啟。若含新 producer，禁止交給舊二分支解碼器。舊庫還原需另對帳備份之後的輸入並重播，raw 降版工具只負責封存格式。
+
+## 公司事項與查核（schema 15）
+
+[遷移](../../src/entities/trackingSchema.js)預設關閉產生器。先驗證實例指紋、舊 changes 解碼與三個讀取契約，再由操作人員切換單列 ct_control.enabled。回退先關閉此欄，待原工作完成當前交易，保留全部資料表。相容版須先過濾可讀 producer 才能排序及分頁。
+
+- 原 Scheduler 執行[分批處理](../../src/entities/tracking.js)。ct_scope 凍結所有公司或證券提及、未解提及及財務公告。ct_work 依關聯序號收增量，保留原因、規則、嘗試次數與重試時間。遍歷結束後仍須對帳工作與封存積欠。
+- ct_listing 記錄系統知道掛牌的時間。ct_item 以公司、計畫、里程碑及種類識別，事實使用 kind=fact。ct_revision 依版次連至同一事項的基準及前版。修訂、ct_change、共用序號及處理結果同交易寫入。ct_support 連到固定證據與關聯。來源異動不回寫過去。
+- [規則](../../src/entities/trackingRules.js)分開公告日程、展望、線索和有限的發行人聲明。法說會更正必須有明確原件，或同一發行人在同一交易所公告的唯一同場地、同分鐘原件。只憑季度或相似標題不配對。沒有原件時保留未配對紀錄。
+- ct_due 使用租約、代次與預期版次。ct_check 分別保留要求區間、實際可核對區間、執行識別和後續文件數。ct_window 保存台灣交易所可驗證的完整日批次。SEC 依目標執行及原介接的近期申報範圍。來源失敗、退避或區間首尾與中間缺口都不推進完整水位。可檢視期間內無新證據仍不確認履約。
 
 ## 分類與公告收斂（schema 8 引入）
 

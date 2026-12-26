@@ -1,7 +1,7 @@
 // Keep bounded, process-local diagnostics. Never retain a raw URL, a query,
 // an article / company identifier, request contents, headers or the client.
-const GROUPS = new Set(["newsroom", "health", "brief", "stories", "documents", "events", "search",
-  "domains", "sources", "macro", "companies", "company-news", "company-disclosures", "company-intelligence",
+const GROUPS = new Set(["timeline","topics","watches","newsroom", "health", "brief", "stories", "documents", "events", "search",
+  "domains", "sources", "macro", "companies", "company-news", "company-disclosures", "company-intelligence", "company-tracking",
   "entities", "changes", "freshness"]);
 const SLOW_MS = 500;
 

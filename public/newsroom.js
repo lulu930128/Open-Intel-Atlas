@@ -8,7 +8,7 @@ import {
   homeScopeFromSearch
 } from "./newsroomPresentationModel.js";
 import { verificationLabel } from "./verificationLabels.js";
-import { newsTime, eventTimeMarkup } from "./newsroomTime.js";
+import { newsTime, eventTimeMarkup, eventDateLabel } from "./newsroomTime.js";
 import { buildEventsPath, buildStoriesPath, buildDomainUrl, withNewsScope, normalizeNewsScope, renderScopeControls, eventScopeMarkup, preserveNavigation, companyStockUrl, assertRegionalResponse } from "./newsroomQueryModel.js";
 
 let homeRequest = 0;
@@ -569,7 +569,7 @@ function renderEventDetail(data) {
     <section class="detail-section" aria-labelledby="event-facts-heading">
       <h3 id="event-facts-heading">事件資訊</h3>
       <div class="detail-facts">
-        ${detailFact("發生／資料時間", formatDateTime(data.occurred_at))}
+        ${detailFact(eventDateLabel(data, "發生／資料時間"), formatDateTime(data.occurred_at))}
         ${detailFact("最後更新", formatDateTime(data.last_updated_at))}
         ${detailFact("驗證狀態", verificationLabel(data.verification_status))}
         ${detailFact("事件等級", severityLabel(data.event_severity))}
@@ -835,6 +835,29 @@ async function loadMarketFeed() {
 }
 document.querySelector("#market-feed").addEventListener("change",loadMarketFeed);
 
+async function loadTracking(signal) {
+  const node = document.getElementById("daily-desk");
+  if (!node) return;
+  try {
+    const daily = (await api("/api/v1/newsroom", signal)).data.daily;
+    if (signal.aborted) return;
+    if (!daily) throw new Error("daily");
+    const date = value => new Date(value).toLocaleString("zh-TW", {timeZone:"Asia/Taipei",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+    const report = item => `<p><b>${escapeHtml(item.stage)}</b>
+      <a target="_blank" rel="noopener noreferrer" href="${escapeHtml(safeUrl(item.representative_url) || "#")}">${escapeHtml(item.title)}</a>
+      <small>${escapeHtml(item.source_attribution || item.representative_source)} · ${item.published_at ? "" : "收錄 "}${date(item.published_at || item.seen)}</small></p>`;
+    const group = (title, topics) => `<div><h3>${title}</h3>${topics.map(t => `<details>
+      <summary><b>${escapeHtml(t.name)}</b> ${t.gaps.length || t.limited ? "查核受限" : t.reports.length ? date(t.reports[0].published_at || t.reports[0].seen) : "未取得"}</summary>
+      ${t.reports.map(report).join("") || "近 31 天無符合條件的資料"}${escapeHtml(t.gaps.join("、"))}</details>`).join("")}</div>`;
+    node.innerHTML = `<h2>每日情報 <small>台北 ${date(daily.at)} 核對 · 各列最近三筆</small></h2>
+      <div class="daily-grid">${group("公司公告", daily.topics.filter(t => t.kind === "company"))}
+      ${group("政策動態", daily.topics.filter(t => t.kind === "policy"))}
+      <div><h3>晨報回看</h3>${daily.archive.map(a => `<details><summary>${date(a.at)} 出刊</summary>
+      ${a.reports.map(report).join("") || "無符合條件的稿件"}${a.gaps.length ? "查核受限 " + escapeHtml(a.gaps.join("、")) : ""}</details>`).join("") || "每日 07:30 起出刊"}</div></div>`;
+  } catch { if (signal.aborted) return; node.textContent = "每日情報暫時無法讀取，其他新聞仍可瀏覽。"; }
+  node.hidden = false;
+}
+
 async function loadHome() {
   const feed = document.querySelector("#market-feed");
   if (state.presentation === "us_focus" && ["cna-finance","tpex-material-info","twse-material-info"].includes(feed.value)) feed.value="fed-board-press";
@@ -844,6 +867,7 @@ async function loadHome() {
   homeController?.abort();
   homeController = new AbortController();
   const { signal } = homeController;
+  void loadTracking(signal);
   const scope = { ...state.scope };
   state.briefLoading = true;
   state.briefEnvelope = state.eventsEnvelope = state.storiesEnvelope = null;
