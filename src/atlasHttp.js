@@ -35,7 +35,7 @@ async function request(url, options, config) {
     try {
       const response = await fetch(requestUrl, {
         method: "GET",
-        redirect: options.userAgent ? "error" : "follow",
+        redirect: options.userAgent || options.redirect === "error" ? "error" : "follow",
         headers: {
           Accept: options.accept || (options.parse === "json" ? "application/json" : "text/plain, application/xml, application/atom+xml, application/rss+xml, */*"),
           "User-Agent": options.userAgent || config.userAgent,

@@ -5,7 +5,7 @@ import { classifyTopics, topicCatalog, TOPIC_VERSION, classifyDocument } from ".
 const ids = input => classifyTopics(input).topics.map(t => t.id);
 const objects = title => classifyTopics({title}).objects.map(o => o.id);
 test("stable catalogue and independent legacy domains", () => {
-  assert.equal(TOPIC_VERSION, "1.1.1");
+  assert.equal(TOPIC_VERSION, "1.1.2");
   assert.equal(new Set(topicCatalog.map(t => t.id)).size, 122);
   assert.equal(new Set(topicCatalog.map(t => t.groupId)).size, 14);
   assert.equal(classifyTopics({}).unknownReason, "no_content");

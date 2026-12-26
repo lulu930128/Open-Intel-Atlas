@@ -1,4 +1,4 @@
-import { recoveryRows } from "./atlasRecovery.js";
+import { recoveryRows, seedLegacyDocWindows } from "./atlasRecovery.js";
 import { randomUUID } from "node:crypto";
 import { createRawArchive } from "./rawArchive.js";
 import { bindExternalRaw } from "./externalRawArchive.js";
@@ -546,6 +546,7 @@ class AtlasStore {
             enableState.run(nextDueAt, now, source.id);
           }
         }
+        if (source.enabled && source.id === "gdelt-doc") seedLegacyDocWindows(this.db, source, now);
       }
     });
   }
@@ -599,11 +600,13 @@ class AtlasStore {
     if (ids.length === 0) return 0;
     const statement = this.db.prepare(`
       UPDATE source_schedule_state SET next_due_at = ?, backoff_until = NULL, updated_at = ?
-      WHERE source_id = ?
+      WHERE source_id = ? AND lease_owner IS NULL
+        AND NOT EXISTS (SELECT 1 FROM source_recovery r WHERE r.source_id=source_schedule_state.source_id
+          AND (r.provider_retry_at > ? OR (r.source_id='gdelt-doc' AND r.local_retry_at > ?)))
     `);
     let changes = 0;
     this.transaction(() => {
-      for (const sourceId of ids) changes += statement.run(now, now, sourceId).changes;
+      for (const sourceId of ids) changes += statement.run(now, now, sourceId, now, now).changes;
     });
     return changes;
   }

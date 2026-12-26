@@ -26,11 +26,24 @@ export function parseStatisticsCalendar(html) {
     const price=["166","1826"].includes(code), group=price?"tw_prices":"tw_gdp", kind=price?"month":"quarter";
     for (const [offset,days] of row.timedatas.entries()) for (const item of days) {
       const ref=price?item.notice.match(/\((\d{2,3})(\d{2})\)$/):item.notice.match(/(\d{2,3})Q([1-4])\)$/);
+      const origin=new Date(Date.UTC(year+1911,month-1+offset,1)).toISOString().slice(0,7);
+      const deadline = String(item.date).match(/^(\d{1,2})日以前$/);
+      if (code === "158" && ref && deadline) {
+        // The last quarter in the revision range identifies the new release.
+        // The displayed time does not establish which day will be chosen.
+        const key = (Number(ref[1])+1911) + "-Q" + ref[2];
+        const id = buildReleaseId("TW",group,kind,key,"not_applicable");
+        const date = dateOnly(origin + "-" + deadline[1].padStart(2,"0"));
+        if (releases.has(id) && releases.get(id).deadline_date !== date) throw new Error("Conflicting GDP deadlines");
+        releases.set(id,{id,release_group:group,period_kind:kind,reference_period:key,release_stage:"not_applicable",
+          scheduled_at:null,scheduled_semantics:"official_deadline_asia_taipei",deadline_date:date,
+          deadline_notice:item.date,period_notice:item.notice,calendar_source_url:url,raw_fetch_index:0});
+        continue;
+      }
       if (!ref || !/^\d{1,2}$/.test(item.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(item.time)) {
         warnings.push("official_calendar_imprecise:"+code+":"+item.notice+":"+item.date); continue;
       }
       const key=(Number(ref[1])+1911)+(price?"-":"-Q")+ref[2];
-      const origin=new Date(Date.UTC(year+1911,month-1+offset,1)).toISOString().slice(0,7);
       const event=entry(group,kind,key,code==="1331"?"advance":"not_applicable",origin+"-"+String(item.date).padStart(2,"0"),item.time,url,0);
       if (releases.has(event.id) && releases.get(event.id).scheduled_at!==event.scheduled_at) throw new Error("CPI/PPI schedules disagree");
       if (price) {

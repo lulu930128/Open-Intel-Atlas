@@ -1,5 +1,5 @@
 // Run with node --experimental-vm-modules via ProjectTestTemp. First argument is a read-only Atlas path. Second is
-// the archived, checksum-pinned 1.0.1 or 1.1.0 atlasTopics.js from the release receipt.
+// the archived, checksum-pinned 1.0.1, 1.1.0 or 1.1.1 atlasTopics.js from the release receipt.
 import { SourceTextModule } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -13,6 +13,7 @@ const [file,archive,cutoff="266299"]=process.argv.slice(2);
 const hash = value=>createHash("sha256").update(value).digest("hex");
 const old=readFileSync(archive);
 if(!["994793e570e091df362425b6b979d0b151d844e853463608c72e21a31eb061d9",
+  "0e04508d3a2c931b0a0e82200265accf96d965011433abb97412cfe5e757aa64",
   "b7b0a2c91112cdc3d76089f2f3642a57e62980ab74e0a092870c72b57cbd0b4f"].includes(hash(old))) throw Error("Wrong baseline");
 const reference=new SourceTextModule(old.toString("utf8"));
 await reference.link(()=>{throw Error("Expected self-contained baseline")});

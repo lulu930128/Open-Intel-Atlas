@@ -45,10 +45,15 @@ export function createMacroCapabilities(context, CapabilityError) {
     const values = store.getMacroReleaseObservations(release.id);
     const coverage=releaseCoverage(release,values);
     const current=coverage.observations;
-    const dueAt = release.scheduled_at && Date.parse(release.scheduled_at) +
+    const deadline = release.scheduled_semantics === "official_deadline_asia_taipei"
+      ? store.macro.deadlines({id:release.id})[0] : null;
+    const dueAt = deadline ? Date.parse(deadline.deadline_date+"T00:00:00+08:00")+86400000
+      : release.scheduled_at && Date.parse(release.scheduled_at) +
       (release.scheduled_semantics === "official_meeting_date_asia_taipei" ? 86400000 : 0);
     const decision=store.db.prepare("SELECT * FROM macro_policy_decisions WHERE release_id=? ORDER BY sequence DESC LIMIT 1").get(release.id);
     return { ...release, period_end_exclusive:true, country_code: MACRO_GROUP_METADATA[release.release_group].country_code || "US", ...publicationPrecision(release),
+      ...(deadline ? {deadline_date:deadline.deadline_date, deadline_notice:deadline.deadline_notice,
+        schedule_precision:"deadline",schedule_timezone:"Asia/Taipei",deadline_evidence:deadline} : {}),
       ...(release.scheduled_semantics==="official_meeting_date_asia_taipei" ? {scheduled_at:null,scheduled_date:release.reference_period,schedule_precision:"date",schedule_timezone:"Asia/Taipei"} : {}), released_at: release.provider_published_at,
       release_stage_label:({advance:"初估",second:"第二次估計",third:"第三次估計",annual_revision:"年度修訂",benchmark_revision:"基準修訂",correction:"更正"})[release.release_stage]||null,
       policy_decision:decision?{...JSON.parse(decision.decision_json),observed_at:decision.observed_at,raw_fetch_id:decision.raw_fetch_id,implementation_raw_fetch_id:decision.implementation_raw_fetch_id}:null,
@@ -123,8 +128,12 @@ export function createMacroCapabilities(context, CapabilityError) {
     if ((scope.from && scope.from!==from) || (scope.to && scope.to!==to)) invalid("calendar cursor range mismatch");
     const rows=store.listMacroReleases({from,to,group:selected,country:input.country,after:c?.key.after || "",limit:count+1});
     const page=rows.slice(0,count), last=page.at(-1);
-    return envelope(page.map(releaseProjection),selected,{limit:count,next_cursor:rows.length>count?encode(scope,{after:`${last.scheduled_at || last.source_published_at}|${last.id}`,from,to}):null,
+    const result = envelope(page.map(releaseProjection),selected,{limit:count,next_cursor:rows.length>count?encode(scope,{after:`${last.scheduled_at || last.source_published_at}|${last.id}`,from,to}):null,
       from,to,consistency:"live_calendar"},input.country);
+    // Keep deadline-only evidence out of exact schedule and watch cursors.
+    if ((!selected || selected === "tw_gdp") && (!input.country || input.country === "TW"))
+      result.deadlines = store.macro.deadlines({from,to});
+    return result;
   }
   return Object.freeze({
     macroCalendar: calendar,

@@ -59,3 +59,14 @@ type TopicFields = { topicEvidence: TopicEvidence[], unknownReason: null|"no_con
 ## r2 修補版 1.1.1
 
 2026-12-26 14:41:42 台北時間正式啟用。維持 14 組 122 個主題 ID、unknownReason、topicEvidence、事件、游標與個人關注介面。改選、股票、合併報表、財年與疏散通知的規則差異、效能及收據見 [CORE 1.1.1 驗收](OLA-P16-core-r2-111.md)。
+
+## r3 採集與讀取
+
+分類版本 `1.1.2` 沿用既有 ID 和訂閱。韓聯社學生集會的宣布和召開分開判別。新證據須經投影才能反映在 timeline。
+
+REST sources 及 MCP `atlas.sources.status` 中的 recovery 保留原欄位，新增下列可空欄位。
+
+- `provider_retry_at` 只來自 Retry-After。`local_retry_at` 是排程本機限制，實際排程還受來源租約和工作槽限制。
+- `legacy_seed_at` 紀錄 DOC 舊視窗轉入排程的時間。`deferred_from`、`deferred_to` 是較早的待掃區間。當前缺口另看 pending、first_gap_at 及 unresolved_windows。scan_through 不保證完整。
+- BEA GDP 日曆及發布、主計總處日曆、Yahoo 台灣國際若有已解析批次，可回傳 `snapshot`。scope 固定為 last_parsed_snapshot，含 run_id、finished_at、status、upstream_item_count、processed_item_count、failed_count、inserted_count、updated_count、truncated、complete。complete 只證明該次快照。BEA `due_releases` 回傳 scheduled_through、known 及 verified，按目前資料核對該排定日期以前已到期且有原始擷取、實質 GDP 數值與相符期別、發布時間的公報。歷史快照仍可能 unknown。
+- macro.calendar 的 deadlines 保留 deadline_date、deadline_notice、schedule_timezone 原時區及 schedule_precision=deadline，scheduled_at 為 null。不可當作零時或精確發布。

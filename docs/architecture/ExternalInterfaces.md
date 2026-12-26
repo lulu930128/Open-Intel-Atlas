@@ -321,3 +321,5 @@ coverage.progress 區分 traversed、drained、deferred 和 archive_pending。�
 [OLA-20261226-P16 r1／r2 REST 與 MCP 欄位](../agent-runs/OLA-P16-contract.md) 定義 topics、timeline、detail 與 watches。分類版本獨立於原四領域，查詢沿用唯讀工作程序。游標綁定條件、觀測時間、投影序列與匹配文件集合。收到 409 snapshot_changed 時清除先前頁面重新讀取。原貼未驗證、轉述、預告與已執行分列；權利依資料的 usage_context 限制。個人寫入經既有採集 worker 執行，僅開放私有伺服器端。公用 MCP 保持唯讀，不暴露個人關注。
 
 來源 recovery 區別嘗試、回應、解析、掃描及已證實完整區間。飽和窗口另存，後續即使恢復採集，完整水位仍不能越過缺口。來源狀態 unknown 對應 SOURCE_GAP_UNKNOWN。
+
+r3 的 [採集與讀取契約](../agent-runs/OLA-P16-contract.md#r3-採集與讀取) 分列來源重試時間、快照和已到期公報證據。公司公告與公司新聞經既有唯讀工作程序查詢，health 的 api_reads_since_start 提供路徑與耗時統計，不含個人條件。

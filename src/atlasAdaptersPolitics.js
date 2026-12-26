@@ -61,7 +61,8 @@ export const politicsSources = [
     policyNote: "Discovery only. Preserve the original publisher and do not treat GDELT as verification.",
     cadenceMs: 10 * 60 * 1000,
     catchupMode: "window",
-    timeoutMs: 15000,
+    // One bounded request per scheduler lease. No transport-level retry.
+    timeoutMs: 45000,
     defaultEnabled: true,
     requiredConfig: [],
     run: fetchGdelt
@@ -295,24 +296,46 @@ async function fetchGdelt({ source, http, catchup, now }) {
   const limit = catchup ? 250 : 40;
   url.searchParams.set("maxrecords", String(limit));
   url.searchParams.set("sort", "HybridRel");
-  if (catchup?.from && catchup?.to) {
+  const first = Date.parse(catchup?.from), last = Date.parse(catchup?.to);
+  if (catchup) {
+    if (!Number.isFinite(first) || !Number.isFinite(last) || first >= last || last > Date.parse(startedAt)
+      || ![catchup.from,catchup.to].every(stamp => /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp))) {
+      throw new Error("Invalid GDELT date window");
+    }
     url.searchParams.set("startdatetime", gdeltDate(catchup.from));
-    url.searchParams.set("enddatetime", gdeltDate(catchup.to));
+    url.searchParams.set("enddatetime", gdeltDate(Math.ceil(last/1000)*1000));
   }
-  const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs });
-  if (!Array.isArray(fetch.data?.articles)) throw new Error("Invalid GDELT window structure");
+  // All retries, including a throttled history request, belong to the
+  // persisted scheduler. A 200 rate-limit page is not an empty result set.
+  const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs, retries: 0 });
+  if (fetch.status !== 200 || /text\/html/i.test(fetch.contentType || "") ||
+      !Array.isArray(fetch.data?.articles) || fetch.data.error || fetch.data.errors?.length ||
+      fetch.data.articles.length > limit) throw new Error("Invalid GDELT window structure");
   const articles = fetch.data.articles;
   const fetchedAt = now();
-  const documents = articles.map((article, index) =>
-    createIntelDocument(
+  let failed = 0;
+  const documents = [];
+  for (const article of articles) {
+    const timestamp = parseGdeltTimestamp(article?.seendate);
+    const time = Date.parse(timestamp);
+    if (!timestamp || !/^\d{8}T\d{6}Z$/.test(article.seendate)
+      || gdeltDate(timestamp) !== article.seendate.replace(/[TZ]/g,"")
+      || time > Date.parse(fetchedAt)
+      || (catchup && (time < Math.floor(first/1000)*1000 || time >= Math.ceil(last/1000)*1000))
+      || typeof article.title !== "string" || !article.title.trim()
+      || typeof article.url !== "string" || !/^https?:\/\//i.test(article.url) || !URL.canParse(article.url)) {
+      failed++;
+      continue;
+    }
+    const doc = createIntelDocument(
       source,
       {
-        externalId: article.url || `${article.title || "untitled"}:${index}`,
+        externalId: article.url,
         canonicalUrl: article.url,
         title: article.title,
         summary: article.seendate ? `Observed by GDELT at ${article.seendate}.` : "Discovered through the GDELT news index.",
         language: article.language || "und",
-        publishedAt: parseGdeltTimestamp(article.seendate),
+        publishedAt: timestamp,
         fetchedAt,
         publisher: article.domain || "Unknown publisher",
         publisherKey: article.domain || null,
@@ -328,11 +351,21 @@ async function fetchGdelt({ source, http, catchup, now }) {
         }
       },
       fetchedAt
-    )
-  );
-
-  const result = sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
-  return windowResult(result, catchup, { split: articles.length >= limit });
+    );
+    if (doc?.canonical_url) documents.push(doc);
+    else failed++;
+  }
+  const unique = dedupeDocuments(documents);
+  const empty = articles.length === 0;
+  const result = createSourceResult({
+    source, fetches:fetch, documents:unique, startedAt, finishedAt:fetchedAt,
+    counts:{ upstream_item_count:articles.length, failed_count:failed,
+      intentionally_skipped_count:documents.length-unique.length },
+    ...(empty ? {status:"partial", completeness:{status:"unknown"}} : {}),
+    warnings:empty ? ["gdelt_empty_unverified"] : failed ? ["gdelt_invalid_or_outside_window"] : []
+  });
+  if (empty && catchup) return {...result,window_page:{empty:true}};
+  return windowResult(result, catchup, { invalid:failed>0, split: articles.length >= limit });
 }
 
 async function fetchBbc({ source, http, now }) {

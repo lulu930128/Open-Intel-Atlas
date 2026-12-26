@@ -46,6 +46,24 @@ export function createCollector({ store, registry, http, config, logger = consol
       const sourceHttp = conditionalHttpForSource(store, http, source.id,
         () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
+      if (source.id === "yahoo-tw-international" && store.db) {
+        // Persist only allowlisted links and times, never the XML or teaser.
+        // Revisit them even if the next RSS page has already rolled over.
+        const prior = store.db.prepare(`SELECT id,payload_text FROM raw_fetches WHERE id=(
+          SELECT f.id FROM raw_fetch_records f JOIN source_runs r ON r.id=f.source_run_id
+          WHERE f.source_id=? AND f.http_status=200 AND r.status IN ('success','partial')
+          ORDER BY f.fetched_at DESC LIMIT 1)`).get(source.id);
+        if (prior?.payload_text) {
+          const metadata = JSON.parse(prior.payload_text);
+          if (metadata.representation === "publisher_feed_metadata" && Array.isArray(metadata.unresolved))
+            sourceContext.pendingVideos = metadata.unresolved.map(row => ({...row,originalRawId:prior.id}));
+        }
+      }
+      if (source.id === "bea-gdp-release" && store.db) {
+        sourceContext.missingGdpReleases = store.db.prepare(`SELECT id,reference_period,release_stage,scheduled_at
+          FROM macro_releases WHERE release_group='gdp' AND scheduled_at<=?
+          AND source_published_at IS NULL ORDER BY scheduled_at`).all(startedAt);
+      }
       if (source.matchPublisherTitle) sourceContext.matchTitle = buildPublisherMatcher(store, source.id);
       if (source.issuerListing) {
         const { exchange, symbol, companyId } = source.issuerListing;
@@ -108,7 +126,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         truncated: Boolean(persisted.completeness?.truncated),
         warnings: [...persisted.warnings, ...derivedWarnings],
         http_status: persisted.httpStatus,
-        retry_after_at: targetExecution?.outcomes?.map(o=>o.retryAfterAt).filter(Boolean).sort().at(-1) || null,
+        retry_after_at: sourceResult.retry_after_at || targetExecution?.outcomes?.map(o=>o.retryAfterAt).filter(Boolean).sort().at(-1) || null,
         target_rate_limited: Boolean(targetExecution?.outcomes?.length && (source.drainDueTargets
           ? targetExecution.outcomes.some(o => o.httpStatus === 429)
           : targetExecution.outcomes.every(o => o.httpStatus === 429))),
@@ -165,6 +183,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         httpStatus: result.http_status,
         errorType: result.error_type,
         errorMessage: result.error_message,
+        warnings: error?.retryAfterAt ? ["provider_retry_at:" + error.retryAfterAt] : [],
         durationMs: result.duration_ms
       });
       lastResults.set(sourceId, result);
@@ -568,7 +587,7 @@ export function startCollectorScheduler({
       store.completeSchedule(source.id, owner, outcome);
       return { ...result, next_due_at: outcome.nextDueAt, gap_status: previous?.gap_status || outcome.gapStatus };
     }
-    const state = completionState(previous, catchup, { ...result, ...result[recoveryEvidence] }, finishedAt);
+    const state = completionState(previous, catchup, { ...result, local_retry_at: outcome.backoffUntil, ...result[recoveryEvidence] }, finishedAt);
     delete result[recoveryEvidence];
     // Legacy CHECK supports bounded and recoverable_partial, not unknown.
     outcome.gapStatus = state.gap_status === "unknown" ? "bounded" :
@@ -636,7 +655,10 @@ export function computeScheduleOutcome({ result, schedule, source, catchup, fini
     delayMs = Math.max(1000, Number(config.pollMs || 5000));
   } else {
     const base = Math.max(60_000, Number(source.cadenceMs || schedule.cadence_ms));
-    const exponential = Math.min(config.maxBackoffMs, base * 2 ** Math.min(10, Math.max(0, failures - 1)));
+    // A day-long local delay starves DOC's half-hour traversal. Provider
+    // Retry-After is separately recorded and is always a lower bound.
+    const cap = source.id === "gdelt-doc" ? (result.status === "rate_limited" ? 3600000 : 1800000) : Infinity;
+    const exponential = Math.min(config.maxBackoffMs, cap, base * 2 ** Math.min(10, Math.max(0, failures - 1)));
     delayMs = withPositiveJitter(exponential, config.jitterRatio, random);
     backoffUntil = new Date(Date.parse(finishedAt) + delayMs).toISOString();
   }

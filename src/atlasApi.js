@@ -156,12 +156,12 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-disclosures") {
-    return sendJson(response, context.capabilities.companyDisclosures({
+    return sendCollection(response, context, "companyDisclosures", {
       view: optional(requestUrl.searchParams.get("view")),
       exchange: optional(requestUrl.searchParams.get("exchange")), symbol: optional(requestUrl.searchParams.get("symbol")),
       markets: requestUrl.searchParams.getAll("market"), cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit"), 20), profile: optional(requestUrl.searchParams.get("profile"))
-    }));
+    });
   }
 
   const tracking=/^\/api\/v1\/company-tracking(?:\/(changes)|\/items\/(ct-[a-f0-9]{64}))?$/.exec(pathname);
@@ -185,12 +185,12 @@ export async function handleV1Api(request, response, requestUrl, context) {
   }
 
   if (request.method === "GET" && pathname === "/api/v1/company-news") {
-    return sendJson(response, context.capabilities.companyNewsLatest({
+    return sendCollection(response, context, "companyNewsLatest", {
       markets: requestUrl.searchParams.getAll("market"),
       cursor: optional(requestUrl.searchParams.get("cursor")),
       limit: parseLimit(requestUrl.searchParams.get("limit"), 20),
       profile: optional(requestUrl.searchParams.get("profile")) || "company_news_latest_v1"
-    }));
+    });
   }
 
   const eventId = pathId(pathname, "/api/v1/events/");
@@ -454,6 +454,8 @@ export function collectionPayload(context, kind, input) {
     case "topics":
     case "timeline":
     case "timelineDetail":
+    case "companyNewsLatest":
+    case "companyDisclosures":
     case "companyTracking":
     case "companyTrackingChanges":
     case "companyTrackingDetail": return capabilities[kind](input);

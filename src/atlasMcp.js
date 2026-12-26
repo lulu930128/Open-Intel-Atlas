@@ -202,7 +202,7 @@ function buildAtlasMcpServer(capabilities, { searchReader, store }, httpSignal) 
     title: "Read official company disclosures",
     description: "Read bounded official disclosure Documents with canonical company links and source coverage, including held routine notices.",
     inputSchema: z.object({ view: z.enum(["documents","changes","filings"]).optional(), market: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), exchange: z.enum(["TWSE","TPEX","NASDAQ","NYSE"]).optional(), symbol: z.string().min(1).max(12).optional(), cursor: z.string().max(2000).optional(), limit: boundedLimit(20) })
-  }, capabilities.companyDisclosures);
+  }, withReader("companyDisclosures", capabilities.companyDisclosures));
 
   registerTool(server, "atlas.company.intelligence", {
     title: "Read company intelligence",

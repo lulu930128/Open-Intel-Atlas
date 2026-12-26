@@ -181,9 +181,61 @@ function projectItem(def, source, item, fetchedAt, matchTitle) {
   }, fetchedAt);
 }
 
-async function readFeed(def, { source, http, now, matchTitle }) {
+// A blank title in the international RSS is sometimes a Yahoo video.
+// The RSS alone defines membership. Neither the URL slug nor the teaser
+// supplies a title. Only match a unique video in Yahoo's UTC day index.
+function videoCandidate(item, at) {
+  const date = toIsoTimestamp(item.publishedAt);
+  if (item.title || !date || date > at || Date.parse(at)-Date.parse(date)>7*86400000 ||
+      !/(?:Z|GMT|UTC|[+-]\d\d:?\d\d)$/i.test(item.publishedAt) ||
+      !/^https:\/\/tw\.news\.yahoo\.com\/[A-Za-z0-9%_.~-]+-\d{9}\.html$/.test(item.link)) return null;
+  return {link:item.link, publishedAt:date};
+}
+
+async function resolveVideoTitles(rows, http, at) {
+  const groups = new Map(), evidence = new Map();
+  for (const item of rows) {
+    const c = videoCandidate(item,at);
+    if (!c) continue;
+    const day = c.publishedAt.slice(0,10);
+    if (!groups.has(day)) groups.set(day,new Map());
+    groups.get(day).set(c.link,c.publishedAt);
+  }
+  for (const [day, expected] of groups) {
+    const url = "https://tw.news.yahoo.com/video-sitemap-" + day + ".xml";
+    let index;
+    try {
+      index = await http.getText(url,{timeoutMs:6000,retries:0,conditional:false,redirect:"error"});
+    } catch (error) {
+      // A limited request must stop further I/O and reach scheduler backoff.
+      if (error.status === 429 || error.retryAfterAt) {
+        return {evidence, limited:true, retryAfterAt:error.retryAfterAt};
+      }
+      continue;
+    }
+    if (index.status!==200 || index.url!==url || !/<urlset\b[^>]*\bxmlns:video=["']http:\/\/www.google.com\/schemas\/sitemap-video\/1\.1["']/i.test(index.data)
+        || !/<\/urlset>\s*$/i.test(index.data)) continue;
+    const seen = new Set(), sha256 = contentHash(index.data);
+    for (const [,block] of index.data.matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+      const link = readTag(block,"loc");
+      if (!expected.has(link)) continue;
+      if (seen.has(link)) { evidence.delete(link); continue; }
+      seen.add(link);
+      const title = cleanText(readTag(block,"video:title"),1000);
+      const stamp = readTag(block,"video:publication_date");
+      if (!title || title.length>=1000 || (block.match(/<video:video>/gi)||[]).length!==1 ||
+          (block.match(/<video:title>/gi)||[]).length!==1 || (block.match(/<loc>/gi)||[]).length!==1 ||
+          (block.match(/<video:publication_date>/gi)||[]).length!==1 ||
+          !/(?:Z|[+-]\d\d:\d\d)$/i.test(stamp) || toIsoTimestamp(stamp)!==expected.get(link)) continue;
+      evidence.set(link,{title, url, sha256, publishedAt:expected.get(link)});
+    }
+  }
+  return {evidence};
+}
+
+async function readFeed(def, { source, http, now, matchTitle, pendingVideos = [] }) {
   const startedAt = now();
-  const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0, conditional: "successful_only" });
+  const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0, conditional: pendingVideos.length ? false : "successful_only" });
   const finishedAt = now();
   if (response.status === 304) return createSourceResult({
     source, fetches: response, startedAt, finishedAt, counts: { upstream_item_count: null },
@@ -192,31 +244,57 @@ async function readFeed(def, { source, http, now, matchTitle }) {
   if (!/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
   const items = parseFeedItems(response.data);
   if (!items.length) throw new Error("No parseable newsroom entries");
-  const projected = items.slice(0, def.discovery ? 50 : 40).map(item => projectItem(def, source, item, finishedAt, matchTitle));
+  const selected = items.slice(0, def.discovery ? 50 : 40);
+  const international = def.id === "yahoo-tw-international";
+  const replay = international ? pendingVideos.filter(i => videoCandidate(i,finishedAt) &&
+    !selected.some(item => item.link===i.link && toIsoTimestamp(item.publishedAt)===i.publishedAt)) : [];
+  const rows = [...selected,...replay];
+  const {evidence,limited,retryAfterAt} = international ? await resolveVideoTitles(rows,http,finishedAt) : {};
+  const unresolved = [];
+  const projected = rows.map(item => {
+    const candidate = international && videoCandidate(item,finishedAt);
+    const match = candidate && evidence.get(item.link);
+    if (!match || candidate.publishedAt!==match.publishedAt) {
+      if (candidate) unresolved.push(candidate);
+      return projectItem(def,source,item,finishedAt,matchTitle);
+    }
+    const doc = projectItem(def,source,{...item,title:match.title},finishedAt,matchTitle);
+    if (doc) doc.raw_metadata.title_evidence = {kind:"yahoo_video_sitemap",url:match.url,
+      sha256:match.sha256, published_at:match.publishedAt, rss_title_missing:true,
+      ...(item.originalRawId && {original_raw_id:item.originalRawId})};
+    return doc;
+  });
   const malformed = projected.filter(item => item === undefined).length;
-  if (malformed === projected.length) throw new Error("Newsroom feed has no valid dated publisher links");
+  if (malformed === projected.length && !unresolved.length) throw new Error("Newsroom feed has no valid dated publisher links");
   const documents = dedupeDocuments(projected);
   const archive = {
     representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(response.data),
+    ...(international && {unresolved, rss_item_count:items.length, replay_count:replay.length}),
     items: documents.map(d => ({
+      ...(d.raw_metadata?.title_evidence && {titleEvidence:d.raw_metadata.title_evidence}),
       title: d.title, link: d.canonical_url, publishedAt: d.published_at, observedAt: d.observed_at,
       author: d.author, summary: d.summary
     }))
   };
-  return createSourceResult({
-    source, startedAt, finishedAt, documents,
+  const result = createSourceResult({
+    source, startedAt, finishedAt:now(), documents,
     fetches: {
       ...response, contentType: "application/json", rawPayload: JSON.stringify(archive), payloadTruncated: false
     },
     counts: {
-      upstream_item_count: items.length, processed_item_count: documents.length,
-      intentionally_skipped_count: items.length - documents.length - malformed, failed_count: malformed
+      upstream_item_count: items.length+replay.length, processed_item_count: documents.length,
+      intentionally_skipped_count: items.length+replay.length - documents.length - malformed, failed_count: malformed
     },
     warnings: [
       ...(documents.length ? [] : ["no_eligible_newsroom_entries"]),
+      ...(unresolved.length ? ["missing_yahoo_video_title:"+unresolved.length] : []),
+      ...(limited ? ["yahoo_video_rate_limited"] : []),
+      ...(replay.length ? ["replayed_rss_candidates:"+replay.length] : []),
       ...(malformed ? ["invalid_newsroom_title_url_or_time"] : [])
     ]
   });
+  if (limited) result.retry_after_at = retryAfterAt || new Date(Date.parse(now())+source.cadenceMs).toISOString();
+  return result;
 }
 
 export const newsroomFeeds = sources.map(def => ({

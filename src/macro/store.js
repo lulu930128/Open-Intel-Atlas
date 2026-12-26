@@ -6,6 +6,17 @@ import { releasePeriod, buildRequirements } from "./coverage.js";
 import { displaySemantics } from "./semantics.js";
 import { statisticsDates } from "./statisticsDates.js";
 
+// Preserve the original notice and upper-bound date independently of an
+// exact release schedule. A later dated announcement can supersede this row.
+export function initializeMacroDeadlines(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS macro_calendar_deadlines (
+    sequence INTEGER PRIMARY KEY, release_id TEXT NOT NULL REFERENCES macro_releases(id),
+    deadline_date TEXT NOT NULL, deadline_notice TEXT NOT NULL, period_notice TEXT NOT NULL,
+    source_url TEXT NOT NULL, source_run_id TEXT NOT NULL REFERENCES source_runs(id),
+    raw_fetch_id TEXT NOT NULL REFERENCES raw_fetch_records(id), observed_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_macro_deadlines_release ON macro_calendar_deadlines(release_id,sequence DESC)`);
+}
+
 // Repair only a proven legacy DC.Date mapping. Each original observation must
 // carry the same posting date as the incoming bulletin at the same URL.
 function reconcileStatisticsDate(db, existing, release, sourceId, persistedAt) {
@@ -77,6 +88,30 @@ export function saveMacroBatch(store, batch, { sourceId, runId, rawFetchIds, fet
       const metadata=metadataFor(release);
       if (sourceId !== metadata?.calendar_source_id) throw new TypeError("Macro calendar ownership mismatch");
       prepareRelease(release);
+      if (release.scheduled_semantics === "official_deadline_asia_taipei") {
+        const date = dateOnly(release.deadline_date);
+        const calendarUrl = new URL(officialUrl(release.calendar_source_url,metadata));
+        const raw = rawFetchIds[release.raw_fetch_index];
+        const ref = release.period_notice?.match(/(\d{2,3})Q([1-4])\)$/);
+        const day = release.deadline_notice?.match(/^(\d{1,2})日以前$/);
+        if (sourceId !== "tw-dgbas-calendar" || release.release_group !== "tw_gdp" ||
+            release.release_stage !== "not_applicable" || release.scheduled_at !== null ||
+            calendarUrl.searchParams.get("MetaI_D") !== "158" || !ref || !day ||
+            Number(day[1]) !== Number(date.slice(-2)) || (Number(ref[1])+1911)+"-Q"+ref[2] !== release.reference_period ||
+            !db.prepare("SELECT 1 FROM raw_fetch_records WHERE id=? AND source_id=? AND source_run_id=?").get(raw||null,sourceId,runId))
+          throw new TypeError("Invalid DGBAS deadline evidence");
+        const prior = db.prepare("SELECT * FROM macro_calendar_deadlines WHERE release_id=? ORDER BY sequence DESC LIMIT 1").get(release.id);
+        const meta = db.prepare("SELECT scheduled_semantics FROM macro_releases WHERE id=?").get(release.id);
+        if (prior?.deadline_date !== date || prior.period_notice !== release.period_notice ||
+            prior.source_url !== release.calendar_source_url || meta.scheduled_semantics !== release.scheduled_semantics) {
+          db.prepare("INSERT INTO macro_calendar_deadlines(release_id,deadline_date,deadline_notice,period_notice,source_url,source_run_id,raw_fetch_id,observed_at) " +
+            "VALUES(?,?,?,?,?,?,?,?)").run(release.id,date,release.deadline_notice,release.period_notice,release.calendar_source_url,runId,raw,fetchedAt);
+          insertedCount++;
+        }
+        db.prepare("UPDATE macro_releases SET scheduled_at=NULL,scheduled_semantics=?,calendar_checked_at=? WHERE id=?")
+          .run(release.scheduled_semantics,fetchedAt,release.id);
+        continue;
+      }
       timestamp(release.scheduled_at);
       if (release.release_group === "claims" && release.calendar_source_url === CLAIMS_SCHEDULE_URL) {
         const capture=db.prepare("SELECT request_url FROM raw_fetches WHERE id=? AND source_id=? AND source_run_id=?")
@@ -234,7 +269,19 @@ export function releaseObservations(db, id, asOf = "9999-12-31T23:59:59.999Z") {
 }
 
 export function createMacroReader(db) {
+  function deadlines({from,to,id}={}) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='macro_calendar_deadlines'").get()) return [];
+    const day = (value,delta=0)=>new Date(Date.parse(value)+8*3600000+delta).toISOString().slice(0,10);
+    return db.prepare("SELECT d.*, r.reference_period, r.release_group, r.release_stage, r.scheduled_at, r.scheduled_semantics " +
+      "FROM macro_calendar_deadlines d JOIN macro_releases r ON r.id=d.release_id " +
+      "WHERE r.scheduled_semantics='official_deadline_asia_taipei' " +
+      "AND d.sequence=(SELECT max(sequence) FROM macro_calendar_deadlines WHERE release_id=d.release_id) " +
+      "AND (? IS NULL OR d.release_id=?) AND d.deadline_date BETWEEN ? AND ? " +
+      "ORDER BY d.deadline_date,d.release_id").all(id||null,id||null,from?day(from):"2000-01-01",to?day(to,-1):"2099-12-31")
+      .map(d=>({...d,schedule_precision:"deadline",schedule_timezone:"Asia/Taipei"}));
+  }
   return {
+    deadlines,
     verifiedPriceCalendar: (releaseId, checkedAt) => {
       const row = db.prepare(
         "SELECT run.warnings_json FROM source_runs run JOIN macro_releases release ON release.id=? " +
@@ -251,10 +298,22 @@ export function createMacroReader(db) {
     observation: (id) => id ? db.prepare("SELECT * FROM macro_observations WHERE id=?").get(id) || null : null,
     calendarVersions: (id) => db.prepare("SELECT * FROM macro_calendar_versions WHERE release_id=? ORDER BY sequence DESC LIMIT 100").all(id),
     evidenceDocument: (id) => db.prepare("SELECT evidence_document_id FROM macro_releases WHERE id=?").get(id)?.evidence_document_id || null,
-    latestDue: (group, now) => db.prepare(`SELECT * FROM macro_releases WHERE release_group=? AND COALESCE(scheduled_at,source_published_at)<=?
+    latestDue(group, now) {
+      const latest = db.prepare(`SELECT * FROM macro_releases WHERE release_group=? AND COALESCE(scheduled_at,source_published_at)<=?
       AND (scheduled_semantics!='official_meeting_date_asia_taipei' OR first_observed_at IS NOT NULL
         OR strftime('%Y-%m-%dT%H:%M:%fZ',scheduled_at,'+1 day')<=?)
-      ORDER BY COALESCE(scheduled_at,source_published_at) DESC,id DESC LIMIT 1`).get(group,now,now) || null,
+      ORDER BY COALESCE(scheduled_at,source_published_at) DESC,id DESC LIMIT 1`).get(group,now,now) || null;
+      if (group !== "tw_gdp") return latest;
+      // An upper bound is overdue only after the entire local day has elapsed.
+      // No synthetic schedule instant is stored or passed to a watch.
+      const day = new Date(Date.parse(now)+8*3600000).toISOString().slice(0,10);
+      for (const d of deadlines().reverse()) {
+        if (d.deadline_date >= day) continue;
+        const row = db.prepare("SELECT * FROM macro_releases WHERE id=?").get(d.release_id);
+        if (!row.first_observed_at && (!latest || row.reference_period >= latest.reference_period)) return row;
+      }
+      return latest;
+    },
     observations({ indicator, period, group, country = null, asOf, history, snapshot, before, limit }) {
       return db.prepare(`SELECT o.*, f.payload_truncated AS raw_payload_truncated, f.content_hash AS raw_content_hash
         FROM macro_observations o JOIN raw_fetches f ON f.id=o.raw_fetch_id JOIN macro_indicators i ON i.id=o.indicator_id

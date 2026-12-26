@@ -17,7 +17,7 @@ function startReader(forkProcess) {
 
 // Each slot has an independent process so a blocked native SQLite step can
 // be cancelled without interrupting unrelated queries. Queue time counts.
-export function createSearchReader({ dbPath, clock, allowPersonalContent,
+export function createSearchReader({ dbPath, clock, allowPersonalContent, companyNewsMode,
   timeoutMs=24000, maxQueued=4, concurrency=1, forkProcess=fork }) {
   if (!Number.isInteger(concurrency) || concurrency<1 || concurrency>8) throw new RangeError("Invalid reader concurrency");
   const queue=[], pool=new Set();
@@ -100,7 +100,8 @@ export function createSearchReader({ dbPath, clock, allowPersonalContent,
       try {
         slot.child.send({
           id:job.id,dbPath,kind:job.kind,input:job.input,now:clock?.().toISOString(),
-          personalContent:["companyIntelligence","timeline","timelineDetail","topics"].includes(job.kind)
+          companyNewsMode:job.kind==="companyNewsLatest" ? companyNewsMode : undefined,
+          personalContent:["companyNewsLatest","companyIntelligence","timeline","timelineDetail","topics"].includes(job.kind)
             && allowPersonalContent?.()===true,
           expiresAt:Date.now()+Math.ceil(remaining)
         },error=>{if(error)cancel(job,unavailable());});

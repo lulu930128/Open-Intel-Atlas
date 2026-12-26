@@ -1,5 +1,5 @@
 // Stable catalogue v1. Keep labels and match terms together. No file I/O on read or replay.
-export const TOPIC_VERSION = "1.1.1";
+export const TOPIC_VERSION = "1.1.2";
 const rules = [
   ["ai.model", "人工智慧", "模型與能力", "大型語言模型|大語言模型|大模型|生成式AI|人工智慧模型|人工知能モデル|AI模型|ChatGPT|Claude|Gemini|AI model|AI models|LLM|large language model|foundation model|GPT-5|Claude Opus|Gemini Flash|인공지능 모델"],
   ["ai.agent", "人工智慧", "代理與自動化", "AI代理|智能體|智慧代理|自動代理|エージェント|AI agent|AI agents|agentic|AI 에이전트"],
@@ -65,40 +65,40 @@ const rules = [
   ["macro.growth", "總體經濟", "GDP與景氣", "景氣|經濟成長|經濟增長|經濟衰退|景気|経済成長|경제 성장|GDP|PMI|recession|economic growth|business cycle"],
   ["macro.trade", "總體經濟", "貿易與生產", "進出口|出口額|進口額|貿易收支|貿易逆差|貿易順差|工業生產|鉱工業生産|貿易統計|무역수지|imports|exports|trade balance|industrial production"],
   ["macro.consumption", "總體經濟", "消費與零售", "消費支出|消費信心|零售|個人消費|小売|소매판매|consumer spending|retail sales|consumer confidence|PCE"],
-  ["macro.fiscal", "總體經濟", "財政與債務", "財政|預算赤字|公共債務|政府債務|國家債務|財政赤字|재정|fiscal|budget deficit|government debt|public debt"],
+  ["macro.fiscal", "總體經濟", "財政與債務", "財政|預算赤字|公共債務|政府債務|國家債務|財政赤字|재정|fiscal|budget deficit|government debt|public debt|中央政府總預算|政府年度預算"],
   ["macro.housing", "總體經濟", "房市與信貸", "房市|房貸|房價|住宅市場|信貸|住宅ローン|주택시장|mortgage|mortgages|house prices|housing market|housing starts"],
   ["policy.export", "政策與法規", "出口管制", "出口管制|出口限制|禁運|輸出管理|輸出規制|수출통제|export controls|export control|export restrictions|export ban"],
   ["policy.tariff", "政策與法規", "關稅與補貼", "關稅|关税|補貼|補助金|関税|관세|tariff|tariffs|subsidy|subsidies|import duties"],
-  ["policy.sanction", "政策與法規", "制裁與實體清單", "制裁|實體清單|实体清单|禁令名單|제재|sanctions|sanctioned|entity list|blacklist"],
+  ["policy.sanction", "政策與法規", "制裁與實體清單", "制裁|實體清單|实体清单|禁令名單|제재|sanctions|sanctioned|entity list|blacklist|санкции|санкциях|санкції"],
   ["policy.privacy", "政策與法規", "個資與資料法規", "個資|個人資料保護|隱私|資料保護法|個人情報|개인정보|data privacy|privacy law|privacy policy|data protection|GDPR"],
   ["policy.competition", "政策與法規", "競爭政策", "反壟斷|反托拉斯|公平交易法|公平交易委員會|競爭政策|独占禁止法|독점규제|antitrust|competition law|competition policy"],
   ["policy.education", "政策與法規", "教育政策", "教育部|教育政策|學費|教改|教育改革|教育委員会|교육부|education policy|education reform|tuition fees"],
-  ["policy.labor", "政策與法規", "勞動法規", "勞基法|勞動法|勞動部|基本工資|最低工資|労働法|근로기준법|labor law|labour law|minimum wage|labor regulations|고용법|노동법"],
+  ["policy.labor", "政策與法規", "勞動法規", "勞基法|勞動法|勞動部|基本工資|最低工資|労働法|근로기준법|labor law|labour law|minimum wage|labor regulations|고용법|노동법|勞動基準法|移工政策"],
   ["policy.immigration", "政策與法規", "簽證與移民", "移民|簽證|签证|居留許可|入境政策|ビザ|비자|immigration|visa policy|work visa|visas"],
-  ["world.election", "國際與政治", "選舉與政局", "選舉|大選|政局|改選|內閣|選挙|선거|election|elections|electoral|ballot|cabinet reshuffle|탄핵|총선|대통령 선거"],
-  ["world.diplomacy", "國際與政治", "外交與條約", "外交|條約|雙邊關係|邦交|峰會|首脳会談|외교|diplomatic|diplomacy|treaty|bilateral talks"],
-  ["world.conflict", "國際與政治", "武裝衝突", "戰爭|武裝衝突|軍事衝突|空襲|戰火|戦争|武力衝突|전쟁|armed conflict|warfare|airstrike|airstrikes|invasion|war"],
-  ["world.defense", "國際與政治", "國防動態", "軍事|國防|軍演|軍售|軍備|自衛隊|防衛省|국방|military|defense ministry|national defense|defence|방위상|자위관|핵잠수함|국방부|군사훈련"],
+  ["world.election", "國際與政治", "選舉與政局", "選舉|大選|政局|改選|內閣|選挙|선거|election|elections|electoral|ballot|cabinet reshuffle|탄핵|총선|대통령 선거|heads to the polls|head to the polls|goes to the polls|選戰|選民投票|總統當選人|市長當選人|縣長當選人|鎮長當選人|議員當選人|選區重劃|總統彈劾|憲政危機|提前大选|大选|选举"],
+  ["world.diplomacy", "國際與政治", "外交與條約", "外交|條約|雙邊關係|邦交|峰會|首脳会談|외교|diplomatic|diplomacy|treaty|bilateral talks|peace envoy|appoints ambassador|embassy|embassies|foreign minister|foreign ministers|foreign ministry|state visit|diplomats|diplomat|外交部長|駐外大使|駐台代表|雙邊會談"],
+  ["world.conflict", "國際與政治", "武裝衝突", "戰爭|武裝衝突|軍事衝突|空襲|戰火|戦争|武力衝突|전쟁|armed conflict|warfare|airstrike|airstrikes|invasion|war|战争|空袭|武装冲突|missile strike|missile strikes|drone strike|drone strikes|drone attack|drone attacks|bombardment|shelling|air raids|Russian attack|Russian strikes|空中打擊|飛彈攻擊|無人機襲擊|無人機攻擊|武裝攻擊"],
+  ["world.defense", "國際與政治", "國防動態", "軍事|國防|軍演|軍售|軍備|自衛隊|防衛省|국방|military|defense ministry|national defense|defence|방위상|자위관|핵잠수함|국방부|군사훈련|defense officials|defense spending|defence spending|armed forces|warships|軍艦|戰機|核潛艦"],
   ["world.peace", "國際與政治", "停火與和談", "停火|和談|和平談判|停戰|停戦|휴전|ceasefire|cease fire|peace talks|truce"],
-  ["world.international_organization", "國際與政治", "國際組織", "聯合國|世界銀行|世貿組織|世界衛生組織|國際貨幣基金|国連|유엔|United Nations|World Bank|WTO|IMF|NATO"],
+  ["world.international_organization", "國際與政治", "國際組織", "聯合國|世界銀行|世貿組織|世界衛生組織|國際貨幣基金|国連|유엔|United Nations|World Bank|WTO|IMF|NATO|UN General Assembly|UN Security Council|UN peacekeepers|APEC|OSCE|G7 summit|G20 summit|聯大會議|安理會"],
   ["society.protest", "社會與民生", "集會與示威", "抗議|示威|抗议|集會|集会|遊行|抗爭|陳情|デモ行進|집회|규탄|행진|시위|항의|protest|protests|demonstrations|demonstration|protesters|march against|도보투쟁|가두행진"],
-  ["society.student", "社會與民生", "學生與校園", "學生|学生|校園|校园|大學|大学|學校|学校|학생|대학|캠퍼스|student|students|university|campus|college"],
+  ["society.student", "社會與民生", "學生與校園", "學生|学生|校園|校园|大學|大学|學校|学校|학생|대학|캠퍼스|student|students|university|campus|college|총학"],
   ["society.union", "社會與民生", "工會與勞資", "工會|工会|罷工|勞資|工運|工人|勞工|労組|労働組合|노조|노동조합|파업|labor union|labour union|trade union|workers union|workers strike|union workers"],
   ["society.employment", "社會與民生", "裁員與就業保障", "裁員|資遣|就業保障|無薪假|解僱|失業|停工|解雇|해고|layoffs|layoff|job cuts|job security|furlough|laid off"],
-  ["society.public_health", "社會與民生", "公共衛生", "公共衛生|公衛|疫情|疾管|傳染病|疫苗|感染症|감염병|pandemic|public health|vaccination|vaccine|epidemic"],
-  ["society.safety", "社會與民生", "公共安全", "公共安全|意外事故|工安|傷亡|死傷|爆炸|交通事故|公安事故|安全事故|안전사고|public safety|accident|casualties|explosion|교통사고|음주운전|선박 충돌"],
+  ["society.public_health", "社會與民生", "公共衛生", "公共衛生|公衛|疫情|疾管|傳染病|疫苗|感染症|감염병|pandemic|public health|vaccination|vaccine|epidemic|登革熱|防疫|流感疫情|禽流感|dengue|bird flu|measles|cholera|ebola|malaria|infectious disease"],
+  ["society.safety", "社會與民生", "公共安全", "公共安全|意外事故|工安|傷亡|死傷|爆炸|交通事故|公安事故|安全事故|안전사고|public safety|accident|casualties|explosion|교통사고|음주운전|선박 충돌|消防安全檢查|登山事故|槍殺|殺警|炸彈攻擊|自殺炸彈|縱火案|車禍|溺水事故|槍擊案|mass shooting|shooting attack|stabbing attack|fatal crash|plane crash|train crash|bus crash|drownings|missing person alert|evacuation notice|amber alert|bomb attack|shark attack|murders|deaths in custody"],
   ["society.consumer", "社會與民生", "消費者權益", "消費者|消保|召回|退費|退貨|消費者庁|소비자|consumer rights|consumer protection|product recall|refunds"],
-  ["society.culture", "社會與民生", "文化與展演", "文化|演唱會|展覽|音樂祭|電影節|舞台劇|展覧会|전시회|festival|concert|exhibition|cultural heritage"],
-  ["supply.electricity", "能源與供應鏈", "電力與電網", "電力|電網|停電|供電|發電廠|発電|전력|정전|electricity|electric grid|electrical grid|power grid|power outage|blackout|power plant"],
+  ["society.culture", "社會與民生", "文化與展演", "文化|演唱會|展覽|音樂祭|電影節|舞台劇|展覧会|전시회|festival|concert|exhibition|cultural heritage|音樂會|音樂劇|音樂節|巡迴演唱|藝術節|音樂專輯|交響樂團|art exhibition|music tour|concerts"],
+  ["supply.electricity", "能源與供應鏈", "電力與電網", "電力|電網|停電|供電|發電廠|発電|전력|정전|electricity|electric grid|electrical grid|power grid|power outage|blackout|power plant|核能電廠|核電廠|核一廠|核二廠|核三廠|nuclear power station"],
   ["supply.water", "能源與供應鏈", "水資源", "水資源|供水|缺水|水庫|限水|停水|断水|給水|급수|water supply|water shortage|reservoir|water resources"],
-  ["supply.oil_gas", "能源與供應鏈", "石油與天然氣", "石油|原油|天然氣|天然气|油價|石化|天然ガス|원유|천연가스|crude oil|natural gas|oil prices|LNG|OPEC"],
+  ["supply.oil_gas", "能源與供應鏈", "石油與天然氣", "石油|原油|天然氣|天然气|油價|石化|天然ガス|원유|천연가스|crude oil|natural gas|oil prices|LNG|OPEC|oil refinery|oil refineries|oil pipeline|oil tankers|oil tanker|煉油廠"],
   ["supply.metal", "能源與供應鏈", "金屬與礦物", "礦產|礦物|稀土|銅價|鋼鐵|鋁價|金價|鐵礦|鉱物|희토류|rare earth|critical minerals|copper|gold prices|steel|iron ore"],
-  ["supply.shipping", "能源與供應鏈", "海運與港口", "海運|港口|航運|貨櫃船|港灣|港湾|해운|선박|항만|shipping|seaport|container ship|maritime|port congestion"],
+  ["supply.shipping", "能源與供應鏈", "海運與港口", "海運|港口|航運|貨櫃船|港灣|港湾|해운|선박|항만|shipping|seaport|container ship|maritime|port congestion|貨櫃輪|油輪|oil tanker|oil tankers"],
   ["supply.aviation", "能源與供應鏈", "航空與機場", "航空|機場|航班|空港|공항|airport|airlines|airline|aviation|flight cancellations|항공편|항공사"],
   ["supply.rail", "能源與供應鏈", "鐵路與大眾運輸", "鐵路|高鐵|捷運|臺鐵|台鐵|地鐵|鉄道|新幹線|철도|지하철|railway|railroad|subway|metro line|high speed rail"],
   ["supply.road", "能源與供應鏈", "道路與封閉管制", "道路|公路|封路|交通管制|道路封閉|通行止|도로 통제|road closure|road closures|highway|traffic restrictions"],
   ["supply.telecom", "能源與供應鏈", "海纜與通訊", "海纜|海底電纜|電信|通訊中斷|海底ケーブル|통신망|subsea cable|submarine cable|telecom|telecommunications"],
-  ["security.advisory", "資安與服務可靠性", "安全公告", "資安公告|安全公告|資安漏洞|安全漏洞|脆弱性|취약점|CVE|security advisory|vulnerability|vulnerabilities|zero day"],
+  ["security.advisory", "資安與服務可靠性", "安全公告", "資安公告|安全公告|資安漏洞|安全漏洞|脆弱性|취약점|CVE|security advisory|vulnerability|vulnerabilities|zero day|資安事件通報|資安事件公告"],
   ["security.patch", "資安與服務可靠性", "修補與版本", "安全更新|資安修補|修補程式|安全修補|セキュリティ更新|보안 패치|security patch|security update|patches|bug fix"],
   ["security.breach", "資安與服務可靠性", "資料外洩", "外洩|外泄|洩漏個資|資料洩漏|情報流出|정보 유출|data breach|data leak|leaked data|breach of data"],
   ["security.fraud", "資安與服務可靠性", "詐騙與冒用", "詐騙|詐欺|冒用|釣魚網站|フィッシング|보이스피싱|scam|scams|fraud|phishing|impersonation|온라인사기|온라인 사기|피싱 사기"],
@@ -112,7 +112,7 @@ const rules = [
   ["hazard.volcano", "災害與環境", "火山活動", "火山噴發|火山活動|火山灰|火山名|噴火警報|噴火に関する|噴火速報|volcanic eruption|volcanic activity|volcanoes|volcano eruption|화산 폭발"],
   ["hazard.landslide", "災害與環境", "山崩與土石流", "山崩|山體滑坡|土石流|山泥傾瀉|大規模崩塌|土砂災害|산사태|debris flow|mudslide|landslide warning|landslides"],
   ["hazard.radiation", "災害與環境", "輻射事故與警報", "核子事故|輻射災害|輻射事故|輻射外洩|輻射警報|輻射異常|核災警報|放射性物質外洩|radiation leak|radiological emergency|radiation alert|방사능 누출"],
-  ["hazard.heat", "災害與環境", "高溫與乾旱", "高溫|熱浪|乾旱|干旱|猛暑|폭염|heatwave|heat wave|extreme heat|drought"],
+  ["hazard.heat", "災害與環境", "高溫與乾旱", "高溫|熱浪|乾旱|干旱|猛暑|폭염|heatwave|heat wave|extreme heat|drought|heatwaves|extreme temperatures"],
   ["hazard.snow", "災害與環境", "大雪與寒害", "大雪|寒害|寒流|暴雪|低溫特報|吹雪|폭설|blizzard|snowstorm|heavy snow|cold wave|대설주의보|대설경보|한파특보|한파주의보|한파경보|폭설주의보"],
   ["hazard.industry", "災害與環境", "工業事故", "工業事故|工安事故|氣爆|工廠火災|工場火災|공장 화재|industrial accident|factory fire|plant fire|factory explosion"],
   ["hazard.pollution", "災害與環境", "環境污染與事故", "污染|汙染|漏油|油污|毒氣外洩|汚染|오염|pollution|oil spill|toxic leak|chemical spill|기름 유출|해상 누출|유류 유출"],
@@ -246,6 +246,7 @@ function structuredTopics(input, tags, fields, hits) {
   const form=code.replace(/\/A$/, "");
   const ids = /^(?:3|4|5|SCHEDULE 13[DG]|SC 13[DG])$/.test(form) ? ["company.finance","markets.equity"]
     : /^(?:10-K|10-Q|20-F|40-F)$/.test(form) ? ["company.earnings"]
+    : /^(?:425|DEFM14A|PREM14A)$/.test(form) ? ["company.deal"]
     : /^(?:424B[1-8]|D|FWP|S-1|S-3|F-1|F-3)$/.test(form) ? ["company.offering"]
     : /^(?:NPORT-P|N-CEN|N-CSR|N-CSRS|N-1A|497K)$/.test(form) ? ["markets.fund"]
     : /^(?:DEF 14A|PRE 14A|DEFA14A|DEF 14C)$/.test(form) ? ["company.governance"] : [];
@@ -290,6 +291,36 @@ function financialTopics(value,field,input,hits) {
   const add=(id,reason)=>{
     if(!hits.has(id))hits.set(id,{id,field,reason});
   };
+  if (/合併\s*(?:自結)?(?:獲利|營運報告|營運成績|淨利|虧損|盈餘|損益)|(?:月份?|季|年度?)(?:自結)?(?:稅前|稅後|累積)?(?:損益|虧損|盈餘|淨利|營運成績)|每股(?:稅後)?盈餘|累積虧損達實收資本額/.test(value)) {
+    add("company.earnings","period_income");
+  }
+  if (/(?:法人|獨立)?董事(?:之?代表人)?(?:辭任|辭職|辭世|逝世|異動|解任|變更|補選)|(?:辭任|辭去)(?:本公司)?(?:法人|獨立)?董事/.test(value)) {
+    add("company.people","director_change");
+  }
+  if (/(?:買回|回購)(?:本)?公司股份|股份買回|買回股份/.test(value)) add("company.finance","share_repurchase");
+  if (/簽署.{0,20}(?:合作.{0,8}備忘錄|合作協議|合作契約|合作意向書)/.test(value)) add("company.deal","cooperation_agreement");
+  // Only use issuer-specific shorthand in a filing or issuer announcement.
+  // A lease/right of use alone does not establish a capex amount or a purchase.
+  const disclosure=twDisclosures.has(input.sourceId) ||
+    (input.sourceId==="yahoo-tw-stock-news" && /【公告】|代子公司|本公司|受邀參加/.test(input.title));
+  if (disclosure && field==="title") {
+    if (/(?:增加|減少)持有被控股公司家數|持有被控股公司家數變動/.test(value)) {
+      add("company.governance","controlled_company_count");
+    }
+    if (/關係人交易|(?:向|與)關係人.{0,22}(?:取得|處分|租賃|交易)|(?:取得|處分).{0,18}予關係人/.test(value)) {
+      add("company.governance","related_party_transaction");
+    }
+    if (/(?:取得|購置|採購|購買|買入).{0,16}(?:機器設備|機械設備|廠務工程|廠房|生產設備|廠區土地)/.test(value) && !/使用權資產|租賃|承租/.test(value)) {
+      add("company.capital","equipment_or_plant_purchase");
+    }
+    if (/業績發表會|重大訊息\s*(?:說明)?記者會|(?:受邀|應邀|參加|舉辦).{0,74}(?:投資論壇|corporate day|investor forum|投資研討會)/.test(value)) {
+      add("company.briefing","issuer_presentation");
+    }
+    if (/(?:取得|處分|買賣|買進|出售).{0,12}(?:上市股份|普通股|特別股)|(?:取得|處分|投資).{0,24}股份之投資案/.test(value)) {
+      add("company.finance","issuer_security_transaction");
+    }
+    if (/損害賠償|判決|檢調.{0,12}搜索|地方法院公告/.test(value)) add("company.legal","issuer_legal_proceeding");
+  }
   if (/合併財務預測|財務預測資訊/.test(value)) add("company.outlook","financial_forecast");
   if (/合併\s*(?:財務報(?:表|告|部分)|資產負債表|綜合損益表|報表自結|(?:自結)?損益|營業(?:收入|額|利益|淨|損|毛利|報告)|稅\s*[前後](?:淨|損|利|獲|盈餘|自結損益))|自結合併(?:獲利|損益)/.test(value)) {
     add("company.earnings","consolidated_statements");
@@ -305,6 +336,12 @@ function financialTopics(value,field,input,hits) {
 }
 function contextualText(value,input) {
   let text=value.replace(resourceUsage," ").replace(inventory," ")
+    .replace(/\bshares (?:a |an |the |new |first |his |her |its ){0,3}(?:images?|photos?|videos?|pictures?|footage|details|memories|stories|story|advice|thoughts|tips|experiences?)\b/g," ")
+    .replace(/\b(?:james bond|as bond in cinemas|double bond chemical|chemical bonds?|hydrogen bonds?|family bonds?)\b/g," ")
+    .replace(/合併(?=\s*(?:自結)?(?:獲利|營運報告|營運成績|淨利|虧損|盈餘))/g,"")
+    .replace(/(?:ifrs\s*合併|合併(?:核閱數|自結數|\/個別報表)|查核\s*\(合併\))/g," ")
+    .replace(/董事會或股東會決議通過\s*\(請輸入[^)]{0,42}\)\s*:\s*(?:不適用|無|不需)/g," ")
+    .replace(/\bacquisition (?:corp(?:oration)?|gaps?)\b|\b(?:data|evidence|knowledge|language|signal|image) acquisition\b/g," ")
     .replace(/(?:無法|沒法|想法|方法|違法|做法|(?<!公)司法|依法|立法|用法|說法)說/g," ")
     .replace(/財政局/g,"財政機關")
     .replace(/改\s+選/g,"改選").replace(/選\s+舉/g,"選舉")
@@ -329,7 +366,7 @@ function contextualText(value,input) {
 // Attribute a qualifier only to its local action. A board may be the
 // decision maker on another subject, not the object of that decision.
 const subjects = new Map([
-  ["company.briefing",/法說|法人說|投資人(?:說明會|會議|論壇)|投資者說明會|investor (?:conference|briefing|day|presentation)|earnings call/],
+  ["company.briefing",/法說|法人說|投資人(?:說明會|會議|論壇)|投資者說明會|投資論壇|業績發表會|重大訊息\s*(?:說明)?記者會|corporate day|investor (?:conference|briefing|day|presentation|forum)|earnings call/],
   ["company.dividend",/股利|股息|除權|除息|配息|配股|派息|現金分派|dividend/],
   ["company.governance",/股東(?:大|臨時|常)?會|臨時股東會|董事會|改選董事|董事改選|董事.{0,8}改選/],
   ["company.guarantees",/資金貸與|資金貸放|背書保證/],
@@ -398,7 +435,7 @@ const actions = [
 ];
 const correction = /^(?:【|\[)?(?:更正|勘誤|修正公告|訂正|correction\b|corrected\b|erratum\b)|(?:聲明|公告|活動|方案|日期|期限)更正|更正(?:為|公告)/;
 const withdrawal = /^(?:【|\[)?(?:撤稿|撤回|撤銷公告|取消公告|撤銷活動|withdrawn\b|retraction\b|cancelled\b)|(?:公告|活動|方案|優惠|通知|文稿|計畫|集會|消息|報導)(?:已|正式)?(?:取消|撤回|撤銷)|(?:取消|撤銷)(?:本次|此次)?(?:活動|優惠|方案)|\b(?:promotion|announcement|event|offer|report) (?:has been |is |was )?(?:withdrawn|retracted|cancell?ed)\b/;
-const future = /預計|將於|即將|預定|預告|預訂|予定|예정|계획|\b(?:will|scheduled|plans? to|upcoming|announced)\b/;
+const future = /預計|將於|即將|預定|預告|預訂|予定|예정|계획|예고|소집 의결|개최키로|열기로|\b(?:will|scheduled|plans? to|upcoming|announced)\b/;
 const uncertain = /尚未|還未|未能|不會|沒有|並未|並無|尚無|無法|要求|呼籲|否認|傳聞|不予|未(?:復工|停工|重置|恢復|發生|調整)|能否|是否|恐將|可能|未定|未確認|\b(?:not|never|no|rumors?|could|might|denied|denies|if|demand|asking|calls? for)\b/;
 const isoDay = /(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})日?(?!\d)(?:[t ](\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?)\s*(z|[+-]\d\d:\d\d))?/g;
 function period(text) {
@@ -469,6 +506,33 @@ function qualifiers(text) {
 
 const knownTypes = new Set([...productActions, ...actions].map(([type]) => type).concat("correction","withdrawal"));
 const strings = input => Array.isArray(input) ? input.filter(s => typeof s === "string") : [];
+// Yonhap headlines often give only the day of month, in Korean civil time.
+// Only a later day in the same month is unambiguous. Never infer an instant.
+function assemblyPreview(input, text) {
+  if (!/^yonhap-/.test(input.sourceId) || !/학생\s*총회|집회|행진|시위/.test(text)) return false;
+  if (future.test(text) || /내일|모레|오는\s*\d{1,2}일/.test(text)) return true;
+  const match = text.match(/(?:(\d{1,2})월\s*)?(\d{1,2})일(?!간)/);
+  if (!match || !input.publishedAt || /개최했다|열렸다|마쳤다|종료|지난\s*\d/.test(text)) return false;
+  const date = new Date(Date.parse(input.publishedAt) + 9 * 3600_000);
+  const day = Number(match[2]);
+  return (!match[1] || Number(match[1]) === date.getUTCMonth() + 1)
+    && day > date.getUTCDate() && day <= new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();
+}
+
+function evidenceText(value, sourceId) {
+  // The same ambiguity affects both topic and action extraction.
+  if (sourceId==="arxiv-ai" && !/\b(?:street|political|mass|anti-government|student) demonstrations?\b/.test(value)) {
+    value=value.replace(/\bdemonstrations?\b/g," ");
+  }
+  if (sourceId==="arxiv-ai" && /\bevidence acquisition\b/.test(value)) {
+    value=value.replace(/\bincumbent acquisition\b/g," ");
+  }
+  if (sourceId==="federal-register") value=value.replace(/\b(?:demonstration project|protest deadline)\b/g," ");
+  // Winning streaks and the possessive suffix in 'airport' are not protests.
+  return value.replace(/(?:연승|무패|상승|하락|고공|독주|신기록)\s*행진/g," ")
+    .replace(/爆炸式(?:成長|增長|增长|擴張|增加|爆發)/g," ")
+    .replace(/(공항|조항|사항|저항|포항)의/g,"$1");
+}
 function readClaims(fields, objects, input, aiContext) {
   const title = fields[0][1];
   const cancelled = input.withdrawn === true || input.withdrawn === 1 || input.withdrawn === "true"
@@ -503,7 +567,12 @@ function readClaims(fields, objects, input, aiContext) {
       const withdrawn = cancelled || withdrawal.test(text);
       if (uncertain.test(text) && !withdrawn) continue;
       const status = withdrawn ? "withdrawn" : corrected || correction.test(text) ? "corrected" : future.test(text) ? "announced" : "reported";
-      const detected = actions.filter(([, rule]) => rule.test(text));
+      const evidence = evidenceText(text, input.sourceId);
+      const detected = actions.filter(([, rule]) => rule.test(evidence));
+      const preview = assemblyPreview(input,text);
+      if (preview && /학생\s*총회/.test(text) && /규탄|반대|항의/.test(text) && !detected.some(([type])=>type==="protest")) {
+        detected.push(["protest"]);
+      }
       if (aiContext && !credit.test(text)) {
         const productText = text.replace(resourceUsage, " ");
         for (const item of productActions) if (item[1].test(productText)) detected.push(item);
@@ -514,7 +583,13 @@ function readClaims(fields, objects, input, aiContext) {
       if (!detected.length) continue;
       const scope = objects.length ? objectsIn(text).map(o => o.id) : [];
       if (!scope.length && productIds.length === 1) scope.push(productIds[0]);
-      for (const [type] of detected) add(type, field, text, status, [...new Set(scope)]);
+      for (const [type] of detected) {
+        if (type==="protest" && /(?:집회|행진|학생\s*총회|시위)(?:를|가|는|을)?\s*(?:개최\s*)?취소(?!\s*요구)/.test(text)) {
+          add(type,field,text,"withdrawn",[...new Set(scope)]);
+          continue;
+        }
+        add(type, field, text, type==="protest" && preview && status==="reported" ? "announced" : status, [...new Set(scope)]);
+      }
     }
   }
   return [...claims.values()];
@@ -546,7 +621,7 @@ export function classifyTopics(input = {}) {
       if (!hits.has("society.safety")) hits.set("society.safety",{id:"society.safety",field,reason:"cap_evacuation"});
     }
     financialTopics(value,field,input,hits);
-    const local = contextualText(value,input);
+    const local = contextualText(evidenceText(value,input.sourceId),input);
     scan(local, field, hits);
     if (/法說(?:$|[，,。:：；;！!？?\s]|會後|登場|釋出|揭露|報喜|簡報|重點|行情|前|後|訊息|聚焦|宣告|預告|展望|看好)|(?:召開|參加|舉行|舉辦|受邀|線上)法說/.test(local) && !hits.has("company.briefing")) {
       hits.set("company.briefing",{id:"company.briefing",field,reason:"investor_briefing"});
@@ -555,7 +630,7 @@ export function classifyTopics(input = {}) {
     if (/공장(?:에)?서\s*불(?=$|[\s.,…·"'’]|이|나|났)/.test(local)) {
       for (const id of ["hazard.industry","hazard.fire"]) hits.set(id,{id,field,reason:"factory_fire_ko"});
     }
-    if (/(?:工廠|廠區|湖口廠|工場|廠房|[廠厂]|공장|plant|factory).{0,24}(?:火警|火災|起火|大火|爆炸|事故|火灾|화재|fire\b|explosion\b)/.test(value)) {
+    if (/(?:工廠|廠區|湖口廠|工場|廠房|[廠厂]|공장|plant|factory).{0,24}(?:火警|火災|起火|大火|爆炸|事故|火灾|화재|fire\b|explosion\b)/.test(local)) {
       hits.set("hazard.industry", { id: "hazard.industry", field, reason: "industrial_incident" });
     }
   }

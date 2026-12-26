@@ -349,3 +349,22 @@ test("pooled REST and MCP keep independent cancellation, deadlines and snapshots
   assert.ok(children.length<=4);
   assert.equal(reader.status().waiting,0);
 });
+
+test("cold company queries share the bounded reader, personal reads stay independent", async t => {
+  const {runtime,get,mcp}=await fixture(t,{allowPersonalContent:()=>true,companyNewsMode:"master_bounded"});
+  runtime.store.listCompanyDisclosures=runtime.store.listCompanyNews=()=>{throw Error("main loop query")};
+  const [disclosures,news,watch]=await Promise.all([
+    get("company-disclosures?limit=3"),get("company-news?limit=3"),get("watches",{headers:{"x-atlas-personal":"1"}})
+  ]);
+  assert.equal(watch.status,200);
+  assert.equal(disclosures.status,200);
+  assert.equal(news.status,200);
+  assert.equal((await news.json()).coverage.target_mode,"master_bounded");
+  assert.equal((await get("watches")).status,403);
+  const result=await mcp("atlas.company.disclosures",{limit:3});
+  assert.equal(result.structuredContent.profile,"company_disclosures_v1");
+  const {api_reads_since_start:stats,search_readers:readers}=await (await get("health")).json();
+  assert.ok(readers.completed>=3);
+  assert.ok(stats.recent.some(x=>x.resource==="watches" && x.status===200 && !x.aborted));
+  assert.ok(!JSON.stringify(stats).includes("limit"));
+});

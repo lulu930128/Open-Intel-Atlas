@@ -8,6 +8,7 @@ import { migrateChangeJournal } from "./macro/changeJournal.js";
 
 import { migrateEvidence } from "./entities/evidence.js";
 import { migrateTracking } from "./entities/trackingSchema.js";
+import { initializeMacroDeadlines } from "./macro/store.js";
 import { initializeRecovery } from "./atlasRecovery.js";
 import { installProjection } from "./documents/projection.js";
 export const SCHEMA_VERSION = 16;
@@ -700,6 +701,7 @@ export function initializeAtlasSchema(db) {
   db.exec("BEGIN IMMEDIATE");
   try {
     initializeRecovery(db);
+    initializeMacroDeadlines(db);
     installProjection(db);
     db.exec("CREATE INDEX IF NOT EXISTS timeline_order ON topic_projection(version,sort_at DESC,document_id DESC,revision,usage_context)");
     db.exec("CREATE INDEX IF NOT EXISTS topic_by_source ON topic_projection(version,source_id,document_id)");

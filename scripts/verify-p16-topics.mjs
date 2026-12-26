@@ -66,7 +66,8 @@ if(copy){
  report.initial=projectionStatus(db);
  report.timesBefore=times();
  let st=installProjection(db);
- assert.equal(st.activeVersion,"1.1.0");
+ assert.equal(st.activeVersion,report.initial.activeVersion);
+ assert.notEqual(st.activeVersion,TOPIC_VERSION);
  let restore=projectionBudget(db);
  const started=performance.now();
  while(st.processed<12000)st=rebuildBatch(db,160);

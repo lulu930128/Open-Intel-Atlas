@@ -7,15 +7,51 @@ export function discoverGdp(html){
   return only(urls,"current GDP release");
 }
 function identity(title){const stage=title.match(/\((Advance|Second|Third) Estimate\)/i)?.[1]?.toLowerCase(),q=title.match(/([1-4])(?:st|nd|rd|th) Quarter(?: and Year)? (20\d{2})/i);if(!stage||!q)throw new TypeError("Unsupported GDP estimate identity");return {stage,key:`${q[2]}-Q${q[1]}`};}
+export const GDP_ARCHIVE = "https://www.bea.gov/news/archive?title=GDP";
+
+export function archivedGdpUrl(html, expected) {
+  const urls = new Set();
+  for (const a of bounded(html).matchAll(/<a\b[^>]*\bhref="([^"]*\/news\/20\d\d\/(?:gdp|gross-domestic-product)-[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const title = text(a[2]);
+    if (!/\((Advance|Second|Third) Estimate\)/i.test(title)) continue;
+    if (!/[1-4](?:st|nd|rd|th) Quarter(?: and Year)? 20\d{2}/i.test(title)) continue;
+    const {stage,key} = identity(title);
+    if (stage === expected.release_stage && key === expected.reference_period)
+      urls.add(officialUrl(a[1],"www.bea.gov"));
+  }
+  return only([...urls],"archived GDP release");
+}
+
+function verifyUrl(html, url, stage, key, published) {
+  const u = new URL(url);
+  const quarter = Number(key.at(-1));
+  const ordinal = ["","1st","2nd","3rd","4th"][quarter];
+  const prefix = "/news/" + published.slice(0,4) + "/";
+  const slug = u.pathname.slice(prefix.length);
+  const long = new RegExp("-" + ordinal + "-quarter(?:-and-year)?-" + key.slice(0,4) + "(?:-|$)");
+  const full = slug.startsWith("gdp-") || slug.startsWith("gross-domestic-product-");
+  const regular = full && slug.includes(stage + "-estimate") &&
+    long.test(slug);
+  // Long combined BEA titles stop at the quarter ordinal in the canonical URL.
+  // Require this specific truncated shape, publication year and matching canonical link.
+  const compact = stage === "third" && Number(key.slice(0,4)) + Number(quarter === 4) === Number(published.slice(0,4)) &&
+    slug === "gdp-third-estimate-industries-corporate-profits-state-gdp-and-state-personal-income-" + ordinal;
+  const canonical = [...html.matchAll(/<link\b[^>]*\brel="canonical"[^>]*\bhref="([^"]+)"[^>]*>/gi)];
+  if (!u.pathname.startsWith(prefix) || u.hash || u.search || !(regular || compact) ||
+      ((compact || canonical.length) && (canonical.length !== 1 || canonical[0][1] !== u.href))) {
+    throw new TypeError("GDP URL identity mismatch");
+  }
+}
+
 export function parseGdp(html,url){
   officialUrl(url,"www.bea.gov");bounded(html);
   const heading=only([...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)].map(m=>text(m[1])).filter(v=>/GDP|Gross Domestic Product/i.test(v)),"GDP heading");
   const {stage,key}=identity(heading),all=text(html);
   const embargo=all.match(/EMBARGOED UNTIL RELEASE AT (\d{1,2}:\d{2}\s*[ap]\.m\.) E[DS]T, [A-Za-z]+, ([A-Za-z]+ \d{1,2}, 20\d{2})/i);if(!embargo)throw new TypeError("Missing GDP embargo");
   const published=easternTimestamp(embargo[2],embargo[1]);
-  if(!new RegExp(`${key.at(-1)}${["st","nd","rd","th"][Number(key.at(-1))-1]}-quarter(?:-and-year)?-${key.slice(0,4)}`).test(url)||!url.includes(`${stage}-estimate`))throw new TypeError("GDP URL identity mismatch");
+  verifyUrl(html,url,stage,key,published);
   const observations=[],warnings=[];
-  const table=only([...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)].filter(m=>text(m[1]).includes("Real GDP")&&text(m[1]).includes("Estimate")),"GDP comparison table")[1];
+  const table=only([...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)].filter(m=>text(m[1]).includes("Real GDP")&&/Percent change .* from 20\d{2}:Q[1-4] to/i.test(text(m[1])) && text(m[1]).includes("Estimate")),"GDP comparison table")[1];
   const tableRows=rows(table),header=tableRows.find(r=>r.some(c=>c===`${stage[0].toUpperCase()+stage.slice(1)} Estimate`));
   const tablePeriod=text(table).match(/Percent change \(SAAR\) from (20\d{2}):Q([1-4]) to (20\d{2}):Q([1-4])/i);
   if(!header||!tablePeriod||`${tablePeriod[3]}-Q${tablePeriod[4]}`!==key||`${tablePeriod[1]}-Q${tablePeriod[2]}`!==shiftReference("quarter",key,-1))throw new TypeError("GDP units or reference quarter changed");

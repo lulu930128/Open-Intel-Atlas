@@ -38,7 +38,7 @@ export function createAtlasRuntime(options = {}) {
   const readTimings = createReadTimings();
   const context = { config, registry, store, targetRegistry, http, collector, scheduler, clock, storageStats, loopDelay, readTimings };
   context.searchReader = options.searchReader || createSearchReader({
-    dbPath: store.dbPath, clock: options.clock, concurrency:4, maxQueued:16,
+    dbPath: store.dbPath, clock: options.clock, concurrency:4, maxQueued:16, companyNewsMode: config.companyNewsTargets?.mode,
     allowPersonalContent: () => config.contentUsageContext === "personal_noncommercial"
   });
   context.editionReader = options.editionReader;

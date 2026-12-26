@@ -32,7 +32,7 @@ if (isMainThread && process.send) {
   const {createAtlasCapabilities}=await import("./atlasCapabilities.js");
   const {collectionPayload,publicApiError}=await import("./atlasApi.js");
   let store;
-  parentPort.on("message",({id,dbPath,kind,input,now,personalContent})=>{
+  parentPort.on("message",({id,dbPath,kind,input,now,companyNewsMode,personalContent})=>{
     if (!store) {
       store=openAtlasStore(dbPath,{readOnly:true});
       store.db.exec("PRAGMA cache_size=-32768");
@@ -42,7 +42,7 @@ if (isMainThread && process.send) {
       store.db.exec("BEGIN");
       // Recreate all usage, clock and transport state for each snapshot.
       const context={store,clock:now?()=>new Date(now):undefined,
-        config:{contentUsageContext:personalContent?"personal_noncommercial":"unreviewed"}};
+        config:{companyNewsTargets:{mode:companyNewsMode},contentUsageContext:personalContent?"personal_noncommercial":"unreviewed"}};
       context.capabilities=createAtlasCapabilities(context);
       reply={id,body:Buffer.from(JSON.stringify(collectionPayload(context,kind,input)))};
     } catch(error) {
