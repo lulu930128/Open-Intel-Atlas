@@ -7,6 +7,7 @@ import { rootInputs, sourceFiles, sourceRoots } from "./repository-files.mjs";
 // web entry points and published commands) must survive even a clean deletion.
 export const requiredEntries = [
   ...rootInputs,
+  "scripts/compute-topics.mjs","scripts/lib/topic-bundle.mjs","scripts/lib/topic-snapshot.mjs",
   "scripts/collect-p16-recovery.py", "scripts/backup-p16.py", "scripts/switch-p16.ps1", "scripts/p16-checkpoint.py", "scripts/p16-archive-reader.py",
   "scripts/p16-history.py", "scripts/verify-p16-live.mjs", "scripts/verify-p16-recovery.mjs", "scripts/verify-watch-restart.mjs",
   "scripts/verify-p16-rollback.mjs", "scripts/audit-p16-yahoo.py", "scripts/audit-p16-recovery.mjs", "scripts/audit-yahoo-index-r3.mjs",

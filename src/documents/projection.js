@@ -190,13 +190,6 @@ function statements(db) {
   };
 }
 
-function asList(value) {
-  if (typeof value === "string") {
-    try { value = JSON.parse(value); } catch { return []; }
-  }
-  return Array.isArray(value) ? value : [];
-}
-
 // The source owns its precision. A calendar day or an unzoned clock is not
 // an instant, and a reported announcement is not a publication or occurrence.
 export function reportedAnnouncementInstant(value, precision) {
@@ -214,7 +207,19 @@ export function* projectionInputs(db) {
   yield* db.prepare(`SELECT d.id AS document_id,${current} FROM documents d ORDER BY d.rowid`).iterate();
 }
 
+// Point reads in an existing read transaction reuse the exact rebuild columns.
+export function projectionInputReader(db) {
+  const byId = db.prepare(`SELECT ${current} FROM documents d WHERE d.id=?`);
+  return id => byId.get(id);
+}
+
 export function classifyProjectionInput(doc) {
+  function asList(value) {
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { return []; }
+    }
+    return Array.isArray(value) ? value : [];
+  }
   return classifyTopics({
     ...doc, tags: asList(doc.tagsJson), claims: asList(doc.claimsJson)
   });
