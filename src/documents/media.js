@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 
-import { canonicalizeUrl, cleanText, stableId } from "../core/utils.js";
+import { canonicalizeUrl, cleanText, contentHash, stableId } from "../core/utils.js";
 
 const DISPLAY_POLICIES = new Set(["blocked", "candidate", "link_only", "remote_embed"]);
 const RIGHTS_CLASSES = new Set(["unknown", "restricted", "licensed", "public_domain", "publisher_owned"]);
@@ -42,6 +42,10 @@ export function normalizeSourceMediaPolicy(value = {}) {
     .filter(Boolean))];
   const termsUrl = normalizePolicyUrl(requested.termsUrl || requested.terms_url);
   const reviewedAt = normalizeReviewedAt(requested.reviewedAt || requested.reviewed_at);
+  const origins = requested.allowedOrigins ?? requested.allowed_origins;
+  if (origins !== undefined && (!Array.isArray(origins) || !origins.length || origins.some(origin => !MEDIA_ORIGINS.has(origin)))) {
+    throw new Error("Invalid media policy origins");
+  }
 
   if (displayPolicy === "remote_embed" && (
     !isEmbeddableRights(rightsClass)
@@ -59,6 +63,7 @@ export function normalizeSourceMediaPolicy(value = {}) {
     rights_class: rightsClass,
     display_authorization: displayAuthorization,
     allowed_hosts: allowedHosts,
+    ...(origins && { allowed_origins: [...new Set(origins)] }),
     terms_url: termsUrl,
     reviewed_at: reviewedAt,
     reason: cleanText(requested.reason, 500) || DEFAULT_MEDIA_POLICY.reason
@@ -100,12 +105,17 @@ export function applyEffectiveMediaPolicy(media, sourcePolicy) {
 
   const persistedPolicy = DISPLAY_POLICIES.has(media.display_policy) ? media.display_policy : "blocked";
   let displayPolicy = lowerPolicy(persistedPolicy, policy.default_display_policy);
-  if (displayPolicy === "remote_embed" && !isRemoteEmbedAllowed(media.url, policy, policy.rights_class)) {
+  const url = normalizeMediaUrl(media.url);
+  if (!url || !validImage(media, url)) return null;
+  if (displayPolicy === "remote_embed" && (!isRemoteEmbedAllowed(url, policy, media.origin)
+    || !isEmbeddableRights(media.rights_class) || !media.attribution?.trim())) {
     displayPolicy = "candidate";
   }
 
   return {
     ...media,
+    url,
+    thumbnail_url: safeThumbnail(media.thumbnail_url, policy, media.origin, displayPolicy),
     rights_class: policy.rights_class,
     display_policy: displayPolicy,
     policy_version: policy.version,
@@ -125,8 +135,12 @@ export function selectRepresentativeMedia(candidates, options = {}) {
 
 function normalizeMediaCandidate(candidate, source, policy, documentId, now) {
   if (!candidate || typeof candidate !== "object") return null;
-  const normalizedUrl = normalizeMediaUrl(candidate.url || candidate.href || candidate.src);
-  if (!normalizedUrl) return null;
+  const url = normalizeMediaUrl(candidate.url || candidate.href || candidate.src);
+  if (!url || !validImage(candidate, url)) return null;
+  const normalizedUrl = canonicalizeUrl(url);
+  const origin = candidate.origin ?? "feed";
+  if (!MEDIA_ORIGINS.has(origin)) return null;
+  const attribution = mediaText(candidate.attribution) || mediaText(source.attribution);
 
   const requestedPolicy = DISPLAY_POLICIES.has(candidate.displayPolicy || candidate.display_policy)
     ? candidate.displayPolicy || candidate.display_policy
@@ -134,28 +148,27 @@ function normalizeMediaCandidate(candidate, source, policy, documentId, now) {
   let displayPolicy = lowerPolicy(requestedPolicy, policy.default_display_policy);
   const rightsClass = policy.rights_class;
 
-  if (displayPolicy === "remote_embed" && !isRemoteEmbedAllowed(normalizedUrl, policy, rightsClass)) {
+  if (displayPolicy === "remote_embed" && (!attribution || !isRemoteEmbedAllowed(url, policy, origin))) {
     displayPolicy = "candidate";
   }
 
   const mimeType = normalizeMimeType(candidate.mimeType || candidate.mime_type);
-  if (mimeType && !SAFE_IMAGE_MIME_TYPES.has(mimeType)) return null;
 
   return {
     id: stableId(`media:${documentId}`, normalizedUrl),
     document_id: documentId,
     kind: "image",
     role: MEDIA_ROLES.has(candidate.role) ? candidate.role : "main",
-    url: normalizedUrl,
+    url,
     normalized_url: normalizedUrl,
-    thumbnail_url: normalizeMediaUrl(candidate.thumbnailUrl || candidate.thumbnail_url),
-    origin: MEDIA_ORIGINS.has(candidate.origin) ? candidate.origin : "feed",
+    thumbnail_url: safeThumbnail(candidate.thumbnailUrl || candidate.thumbnail_url, policy, origin, displayPolicy),
+    origin,
     source_id: source.id,
     mime_type: mimeType,
     width: positiveInteger(candidate.width),
     height: positiveInteger(candidate.height),
-    alt_text: cleanText(candidate.altText || candidate.alt_text, 1000) || null,
-    attribution: cleanText(candidate.attribution, 1000) || source.attribution || null,
+    alt_text: mediaText(candidate.altText || candidate.alt_text),
+    attribution,
     rights_class: rightsClass,
     display_policy: displayPolicy,
     policy_version: policy.version,
@@ -166,23 +179,68 @@ function normalizeMediaCandidate(candidate, source, policy, documentId, now) {
   };
 }
 
+function mediaText(value) {
+  try { return cleanText(value, 1000) || null; }
+  catch { return null; } // Malformed character references must not fail an article.
+}
+
+function validImage(media, value) {
+  const mime = normalizeMimeType(media.mimeType || media.mime_type);
+  if (mime && !SAFE_IMAGE_MIME_TYPES.has(mime)) return false;
+  if (media.kind && media.kind !== "image") return false;
+  const { pathname, searchParams } = new URL(value);
+  let path;
+  try { path = decodeURIComponent(pathname); } catch { return false; }
+  if (/\.(?:svgz?|ico|html?|js|pdf|m[op][34]|mov|webm|xml|css)(?:$|\/)/i.test(path)) return false;
+  if (/(?:^|[\/_.-])(?:logo\d*|favicon|avatar|sprite|icon|placeholder|default[-_]?image|no[-_]?(?:image|photo)|blank|spacer|tracking|beacon|pixel|1x1|ads?)(?:$|[\/_.-])/i.test(path)) return false;
+  const width = media.width ?? searchParams.get("width") ?? searchParams.get("w");
+  const height = media.height ?? searchParams.get("height") ?? searchParams.get("h");
+  // Dimensions are often omitted by RSS. Keep BBC's 240 x 135 and portrait thumbnails.
+  if ((width !== null && !(positiveInteger(width) >= 96)) || (height !== null && !(positiveInteger(height) >= 96))) return false;
+  return !width || !height || (width / height >= 0.25 && width / height <= 4);
+}
+
+function safeThumbnail(value, policy, origin, displayPolicy) {
+  if (!value || displayPolicy !== "remote_embed") return null;
+  const url = normalizeMediaUrl(value);
+  return url && validImage({}, url) && isRemoteEmbedAllowed(url, policy, origin) ? url : null;
+}
+
 function normalizeMediaUrl(value) {
-  const normalized = canonicalizeUrl(value);
-  if (!normalized || normalized.length > 2048) return null;
+  if (typeof value !== "string" || !value || value.length > 2048 || /[\x00-\x1f\\]/.test(value)) return null;
   try {
-    const url = new URL(normalized);
-    if (url.username || url.password || !isPublicHostname(url.hostname)) return null;
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.port || url.username || url.password || !isMediaHost(url.hostname)) return null;
+    for (const [key, val] of url.searchParams) {
+      if (/^(?:(?:access|refresh|auth|id)?[-_]?token|api[-_]?key|password|secret|email|auth|session(?:id)?|cookie|x-amz-(?:credential|security-token)|redirect|target|url|next)$/i.test(key)
+        || /^(?:https?:)?\/\//i.test(val)) return null;
+    }
+    url.hash = "";
+    // Do not re-encode or sort retained CDN query parameters.
+    if (url.href.length > 2048) return null;
+    if (url.search) {
+      const canonical = new URL(canonicalizeUrl(value));
+      const keys = [...url.searchParams.keys()];
+      if (keys.some(key => !canonical.searchParams.has(key))) {
+        const params = url.search.slice(1).split("&").filter(part => {
+          const key = new URLSearchParams(part).keys().next().value;
+          return canonical.searchParams.has(key);
+        });
+        url.search = params.join("&");
+      }
+    }
     return url.toString();
   } catch {
     return null;
   }
 }
 
-function isRemoteEmbedAllowed(value, policy, rightsClass) {
+function isRemoteEmbedAllowed(value, policy, origin) {
   try {
     const url = new URL(value);
     return url.protocol === "https:"
-      && isEmbeddableRights(rightsClass)
+      && isEmbeddableRights(policy.rights_class)
+      && (!policy.allowed_origins || policy.allowed_origins.includes(origin))
       && policy.allowed_hosts.some((allowed) => hostMatches(url.hostname, allowed));
   } catch {
     return false;
@@ -196,11 +254,15 @@ export function isPublicHostname(value) {
   return isIP(address) === 0;
 }
 
+function isMediaHost(hostname) {
+  return isPublicHostname(hostname) && hostname.includes(".") && !/\.(?:internal|home|lan)\.?$/i.test(hostname);
+}
+
 function normalizeAllowedHost(value) {
   const host = String(value || "").trim().toLowerCase().replace(/\.$/, "");
   if (!host) return null;
   const bare = host.startsWith("*.") ? host.slice(2) : host;
-  if (!isPublicHostname(bare) || !/^[a-z0-9.-]+$/.test(bare)) return null;
+  if (!isMediaHost(bare) || !/^[a-z0-9.-]+$/.test(bare)) return null;
   return host.startsWith("*.") ? `*.${bare}` : bare;
 }
 
@@ -288,4 +350,51 @@ function representativePriority(media, preferredDocumentId) {
   if (preferred && media.display_policy === "candidate") return 3;
   if (media.display_policy === "link_only") return 4;
   return 5;
+}
+
+// Only project policy-checked rows. Never use a candidate as a visual fallback.
+// Keep candidate evidence inside the store. Traverse only Atlas record fields,
+// never arbitrary provider metadata. Retain relationship and pagination fields.
+function projectStoredImage(media) {
+  const projected = projectMedia(media);
+  if (projected && Object.hasOwn(media, "is_representative")) projected.is_representative = media.is_representative;
+  return projected;
+}
+
+export function projectRecordMedia(record) {
+  if (!record) return record;
+  const result = { ...record };
+  if (Object.hasOwn(record, "representative_media")) result.representative_media = projectStoredImage(record.representative_media);
+  if (Array.isArray(record.media)) result.media = record.media.map(projectStoredImage).filter(Boolean);
+  if (record.entity && typeof record.entity === "object") result.entity = projectRecordMedia(record.entity);
+  for (const field of ["documents", "stories", "events", "evidence", "latest_documents", "latest_stories", "latest_events"]) {
+    if (Array.isArray(record[field])) result[field] = record[field].map(projectRecordMedia);
+  }
+  return result;
+}
+
+export function projectMedia(media) {
+  if (media?.display_policy !== "remote_embed" || !media.attribution?.trim()
+    || !isEmbeddableRights(media.rights_class) || !media.document_id || !media.source_id
+    || !media.url?.startsWith("https://") || !normalizeMediaUrl(media.url) || !validImage(media, media.url)) return null;
+  return {
+    id: media.id,
+    url_hash: contentHash(media.url),
+    document_id: media.document_id,
+    source_id: media.source_id,
+    kind: media.kind,
+    role: media.role,
+    url: media.url,
+    thumbnail_url: media.thumbnail_url,
+    origin: media.origin,
+    mime_type: media.mime_type,
+    width: media.width,
+    height: media.height,
+    alt_text: media.alt_text,
+    attribution: media.attribution,
+    rights_class: media.rights_class,
+    display_policy: media.display_policy,
+    policy_version: media.policy_version,
+    policy_reason: media.policy_reason
+  };
 }

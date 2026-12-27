@@ -710,6 +710,25 @@ export function initializeAtlasSchema(db) {
         !db.prepare("SELECT 1 FROM ct_check LIMIT 1").get()) {
       db.exec(readFileSync(new URL("./entities/researchStorage.sql",import.meta.url),"utf8"));
     }
+    // Additive writer state only. Old readers need no migration or data swap.
+    db.exec(`CREATE TABLE IF NOT EXISTS media_progress(
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision TEXT NOT NULL, last_row INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS media_recovery(
+      document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+      reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due_at TEXT, checked_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS media_due ON media_recovery(due_at) WHERE due_at IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS media_original(
+      document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+      raw_fetch_id TEXT NOT NULL REFERENCES raw_fetch_records(id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS media_failure(
+      media_id TEXT PRIMARY KEY REFERENCES document_media(id) ON DELETE CASCADE,
+      url_hash TEXT NOT NULL, failures INTEGER NOT NULL, failed_at TEXT NOT NULL, retry_at TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS media_throttle(
+      source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE, next_at TEXT NOT NULL
+    ) WITHOUT ROWID;`);
     initializeRecovery(db);
     initializeResolution(db);
     initializeIssuerRecovery(db);

@@ -1,3 +1,4 @@
+import { projectMedia, projectRecordMedia } from "./documents/media.js";
 import { timelineCapabilities } from "./documents/timeline.js";
 import { macroChangeTypes } from "./macro/changeJournal.js";
 import { taiwanReport } from "./entities/equityReports.js";
@@ -198,6 +199,10 @@ export function createAtlasCapabilities(context) {
 
   const capabilities = {
     ...timelineCapabilities(context,nowIso),
+    reportMediaFailure(data) {
+      return context.collector?.reportMediaFailure
+        ? context.collector.reportMediaFailure(data) : context.store.reportMediaFailure(data,nowIso());
+    },
     ...createMacroCapabilities(context, CapabilityError),
     newsroom() {
       const data = personalNewsroom(context.store, capabilities.macroCalendar, nowIso(), context.summaries);
@@ -209,7 +214,7 @@ export function createAtlasCapabilities(context) {
     storiesPage(input = {}) { return regionalPage("stories", input); },
     stories(input = {}) {
       const result = regionalPage("stories", input);
-      return envelope("stories_v1", result.items, { domain: input.domain, query: result.query },
+      return envelope("stories_v1", result.items.map(projectRecordMedia), { domain: input.domain, query: result.query },
         { query: result.query, pagination: { next_cursor: result.next_cursor, count: result.items.length } });
     },
     profiles() {
@@ -253,7 +258,7 @@ export function createAtlasCapabilities(context) {
       return envelope("search_results_v1", {
         query,
         documents: result.documents.map(projectDocument),
-        stories: result.stories,
+        stories: result.stories.map(projectRecordMedia),
         events: result.events.map(projectCompactEvent),
         entities: result.entities
       });
@@ -547,7 +552,7 @@ export function createAtlasCapabilities(context) {
     companyProfile(input = {}) {
       if (input.profile && input.profile !== "company_profile_v1") throw new CapabilityError(400, "invalid_profile", "company profile must be company_profile_v1");
       const id = companyId(input);
-      return companyEnvelope("company_profile_v1", requireCompany(id), id);
+      return companyEnvelope("company_profile_v1", projectRecordMedia(requireCompany(id)), id);
     },
 
     companyEvents(input = {}) {
@@ -557,7 +562,7 @@ export function createAtlasCapabilities(context) {
       const scope = { kind: "company_events", entity_id: id };
       const cursor = decodeScopedCursor(input.cursor, scope, ["time", "id"]);
       const result = context.store.getEntityEvents(id, { limit: clampLimit(input.limit, 20), before_time: cursor?.time, before_id: cursor?.id });
-      const page = boundJsonItems(result.events, COMPANY_COLLECTION_BYTE_BUDGET);
+      const page = boundJsonItems(result.events.map(projectRecordMedia), COMPANY_COLLECTION_BYTE_BUDGET);
       const nextPosition = page.truncated
         ? { time: page.items.at(-1).last_updated_at, id: page.items.at(-1).id }
         : result.next_position;
@@ -582,8 +587,8 @@ export function createAtlasCapabilities(context) {
       const documentCursor = decodeScopedCursor(input.document_cursor, documentScope, ["time", "id"]);
       const stories = context.store.getEntityStories(id, { limit: clampLimit(input.limit, 20), before_time: storyCursor?.time, before_id: storyCursor?.id });
       const documents = context.store.getEntityDocuments(id, { limit: clampLimit(input.limit, 20), before_time: documentCursor?.time, before_id: documentCursor?.id });
-      const storyPage = boundJsonItems(stories.stories, COMPANY_COLLECTION_BYTE_BUDGET);
-      const documentPage = boundJsonItems(documents.documents, COMPANY_COLLECTION_BYTE_BUDGET);
+      const storyPage = boundJsonItems(stories.stories.map(projectRecordMedia), COMPANY_COLLECTION_BYTE_BUDGET);
+      const documentPage = boundJsonItems(documents.documents.map(projectRecordMedia), COMPANY_COLLECTION_BYTE_BUDGET);
       const storyNextPosition = storyPage.truncated
         ? { time: storyPage.items.at(-1).last_seen_at, id: storyPage.items.at(-1).id }
         : stories.next_position;
@@ -627,7 +632,7 @@ export function createAtlasCapabilities(context) {
       if (input.profile && input.profile !== "company_snapshot_v1") throw new CapabilityError(400, "invalid_profile", "company snapshot profile must be company_snapshot_v1");
       const id = companyId(input);
       requireCompany(id);
-      return companyEnvelope("company_snapshot_v1", context.store.getEntitySnapshot(id, { limit: clampLimit(input.limit, 12) }), id);
+      return companyEnvelope("company_snapshot_v1", projectRecordMedia(context.store.getEntitySnapshot(id, { limit: clampLimit(input.limit, 12) })), id);
     }
   };
   return Object.freeze(capabilities);
@@ -822,7 +827,7 @@ function projectEvidenceEvent(event) {
     has_primary_source: event.has_primary_source,
     has_official_source: event.has_official_source,
     derivation: event.derivation,
-    stories: event.stories || [],
+    stories: (event.stories || []).map(projectRecordMedia),
     evidence: (event.evidence || []).map((document) => ({
       ...projectDocument(document),
       evidence_role: document.evidence_role,
@@ -915,28 +920,7 @@ function projectSource(source) {
   };
 }
 
-function projectMedia(media) {
-  if (!media) return null;
-  return {
-    id: media.id,
-    document_id: media.document_id,
-    source_id: media.source_id,
-    kind: media.kind,
-    role: media.role,
-    url: media.url,
-    thumbnail_url: media.thumbnail_url,
-    origin: media.origin,
-    mime_type: media.mime_type,
-    width: media.width,
-    height: media.height,
-    alt_text: media.alt_text,
-    attribution: media.attribution,
-    rights_class: media.rights_class,
-    display_policy: media.display_policy,
-    policy_version: media.policy_version,
-    policy_reason: media.policy_reason
-  };
-}
+
 
 function classificationFilters(input) {
   const presentation = validatePresentation(input.presentation);

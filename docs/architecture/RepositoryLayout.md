@@ -66,3 +66,9 @@ flowchart LR
 * scripts/capacity-inventory.py 僅盤點檔案、引用及占用線索。scripts/backup-p16.py 產生和還原不可變 checkpoint。scripts/verify-legacy-capacity.py 只處理本次已列名的舊工程副本，以共同 seed 和變動頁面逐位元組重建，--restore MANIFEST NEW_FILE 可還原到空白目的地。移除原副本前須核對還原 SHA-256。
 * scripts/switch-capacity.ps1 沿用原 Tray，scripts/stage-capacity.py 執行停寫、隔離及正式路徑檢查，scripts/compact-atlas.py 僅接受 ProjectTestTemp 的 trial.db。src/entities/researchStorage.sql 是空庫和遷移共用的實體配置。
 * scripts/audit-capacity.py 比對新舊副本。scripts/verify-capacity.mjs、scripts/verify-capacity-backup.py、scripts/profile-capacity.mjs 驗證資料、還原反例與隔離 SQL 耗時。scripts/verify-p16-live.mjs 的 capacity 模式比對 REST 與 MCP。scripts/capacity-progress.py RECEIPTS OUTPUT 唯讀核對原缺口母體與收斂結果。
+
+## 來源媒體與回補
+
+採集 adapter 從本篇 feed 或官方原件提出 metadata，[媒體政策](../../src/documents/media.js)與原 AtlasStore 決定是否可存、能否展示。讀取只查 document_media。私人回報透過原 collection worker 寫入。原排程的 [mediaRecovery](../../src/sources/news/mediaRecovery.js) 分批讀取綁定封存，在同一交易記錄進度與證據。符合逐來源審查的官方文章才透過原 HTTP worker 讀有限頁首。媒體工作不寫入新聞成功、健康與採集水位。沒有獨立服務、圖片代理或儲圖目錄。
+
+唯讀執行 `node scripts/audit-media.mjs <主庫路徑>` 取得各來源及固定窗統計。歷史回補沿 media_progress、media_recovery、media_original、media_throttle 及 media_failure 追蹤。回切程式保留目前資料與上述相容附表。

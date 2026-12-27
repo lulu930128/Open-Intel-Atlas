@@ -1,6 +1,8 @@
+import { officialMedia } from "./sources/news/officialMedia.js";
 import { windowResult } from "./atlasRecovery.js";
 import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems, parseGdeltTimestamp } from "./atlasParsers.js";
+import { bbcNewsMediaPolicy, feedMedia, presidentArticleRule, presidentExcluded, presidentMedia, presidentMediaPolicy } from "./sources/news/feedMedia.js";
 import { cleanText, toIsoTimestamp } from "./core/utils.js";
 import { createIntelDocument, dedupeDocuments } from "./documents/normalize.js";
 
@@ -212,6 +214,8 @@ export const politicsSources = [
     countries: ["TW"],
     homepage: "https://www.president.gov.tw/News",
     docsUrl: "https://www.president.gov.tw/Page/20",
+    mediaPolicy: presidentMediaPolicy,
+    mediaArticleRule: presidentArticleRule,
     attribution: "中華民國總統府",
     policyNote: "Official publisher evidence. Store metadata, bounded excerpts, and original links; routine releases are not independently verified Events.",
     cadenceMs: 15 * 60 * 1000,
@@ -221,6 +225,7 @@ export const politicsSources = [
     run: fetchTaiwanPresidentOffice
   },
   {
+    ...officialMedia("ey"),
     id: "tw-executive-yuan-news",
     name: "Executive Yuan Taiwan News RSS",
     providerType: "rss",
@@ -241,6 +246,7 @@ export const politicsSources = [
     run: fetchTaiwanExecutiveYuan
   },
   {
+    ...officialMedia("mofa"),
     id: "tw-mofa-press-releases",
     name: "Taiwan Ministry of Foreign Affairs Press Releases",
     providerType: "html_list",
@@ -261,31 +267,6 @@ export const politicsSources = [
     run: fetchTaiwanMofa
   }
 ];
-
-function bbcNewsMediaPolicy(config) {
-  const common = {
-    version: "bbc-news-rss-personal-v1",
-    rights_class: "licensed",
-    display_authorization: "public_terms",
-    allowed_hosts: ["ichef.bbci.co.uk"],
-    terms_url: "https://downloads.bbc.co.uk/usingthebbc/bbc_terms_of_use_31March2022english.pdf",
-    reviewed_at: "2026-08-30T07:30:00.000Z"
-  };
-
-  if (config.mediaUsageContext !== "personal_noncommercial") {
-    return {
-      ...common,
-      default_display_policy: "candidate",
-      reason: "BBC News RSS thumbnails require an explicit personal, non-commercial runtime context; commercial or unreviewed use remains candidate-only."
-    };
-  }
-
-  return {
-    ...common,
-    default_display_policy: "remote_embed",
-    reason: "BBC News RSS thumbnail displayed unchanged from the feed on this local personal, non-commercial runtime, with BBC News attribution and an original-article link."
-  };
-}
 
 async function fetchGdelt({ source, http, catchup, now }) {
   const startedAt = now();
@@ -389,7 +370,7 @@ async function fetchBbc({ source, http, now }) {
           language: "en",
           domains: [{ domain: "politics", confidence: 0.7 }],
           tags: ["bbc", "rss", ...item.categories],
-          media: item.media,
+          media: feedMedia(source, item),
           rawMetadata: { categories: item.categories }
         },
         fetchedAt
@@ -532,14 +513,9 @@ async function fetchTaiwanPresidentOffice({ source, http, now }) {
         language: "zh-TW",
         domains: [{ domain: "politics", confidence: 0.95 }],
         tags: ["taiwan", "president-office", "official-release"],
-        media: images.map((image) => ({
-          url: image.FileUrl,
-          origin: "official",
-          role: "supporting",
-          altText: cleanText(image.FileTitle, 1000),
-          attribution: "中華民國總統府"
-        })),
+        media: presidentMedia(item),
         rawMetadata: {
+          ...(presidentExcluded(item) && { media_excluded: true }),
           event_eligible: false,
           evidence_support: true,
           source_scope: "TW",

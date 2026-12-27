@@ -32,14 +32,22 @@ export function parseFeedItems(xml) {
 
 function parseFeedMedia(block) {
   const candidates = [];
-  for (const match of block.matchAll(/<(media:content|media:thumbnail|enclosure)\b([^>]*)\/?\s*>/gi)) {
+  // Ignore tags quoted in article bodies, comments and CDATA. Only item metadata counts.
+  const fields = block.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/gi, "")
+    .replace(/<(description|summary|content:encoded|content)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  for (const match of fields.matchAll(/<(media:content|media:thumbnail|enclosure)(?=\s)([^>]*)>/gi)) {
     const tag = match[1].toLowerCase();
     const attributes = parseAttributes(match[2]);
     const mimeType = attributes.type || null;
-    if (tag === "enclosure" && mimeType && !mimeType.toLowerCase().startsWith("image/")) continue;
-    if (!attributes.url) continue;
+    if (mimeType && !/^image\//i.test(mimeType)) continue;
+    if (attributes.medium && !/^image$/i.test(attributes.medium)) continue;
+    if (!attributes.url || attributes.url.length > 2048) continue;
+    if (tag === "enclosure" && !mimeType && !/\.(?:jpe?g|png|webp|avif|gif)(?:[?#]|$)/i.test(attributes.url)) continue;
+    let url;
+    try { url = cleanText(attributes.url, 2048); }
+    catch { continue; } // Invalid character references must not reject the news item.
     candidates.push({
-      url: cleanText(attributes.url, 2048),
+      url,
       origin: "feed",
       role: tag === "media:thumbnail" ? "thumbnail" : "main",
       mimeType,

@@ -3,6 +3,7 @@ import { createSourceResult } from "../../atlasContracts.js";
 import { parseFeedItems } from "../../atlasParsers.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
 import { cnaFinanceLead } from "../news/cna.js";
+import { archivedFeedMedia, feedMedia, publisherMediaPolicy } from "../news/feedMedia.js";
 
 const fed = {
   publisher: "Federal Reserve Board", country: "US", language: "en", official: true,
@@ -23,6 +24,7 @@ export const marketFeeds = definitions.map(def => ({
   authorityClass: def.official ? "official" : "professional_media", documentType: def.official ? "official_statement" : "news",
   domains: ["finance"], languages: [def.language], countries: def.official ? [def.country] : [],
   homepage: def.homepage, docsUrl: def.docsUrl, attribution: def.publisher,
+  mediaPolicy: publisherMediaPolicy(def.id),
   policyNote: "Publisher feed metadata, original title and link. Publisher location is separate from article subject.",
   allowedContentUsageContexts: def.official ? [] : ["personal_noncommercial"],
   cadenceMs: 5 * 60 * 1000, timeoutMs: 12000, catchupMode: "latest_only",
@@ -37,7 +39,8 @@ export const marketFeeds = definitions.map(def => ({
     if (!/<(?:rss|rdf:RDF|feed)\b/i.test(response.data)) throw new Error("Publisher did not return RSS/Atom");
     const items = parseFeedItems(response.data);
     const valid = items.filter(item => item.title && /^https?:\/\//i.test(item.link));
-    const documents = dedupeDocuments(valid.map(item => createIntelDocument(source, {
+    const projected = valid.map(item => createIntelDocument(source, {
+      media: feedMedia(source, item),
       externalId: item.id || item.link, canonicalUrl: item.link, title: item.title, publishedAt: item.publishedAt,
       fetchedAt, publisher: def.publisher, publisherKey: new URL(def.homepage).hostname.replace(/^www\./, ""),
       language: def.language, domains: [{domain: "finance", confidence: 0.9}],
@@ -48,10 +51,11 @@ export const marketFeeds = definitions.map(def => ({
             advertising_allowed: false, source_link_required: true, requires_unmodified_display: true,
             local_summary_allowed: false, ...cnaFinanceLead(item) }
         }) }
-    }, fetchedAt)));
+    }, fetchedAt));
+    const documents = dedupeDocuments(projected);
     const archive = def.official ? response : {...response, contentType:"application/json",payloadTruncated:false,
       rawPayload:JSON.stringify({representation:"publisher_feed_metadata",decoded_feed_sha256:createHash("sha256").update(response.data).digest("hex"),
-        items:valid.map(({id,title,link,publishedAt})=>({id,title,link,publishedAt}))})};
+        items:valid.map(({id,title,link,publishedAt},index)=>({id,title,link,publishedAt,...archivedFeedMedia(projected[index])}))})};
     return createSourceResult({source, fetches: archive, documents, startedAt, finishedAt: fetchedAt,
       counts: {upstream_item_count: items.length, processed_item_count: valid.length, intentionally_skipped_count: items.length-valid.length},
       warnings: valid.length !== items.length ? ["missing_publisher_title_or_link"] : []});

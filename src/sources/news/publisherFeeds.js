@@ -3,6 +3,7 @@ import { parseFeedItems, readTag } from "../../atlasParsers.js";
 import { cleanText, contentHash, toIsoTimestamp } from "../../core/utils.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
 import { cnaLead } from "./cna.js";
+import { archivedFeedMedia, feedMedia, publisherMediaPolicy } from "./feedMedia.js";
 
 const cna = {
   publisher: "中央通訊社", country: "TW", language: "zh-TW", rights: "cna",
@@ -109,7 +110,7 @@ const sources = [
     policy: "Contains public sector information licensed under the Open Government Licence v3.0. Official UK statements, not independent corroboration of third-party claims." }
 ];
 
-// This reader does not fetch articles, store the complete feed or import any image.
+// This reader keeps reviewed item metadata only. It never fetches images or articles.
 // Explicit item restrictions supersede the site's normal text policy.
 const THIRD_PARTY = /(?:©|&(?:copy|#169|#xa9);|\b(?:AFP|AP|Associated Press|Agence France[- ]Presse|Reuters|copyright|all rights reserved|republished|reprinted|syndicated|originally published)\b|<(?:dc:|cc:|dcterms:)?(?:rights|license|copyright|source)\b)/iu;
 
@@ -195,6 +196,7 @@ function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
   const updatedOnly = def.atom && !readTag(item.raw, "published");
   return createIntelDocument(source, {
     externalId: item.link, canonicalUrl: url.href, title: item.title, summary: credit.summary,
+    media: feedMedia(source, item),
     publishedAt: updatedOnly ? null : time, observedAt: time, fetchedAt,
     author: credit.author, publisher: def.discovery ? "Unknown publisher" : def.publisher,
     publisherKey: def.publisherKey || url.hostname.replace(/^www\./, ""),
@@ -321,6 +323,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
     validation_version:1, counts, exceptions, reason_counts:Object.fromEntries(reasons),
     ...(international && {unresolved}),
     items: documents.map(d => ({
+      ...archivedFeedMedia(d),
       ...(d.raw_metadata?.title_evidence && {titleEvidence:d.raw_metadata.title_evidence}),
       title: d.title, link: d.canonical_url, publishedAt: d.published_at, observedAt: d.observed_at,
       author: d.author, summary: d.summary
@@ -358,6 +361,7 @@ export const newsroomFeeds = sources.map(def => ({
   domains: def.general ? [] : [def.domain],
   languages: [def.language || "en"], countries: def.agency ? [def.country] : [],
   homepage: def.homepage, docsUrl: def.docsUrl, attribution: def.publisher, policyNote: def.policy,
+  mediaPolicy: publisherMediaPolicy(def.id),
   allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: def.defaultEnabled ?? true, requiredConfig: [],
   cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: "latest_only",
   newsSection: def.section || def.domain,

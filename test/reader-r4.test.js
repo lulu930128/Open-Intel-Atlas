@@ -107,10 +107,13 @@ test("focus uses a dated candidate beyond 30 newer reports, independent of limit
   for(let i=0;i<45;i++)add("台股財報 "+i,i);
   add("Codex quota reset",0);
   add("GPT-9.0 is here",5000);
-  const id=add("GPT-6.3 is here",1500);
+  const yesterday=add("GPT-6.3 is here",1500);
+  const id=add("GPT-6.4 is here",150);
   rebuildBatch(db);
   const one=page({limit:1}), thirty=page({limit:30});
   assert.equal(one.focus.id,id);
+  assert.deepEqual(one.highlights[0],one.focus);
+  assert.equal(one.highlights.some(i=>i.id===yesterday),false);
   assert.equal(thirty.focus.id,id);
   assert.equal(thirty.items.some(r=>r.id===id),false);
   assert.ok(page({cursor:thirty.nextCursor}).items.some(r=>r.id===id));
@@ -165,4 +168,16 @@ test("reader-only requeue preserves active R4, real markets and weather location
   assert.deepEqual(fixed.categories,["society"]);
   assert.deepEqual(page({regions:["JP"],category:"hazards"}).items.map(r=>r.id),[japan,snow]);
   assert.equal(installProjection(db).remaining,0);
+});
+
+test("yesterday's release remains reachable but cannot beat today's reports without a newer AI release",t=>{
+  const {db,page,add}=fixture(t);
+  for (let i=0;i<45;i++) add("台股財報 "+i,i);
+  const yesterday=add("GPT-6.3 is here",1500);
+  rebuildBatch(db);
+  const home=page({limit:1});
+  assert.equal(home.total,46);
+  assert.ok(home.highlights.every(item=>item.documentId!==yesterday));
+  assert.notEqual(home.focus?.documentId,yesterday);
+  assert.equal(page({savedIds:[yesterday]}).items[0].documentId,yesterday);
 });

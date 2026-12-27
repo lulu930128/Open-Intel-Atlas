@@ -1,3 +1,4 @@
+import { projectRecordMedia } from "./documents/media.js";
 import { APP_NAME, APP_VERSION } from "./config.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { ApiError, CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
@@ -26,12 +27,29 @@ export async function handleV1Api(request, response, requestUrl, context) {
   const watch = /^\/api\/v1\/watches(?:\/([a-f0-9-]{36}))?$/.exec(pathname);
   const detail = /^\/api\/v1\/timeline\/([^/]+)$/.exec(pathname);
   const readerPost=request.method==="POST" && pathname==="/api/v1/timeline";
-  if (watch || readerPost || ["watchId","savedIds","excludeIds"].some(key=>requestUrl.searchParams.has(key))) {
+  const mediaFailure = pathname === "/api/v1/media/failure";
+  if (mediaFailure || watch || readerPost || ["watchId","savedIds","excludeIds"].some(key=>requestUrl.searchParams.has(key))) {
     response.setHeader("Cache-Control","private, no-store");
     if (!isLoopbackRequest(request) || request.headers.origin || request.headers["x-atlas-personal"] !== "1"
         || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host || "")) {
       throw new ApiError(403,"personal_only","Private server access required");
     }
+  }
+  if (mediaFailure) {
+    if (request.method !== "POST") throw new ApiError(405,"method_not_allowed","POST only");
+    const chunks=[];
+    let bytes=0, data;
+    for await (const chunk of request) {
+      if ((bytes+=chunk.length)>1024) throw new ApiError(413,"too_large","Invalid report");
+      chunks.push(chunk);
+    }
+    try { data=JSON.parse(Buffer.concat(chunks).toString()); } catch {}
+    if (requestUrl.search || !data || Object.keys(data).length!==3 ||
+        ![data.documentId,data.mediaId,data.urlHash].every(x=>typeof x==="string") ||
+        !/^doc:[a-z0-9_-]+:[a-f0-9]{24}$/.test(data.documentId) ||
+        !data.mediaId.startsWith("media:"+data.documentId+":") ||
+        !/^[a-f0-9]{64}$/.test(data.urlHash)) throw new ApiError(400,"invalid_report","Invalid media identity");
+    return sendJson(response,await context.capabilities.reportMediaFailure(data));
   }
   if (readerPost) {
     if (requestUrl.searchParams.size) throw new ApiError(400,"duplicate_filter","Use JSON only");
@@ -452,7 +470,7 @@ function sendResource(response, value, resourceName, context) {
   if (!value) {
     throw new ApiError(404, `${resourceName}_not_found`, `${resourceName} not found`);
   }
-  return sendV1Json(response, { data: value }, context);
+  return sendV1Json(response, { data: projectRecordMedia(value) }, context);
 }
 
 // The same projections serve normal browsing and isolated text reads. Only
@@ -479,7 +497,7 @@ export function collectionPayload(context, kind, input) {
     case "entities": return pagePayload(store.listEntities(input), context);
     case "brief": return capabilities.brief(input);
     case "profileSearch": return capabilities.search(input);
-    case "search": return v1Payload({ data: store.search(input.q, input.limit) }, context);
+    case "search": return v1Payload({ data: projectRecordMedia(store.search(input.q, input.limit)) }, context);
     default: throw new Error("Unknown collection read");
   }
 }
@@ -504,7 +522,7 @@ async function sendCollection(response, context, kind, input) {
 function pagePayload(result, context, domain) {
   return v1Payload({
     ...(result.query ? { query: result.query } : {}),
-    data: result.items,
+    data: result.items.map(projectRecordMedia),
     pagination: { next_cursor: result.next_cursor, count: result.items.length }
   }, context, { domain, query: result.query });
 }

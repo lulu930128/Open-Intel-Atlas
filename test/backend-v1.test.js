@@ -429,6 +429,54 @@ test("collector、canonical store、v1 API 與舊前端相容層可端到端運�
   assert.equal(searchResponse.status, 200);
   assert.equal(search.data.events.length, 1);
 
+  // Exercise the same evidence before and after a policy downgrade.
+  const picture = "https://images.example.test/policy.jpg";
+  const company = "company:fixture:media";
+  const stamp = new Date().toISOString();
+  const db = runtime.store.db;
+  db.prepare("INSERT INTO entities(id,entity_type,canonical_name,metadata_json,created_at,updated_at) VALUES (?,'company','Fixture co','{}',?,?)").run(company,stamp,stamp);
+  db.prepare("INSERT INTO event_entities(event_id,entity_id,role,confidence) VALUES (?,?,'subject',1)").run(storedEvent.id,company);
+  db.prepare("INSERT INTO document_entity_mentions(document_id,entity_id,role,method,confidence,created_at,updated_at) VALUES (?,?,'subject','fixture',1,?,?)").run(mediaDocumentId,company,stamp,stamp);
+  db.prepare("INSERT INTO story_entity_links(story_id,entity_id,relationship_type,relationship_confidence,relevance_score,entity_event_materiality,resolution_method,resolution_version,first_detected_at,updated_at) VALUES (?,?,'subject',1,1,'direct','fixture','1',?,?)").run(detailStoryId,company,stamp,stamp);
+  const paths = [
+    "/entities/" + company, "/entities/" + company + "/events",
+    ...["","/events","/evidence","/snapshot"].map(s => "/companies/" + company + s),
+    "/search?q=infrastructure", "/search?q=infrastructure&profile=search_results_v1",
+    "/documents", "/documents/" + encodeURIComponent(mediaDocumentId),
+    "/stories", "/stories/" + encodeURIComponent(detailStoryId),
+    "/stories/" + encodeURIComponent(detailStoryId) + "?profile=evidence_pack_v1",
+    "/events", "/events?profile=latest_events_v1", "/events/" + encodeURIComponent(storedEvent.id)
+  ];
+  for (const enabled of [true, false]) {
+    if (!enabled) runtime.store.registerSources([{...source,mediaPolicy:{...source.mediaPolicy,
+      version:"fixture-media-v2",default_display_policy:"candidate"}}],new Date().toISOString());
+    for (const path of paths) {
+      const response = await fetch(baseUrl + "/api/v1" + path);
+      assert.equal(response.status, 200, path);
+      const {data} = await response.json();
+      assert.equal(JSON.stringify(data).includes(picture), enabled, path);
+      if (path.startsWith("/search")) {
+        for (const key of ["documents", "stories", "events"]) {
+          assert.equal(data[key].some(x => x.representative_media?.url === picture), enabled, path + key);
+        }
+      }
+      if (path.startsWith("/documents/")) assert.equal(data.media.length, enabled ? 1 : 0);
+    }
+    for (const [name,args] of [["atlas.search",{q:"infrastructure"}],["atlas.stories",{}],
+        ["atlas.story.get",{story_id:detailStoryId,profile:"evidence_pack_v1"}],
+        ...["get","events","evidence","snapshot"].map(k=>["atlas.company."+k,{entity_id:company}]),
+        ["atlas.latest",{}],["atlas.brief",{domain:"politics",presentation:"global"}]]) {
+      const response = await modernMcpRequest(baseUrl,"tools/call",{name,arguments:args},name);
+      const {result} = await readMcpJson(response);
+      assert.ok(!result.isError,name);
+      assert.equal(JSON.stringify(result.structuredContent).includes(picture),enabled,name);
+      assert.equal(result.content[0].text.includes(picture),enabled,name);
+    }
+  }
+  assert.equal(runtime.store.getDocument(mediaDocumentId,true).media[0].url,picture);
+  assert.equal(runtime.store.getStory(detailStoryId).representative_media.display_policy,"candidate");
+  runtime.store.registerSources([source],new Date().toISOString());
+
   const invalidResponse = await fetch(`${baseUrl}/api/v1/events?domain=unknown`);
   const invalid = await invalidResponse.json();
   assert.equal(invalidResponse.status, 400);

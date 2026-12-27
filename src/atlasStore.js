@@ -7,7 +7,7 @@ import { MACRO_GROUP_METADATA, MACRO_INDICATORS } from "./macro/indicators.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { boundedJson, parseJson, redactUrl, stableId } from "./core/utils.js";
+import { boundedJson, parseJson, redactUrl, stableId, contentHash } from "./core/utils.js";
 import { resolutionSignature } from "./entities/resolve.js";
 import { capture, preserveBaseline, recordLinks } from "./entities/evidence.js";
 import { macroChangeRow, macroProducers } from "./macro/changeJournal.js";
@@ -1320,9 +1320,75 @@ class AtlasStore {
     return { document_id: documentId, promotion_decision: promotionDecision };
   }
 
-  upsertDocumentMedia(documentId, sourceId, media, now = new Date().toISOString()) {
+  reportMediaFailure({documentId,mediaId,urlHash}, now = new Date().toISOString()) {
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT m.*,s.media_policy_json FROM document_media m
+        JOIN documents d ON d.id=m.document_id AND d.source_id=m.source_id
+        JOIN sources s ON s.id=d.source_id AND s.enabled=1
+        WHERE m.id=? AND m.document_id=? AND m.is_representative=1`).get(mediaId,documentId);
+      if (!row || contentHash(row.url)!==urlHash ||
+          applyEffectiveMediaPolicy(row,parseJson(row.media_policy_json,{}))?.display_policy!=="remote_embed")
+        return {accepted:false};
+      const old=this.db.prepare("SELECT failures FROM media_failure WHERE media_id=? AND url_hash=?").get(mediaId,urlHash);
+      const failures=(old?.failures||0)+1;
+      const cadence=this.db.prepare("SELECT cadence_ms FROM sources WHERE id=?").get(row.source_id).cadence_ms;
+      const retry=failures>=3 ? null : new Date(Date.parse(now)+Math.max(60000,cadence)*2**(failures-1)).toISOString();
+      this.db.prepare("INSERT OR REPLACE INTO media_failure VALUES(?,?,?,?,?)").run(mediaId,urlHash,failures,now,retry);
+      this.db.prepare("UPDATE document_media SET display_policy='blocked',is_representative=0 WHERE id=?").run(mediaId);
+      const other=this.db.prepare(`SELECT * FROM document_media WHERE document_id=? AND source_id=?
+        AND display_policy='remote_embed' AND id<>? ORDER BY last_seen_at DESC,id`).all(documentId,row.source_id,mediaId)
+        .find(m=>applyEffectiveMediaPolicy(m,parseJson(row.media_policy_json,{}))?.display_policy==="remote_embed");
+      if (other) this.db.prepare("UPDATE document_media SET is_representative=1 WHERE id=?").run(other.id);
+      this.db.prepare("INSERT OR REPLACE INTO media_recovery VALUES(?,?,0,?,?)")
+        .run(documentId,other?"alternate":retry?"failed_url":"failed_terminal",other?null:retry,now);
+      return {accepted:true};
+    });
+  }
+
+  retryReportedMedia(documentId, now) {
+    // Re-open a bounded browser trial only for the unchanged, previously
+    // authorized evidence. An offline browser cannot revoke a publisher grant.
+    return this.transaction(()=>{
+      const row=this.db.prepare(`SELECT m.*,s.media_policy_json,f.url_hash FROM media_failure f
+        JOIN document_media m ON m.id=f.media_id JOIN documents d ON d.id=m.document_id AND d.source_id=m.source_id
+        JOIN sources s ON s.id=d.source_id AND s.enabled=1
+        WHERE m.document_id=? AND m.display_policy='blocked' AND f.retry_at<=?
+          AND NOT EXISTS(SELECT 1 FROM document_media WHERE document_id=m.document_id AND is_representative=1)
+        ORDER BY f.failed_at DESC LIMIT 1`).get(documentId,now);
+      if (!row || contentHash(row.url)!==row.url_hash) return false;
+      const policy=parseJson(row.media_policy_json,{});
+      if (row.policy_version!==policy.version ||
+        applyEffectiveMediaPolicy({...row,display_policy:"remote_embed"},policy)?.display_policy!=="remote_embed") return false;
+      this.db.prepare("UPDATE document_media SET display_policy='remote_embed',is_representative=1 WHERE id=?").run(row.id);
+      return true;
+    });
+  }
+
+  upsertDocumentMedia(documentId, sourceId, media, now = new Date().toISOString(), {archive=false}={}) {
     if (!Array.isArray(media) || media.length === 0) return;
-    this.db.prepare("UPDATE document_media SET is_representative = 0 WHERE document_id = ?").run(documentId);
+    const failures=this.db.prepare(`SELECT f.* FROM document_media m JOIN media_failure f ON f.media_id=m.id
+      WHERE m.document_id=?`).all(documentId);
+    if (failures.length) {
+      media=media.filter(item=>!failures.some(f=>f.url_hash===contentHash(item.url)
+        && (archive || !f.retry_at || f.retry_at>now)));
+      if (!media.length) return;
+      if (!media.some(m=>m.is_representative)) {
+        const best=media.find(m=>m.display_policy==="remote_embed");
+        if (best) media=media.map(m=>({...m,is_representative:m===best}));
+      }
+    }
+    const visible=media.some(m=>m.is_representative && m.display_policy==="remote_embed");
+    // Missing, rejected or weaker evidence must not erase a valid representative.
+    if (visible || !this.db.prepare("SELECT 1 FROM document_media WHERE document_id=? AND is_representative=1 AND display_policy='remote_embed'").get(documentId)) {
+      this.db.prepare("UPDATE document_media SET is_representative = 0 WHERE document_id = ?").run(documentId);
+    } else {
+      media=media.filter(m=>!this.db.prepare("SELECT 1 FROM document_media WHERE document_id=? AND normalized_url=? AND display_policy='remote_embed'").get(documentId,m.normalized_url))
+        .map(m=>({...m,is_representative:false}));
+    }
+    if (visible && !archive) {
+      this.db.prepare("UPDATE media_recovery SET reason='fresh_metadata',due_at=NULL,checked_at=? WHERE document_id=?").run(now,documentId);
+      this.db.prepare("DELETE FROM media_original WHERE document_id=?").run(documentId);
+    }
     const statement = this.db.prepare(`
       INSERT INTO document_media (
         id, document_id, source_id, kind, role, url, normalized_url, thumbnail_url,
@@ -1389,7 +1455,7 @@ class AtlasStore {
             'display_policy', dm.display_policy, 'policy_version', dm.policy_version,
             'policy_reason', dm.policy_reason
           ) FROM document_media dm
-          WHERE dm.document_id = d.id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
+          WHERE dm.document_id = d.id AND dm.source_id=d.source_id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
           (SELECT json_object(
             'status', pd.status, 'eligible', pd.eligible, 'reason_codes', json(pd.reason_codes_json),
             'method', pd.method, 'version', pd.version, 'evaluated_at', pd.evaluated_at,
@@ -1524,7 +1590,7 @@ class AtlasStore {
                  'display_policy', dm.display_policy, 'policy_version', dm.policy_version,
                  'policy_reason', dm.policy_reason
                 ) FROM document_media dm
-                 WHERE dm.document_id = d.id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
+                 WHERE dm.document_id = d.id AND dm.source_id=d.source_id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
                 (SELECT json_object(
                   'status', pd.status, 'eligible', pd.eligible, 'reason_codes', json(pd.reason_codes_json),
                   'method', pd.method, 'version', pd.version, 'evaluated_at', pd.evaluated_at,
@@ -2173,7 +2239,7 @@ class AtlasStore {
                  'display_policy', dm.display_policy, 'policy_version', dm.policy_version,
                  'policy_reason', dm.policy_reason
                 ) FROM document_media dm
-                 WHERE dm.document_id = d.id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
+                 WHERE dm.document_id = d.id AND dm.source_id=d.source_id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
                 (SELECT json_object(
                   'status', pd.status, 'eligible', pd.eligible, 'reason_codes', json(pd.reason_codes_json),
                   'method', pd.method, 'version', pd.version, 'evaluated_at', pd.evaluated_at,
@@ -2953,7 +3019,7 @@ class AtlasStore {
             'display_policy', dm.display_policy, 'policy_version', dm.policy_version,
             'policy_reason', dm.policy_reason
           ) FROM document_media dm
-           WHERE dm.document_id = d.id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
+           WHERE dm.document_id = d.id AND dm.source_id=d.source_id AND dm.is_representative = 1 LIMIT 1) AS representative_media_json,
           (SELECT json_object(
             'status', pd.status, 'eligible', pd.eligible, 'reason_codes', json(pd.reason_codes_json),
             'method', pd.method, 'version', pd.version, 'evaluated_at', pd.evaluated_at,
@@ -2985,7 +3051,8 @@ class AtlasStore {
       FROM story_documents sd
       JOIN stories story ON story.id = sd.story_id
       JOIN document_media dm ON dm.document_id = sd.document_id AND dm.is_representative = 1
-      JOIN sources source ON source.id = dm.source_id
+      JOIN documents owner ON owner.id=dm.document_id AND owner.source_id=dm.source_id
+      JOIN sources source ON source.id = dm.source_id AND source.enabled=1
       WHERE sd.story_id IN (${placeholders})
     `).all(...ids);
     return selectScopedRepresentativeMedia(rows);
@@ -3001,7 +3068,8 @@ class AtlasStore {
       FROM event_evidence ee
       JOIN events event ON event.id = ee.event_id
       JOIN document_media dm ON dm.document_id = ee.document_id AND dm.is_representative = 1
-      JOIN sources source ON source.id = dm.source_id
+      JOIN documents owner ON owner.id=dm.document_id AND owner.source_id=dm.source_id
+      JOIN sources source ON source.id = dm.source_id AND source.enabled=1
       WHERE ee.event_id IN (${placeholders})
     `).all(...ids);
     return selectScopedRepresentativeMedia(rows);
@@ -3063,7 +3131,7 @@ class AtlasStore {
       document.media = this.db
         .prepare("SELECT * FROM document_media WHERE document_id = ? ORDER BY is_representative DESC, id")
         .all(row.id)
-        .map((media) => mediaRow(applyEffectiveMediaPolicy(media, sourcePolicy)));
+        .map((media) => mediaRow(applyEffectiveMediaPolicy(media, sourcePolicy))).filter(Boolean);
     }
     return document;
   }

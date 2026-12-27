@@ -1,3 +1,7 @@
+import { taipeiDay } from "./readerStories.js";
+import { readerHighlights } from "../atlasNewsroom.js";
+import { parseJson } from "../core/utils.js";
+import { applyEffectiveMediaPolicy, projectMedia } from "./media.js";
 import { categoryCodes } from "./readerCategories.js";
 import { readerGeo, regionCodes, titleRegions } from "./readerGeo.js";
 import { readerEventGate, unpack } from "./readerIndex.js";
@@ -61,6 +65,30 @@ export function writeWatch(db,{method,id,body}) {
   return {item:findWatch(db,id)};
 }
 
+// Hydrate only the visible winners, including off-page highlights. An event's
+// evidence and related reports never supply the image for another document.
+function attachMedia(db, items) {
+  if (!items.length) return;
+  const ids = [...new Set(items.map(item => item.documentId))];
+  const rows = db.prepare(`
+    SELECT dm.*, s.media_policy_json FROM json_each(?) wanted
+    CROSS JOIN document_media dm ON dm.document_id=wanted.value
+    CROSS JOIN documents d ON d.id=dm.document_id AND d.source_id=dm.source_id
+    CROSS JOIN sources s ON s.id=dm.source_id
+    WHERE dm.is_representative=1 AND dm.display_policy='remote_embed' AND s.enabled=1
+  `).all(JSON.stringify(ids));
+  const images = new Map();
+  for (const row of rows) {
+    const effective = applyEffectiveMediaPolicy(row, parseJson(row.media_policy_json, {}));
+    const image = projectMedia(effective);
+    if (image?.id && image.display_policy === "remote_embed" && image.attribution?.trim()) images.set(row.document_id, image);
+  }
+  for (const item of items) {
+    const image = images.get(item.documentId);
+    if (image && image.source_id === item.sourceId) item.representative_media = image;
+  }
+}
+
 export function timelineCapabilities(context,now) {
   const db = context.store.db, usage = context.config?.contentUsageContext || "unreviewed";
   return {
@@ -86,6 +114,7 @@ export function timelineCapabilities(context,now) {
     },
     timeline(input) {
       const result = page(db,usage,now(),input);
+      if (result.items) attachMedia(db, [...result.items, ...(result.highlights ?? [])]);
       if (!result.items || !Object.hasOwn(result,"focus")) return result;
       // R4 page evidence only. Neither a ready projection nor pagination
       // establishes the completeness of the upstream category.
@@ -101,6 +130,7 @@ export function timelineCapabilities(context,now) {
       if (db.prepare("SELECT 1 FROM topic_changes WHERE version=? AND document_id=? AND prior IS NULL").get(index.activeVersion,documentId))
         throw new CapabilityError(409,"snapshot_changed","Revision pending. Refresh the timeline");
       const item = entry(db,index.activeVersion,usage,documentId,now());
+      attachMedia(db, [item]);
       const revisions = [];
       const eventChanges = item.eventId ? db.prepare(`SELECT sequence,story_version AS version,
         change_type AS changeType, verification_status AS verification, created_at AS recordedAt,
@@ -517,7 +547,7 @@ function readerPage(db,usage,now,input) {
   }
   const rules=unionFilters(watches);
   if ((watchId && !rules.length) || saved?.length===0) {
-    return {items:[],total:0,remaining:0,nextCursor:null,snapshot:at,index,focus:null};
+    return {items:[],total:0,remaining:0,nextCursor:null,snapshot:at,index,focus:null,highlights:[]};
   }
   if(watchId) where.push("("+rules.map(expression).join(" OR ")+")");
   const search=hasText(f) || rules.some(hasText);
@@ -543,7 +573,7 @@ function readerPage(db,usage,now,input) {
     fingerprint=hash;
     total=check.n;
   }
-  if (!total) return {items:[],total,remaining:0,nextCursor:null,snapshot:at,index,focus:null};
+  if (!total) return {items:[],total,remaining:0,nextCursor:null,snapshot:at,index,focus:null,highlights:[]};
   // Event representatives are chosen after all predicates, before the seek.
   const winner=`(r.event_id IS NULL OR NOT EXISTS (SELECT 1 FROM reader_rows p INDEXED BY reader_event
     WHERE p.event_id IS NOT NULL AND p.event_id=r.event_id AND (p.sort_at,p.document_id)>(r.sort_at,r.document_id)
@@ -557,13 +587,20 @@ function readerPage(db,usage,now,input) {
   const remaining=total-read,end=rows.at(-1);
   if(remaining<0 || (remaining && rows.length<size)) changed();
   const nextCursor=remaining?Buffer.from(JSON.stringify({scope,stamp,epoch,fingerprint,boundary,at,total,read,sort:end.sort_at,id:end.document_id})).toString("base64url"):null;
-  let focus=null;
+  const highlights=[];
   if (!last&&!watchId&&!saved&&!excluded&&!Object.keys(f).some(k=>k!=="includeRelated")) {
-    const top=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.focus FROM eligible r
-      WHERE r.sort_at>=? AND r.focus>0 AND ${winner} ORDER BY r.focus DESC,${ordered} LIMIT 1`)
-      .get(...args,new Date(Date.parse(at)-72*3600000).toISOString(),...args);
-    if (top) focus={...(items.find(i=>i.documentId===top.document_id)??hydrate(top)),
-      reason:[null,"近期發布的最新消息","近期涵蓋多個主題的報導","近期科技發布或技術進展","近期 AI 版本發布或技術進展","近期 AI 產品或工具功能更新","近期 AI 版本或官方功能更新"][top.focus]};
+    const start=new Date(taipeiDay(at)+"T00:00:00+08:00").toISOString();
+    const candidates=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.source_id,r.sort_at,
+      r.focus,a.title,a.language,a.url representative_url,a.published_at,d.publisher_key,
+      e.event_severity,e.verification_status,e.event_type
+      FROM eligible r CROSS JOIN topic_projection a ON a.version=r.version AND a.document_id=r.document_id
+      CROSS JOIN documents d ON d.id=r.document_id
+      LEFT JOIN events e ON e.id=r.event_id
+      WHERE r.sort_at>=? AND r.focus>0 AND ${winner} ORDER BY ${ordered}`)
+      .all(...args,start,...args);
+    for (const {row,reason} of readerHighlights(candidates,at)) {
+      highlights.push({...(items.find(i=>i.documentId===row.document_id)??hydrate(row)),reason});
+    }
   }
-  return {items,total,remaining,nextCursor,snapshot:at,index,focus};
+  return {items,total,remaining,nextCursor,snapshot:at,index,focus:highlights[0]??null,highlights};
 }

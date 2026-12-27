@@ -1,3 +1,4 @@
+import { createMediaRecovery } from "./sources/news/mediaRecovery.js";
 import { issuerHistory } from "./sources/finance/issuerHistory.js";
 import { claimIssuerHistory,finishIssuerHistory,buildCatchupWindow, completionState, saveRecovery } from "./atlasRecovery.js";
 import { trackingSlice } from "./entities/tracking.js";
@@ -238,6 +239,7 @@ export function createCollector({ store, registry, http, config, logger = consol
   }
 
   return {
+    mediaRecovery: () => createMediaRecovery(store,registry,http,config.collector),
     runSource,
     runCycle,
     status() {
@@ -504,6 +506,30 @@ export function startCollectorScheduler({
     timer.unref();
   }
 
+  // Same owner and shutdown fence as source scheduling. Archive slices are
+  // synchronous and bounded. At most one independent metadata request runs.
+  let media, mediaTimer, inFlight;
+  function mediaStep() {
+    mediaTimer=null;
+    if (stopped || !store.db || !collector.mediaRecovery || archiveWait) return;
+    try {
+      media ||= collector.mediaRecovery();
+      const now=nowIso();
+      if (media.scan(now)) {
+        mediaTimer=setTimeout(mediaStep,activeRuns.size ? 120 : 35);
+        mediaTimer.unref();
+      }
+      if (!inFlight && activeRuns.size<config.collector.concurrency) {
+        inFlight=media.refresh(now).then(worked=>{
+          if (worked && !stopped && !mediaTimer) arm(0);
+        }).catch(()=>logger.warn?.("[atlas] article metadata deferred"))
+          .finally(()=>{inFlight=null;});
+      }
+    } catch {
+      logger.warn?.("[atlas] media recovery deferred");
+    }
+  }
+
   let researchTimer;
   function researchStep() {
     researchTimer = null;
@@ -530,6 +556,7 @@ export function startCollectorScheduler({
     store.recoverExpiredSchedules(tickAt, owner, [...activeRuns.keys()]);
     wakeMacroSchedules(store, registry, tickAt);
     if (!researchTimer) researchStep();
+    if (!mediaTimer && collector.mediaRecovery) { mediaTimer=setTimeout(mediaStep,100); mediaTimer.unref(); }
     const due = store.listDueSchedules(tickAt, registry.enabled.length)
       .filter(schedule => !activeRuns.has(schedule.source_id));
     // Honor explicit single-source requests within each class. Automatic
@@ -540,7 +567,7 @@ export function startCollectorScheduler({
       || Number(requested.has(b.source_id))-Number(requested.has(a.source_id)));
     if (due.length > 0) lastDueTickAt = tickAt;
     for (const schedule of due) {
-      if (activeRuns.size >= config.collector.concurrency) break;
+      if (activeRuns.size + Number(!!inFlight) >= config.collector.concurrency) break;
       const id = schedule.source_id;
       requested.delete(id);
       const run = runScheduledSource(schedule, nowIso()).then(result => {
@@ -550,7 +577,7 @@ export function startCollectorScheduler({
         .finally(() => activeRuns.delete(id));
       activeRuns.set(id, run);
     }
-    if(store.db && activeRuns.size < config.collector.concurrency &&
+    if(store.db && activeRuns.size + Number(!!inFlight) < config.collector.concurrency &&
         ![...activeRuns.keys()].some(id=>id.endsWith("-material-info"))) {
       const job=claimIssuerHistory(store,tickAt,activeRuns);
       if(job) {
@@ -666,6 +693,8 @@ export function startCollectorScheduler({
       stopped = true;
       if (timer) clearTimeout(timer);
       clearTimeout(researchTimer);
+      clearTimeout(mediaTimer);
+      if (inFlight) await inFlight;
       await Promise.allSettled(activeRuns.values());
       store.releaseScheduleLeases(owner, nowIso());
     }

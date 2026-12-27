@@ -1,5 +1,6 @@
 import { createSourceResult } from "../../atlasContracts.js";
 import { parseFeedItems, readTag } from "../../atlasParsers.js";
+import { archivedFeedMedia, feedMedia } from "../news/feedMedia.js";
 import { contentHash, toIsoTimestamp } from "../../core/utils.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
 
@@ -39,6 +40,7 @@ export async function readHeadlineFeed(def, { source, http, now }) {
       label && label.length <= 100 && !/[@<>]|https?:/i.test(label)))].sort() : [];
     rows.push(createIntelDocument(source, {
       tags,
+      media: feedMedia(source, item),
       externalId: link.href, canonicalUrl: link.href, title: item.title,
       // A headline can change without a new pubDate. Keep the observation clock distinct.
       publishedAt, observedAt: finishedAt, fetchedAt: finishedAt,
@@ -63,6 +65,7 @@ export async function readHeadlineFeed(def, { source, http, now }) {
   const archive = {
     representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(xml),
     items: documents.map(d => ({ title: d.title, link: d.canonical_url, publishedAt: d.published_at,
+      ...archivedFeedMedia(d),
       source_timestamp: d.raw_metadata.source_timestamp, ...(def.withCategories && { categories: d.raw_metadata.tags }), ...(d.author && { author: d.author }) }))
   };
   return createSourceResult({

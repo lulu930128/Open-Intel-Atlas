@@ -35,7 +35,7 @@ export async function startCollectionWorker() {
     });
   }
   return {
-    collector: {writeWatch: data => request("writeWatch",data), status: () => ({...snapshot.collector,observed_at:snapshot.as_of}), runSource: id => request("runSource",id), runCycle: () => request("runCycle")},
+    collector: {reportMediaFailure: data => request("reportMediaFailure",data), writeWatch: data => request("writeWatch",data), status: () => ({...snapshot.collector,observed_at:snapshot.as_of}), runSource: id => request("runSource",id), runCycle: () => request("runCycle")},
     scheduler: {enabled: snapshot.scheduler.enabled, status: () => ({...snapshot.scheduler,observed_at:snapshot.as_of}),
       requestRun: ids => request("requestRun",ids),
       async stop() { stopping = true; const exit = once(worker,"exit"); await request("stop"); await exit; }}
@@ -122,6 +122,7 @@ if (!isMainThread && workerData?.role === "atlas-collection") {
         await http.close();
         store.close();
       } else if (stopping) throw new Error("Atlas collection owner is stopping");
+      else if (method === "reportMediaFailure") result = store.reportMediaFailure(args);
       else if (method === "writeWatch") result = writeWatch(store.db,args);
       else if (method === "requestRun") result = scheduler.requestRun(args);
       else {

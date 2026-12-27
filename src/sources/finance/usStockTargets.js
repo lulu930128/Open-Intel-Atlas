@@ -28,6 +28,10 @@ export function stockSources(config) {
     ...common, id: US_NEWS, name: "Yahoo Finance US company news", attribution: "Yahoo Finance",
     providerType: "targeted_rss", sourceClass: "news_aggregator", authorityClass: "aggregator", documentType: "news",
     homepage: "https://finance.yahoo.com/", docsUrl: "https://feeds.finance.yahoo.com/",
+    mediaPolicy: {
+      default_display_policy: "blocked", rights_class: "restricted",
+      reason: "US company RSS is headline and original link only. Taiwan RSS terms do not cover partner images."
+    },
     allowedContentUsageContexts: ["personal_noncommercial"], catchupMode: "latest_only",
     coverage: { capabilities: ["company.news"], markets: ["NASDAQ", "NYSE"], guarantee: "best_effort" },
     policyNote: "Personal use only. Headline and original link only. Feed membership alone does not identify the issuer.",

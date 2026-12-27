@@ -268,14 +268,14 @@ export function personalNewsroom(store, macroCalendar, now, summaries) {
   };
 }
 
-// R4 ranks all dated reader candidates within the snapshot window. This
+// Base signals for dated reader candidates. This
 // score never changes an Event, topic, usage right, or the order of the feed.
 export function readerFocusScore(doc, categories) {
   const title=doc.title.normalize("NFKC");
   if (doc.unchanged || doc.withdrawn || doc.providerStatus==="withdrawn" ||
       doc.claims?.some(c=>["quota_reset","limit_change","promotion"].includes(c.type) || c.status==="withdrawn") ||
       (!doc.publishedAt && !doc.day) ||
-      /額度|配額|重置|用量|訂閱|quota|rate limits?|reset|usage limits?|weekly refresh|pricing|maintenance|outage|incident|deprecat|撤回|withdrawn/i.test(title)) return 0;
+      /額度|配額|重置|用量|訂閱|quota|rate limits?|reset|usage limits?|weekly refresh|pricing|maintenance|deprecat|撤回|withdrawn/i.test(title)) return 0;
   const ordinary=categories.length>1 && !categories.includes("ai") ? 2 : 1;
   if (!categories.includes("technology") && !categories.includes("ai")) return ordinary;
   if (/反對開源|洽談|傳聞|據傳|傳升級|開源模型跑分|疑似|rumou?r|費率|調漲|戰略|報告|禁令|限制|封殺|遭濫用|政策|股價|投資|攻擊|駭侵|淪陷|漏洞|breach|attack|vulnerabilit/i.test(title)) return ordinary;
@@ -289,4 +289,53 @@ export function readerFocusScore(doc, categories) {
     if (feature || /(?:效能提升|推論成本降低|推論成本減半|inference speed).{0,8}(?:\d|倍|半)/i.test(title)) return 4;
   }
   return feature && shipped ? 3 : ordinary;
+}
+
+// Reader-only ranking. No source count is inferred from republication.
+// Keep the chronological feed untouched and score only the local day's rows.
+function readerPriority(row,at) {
+  const {title,focus,event_severity:severity,verification_status:status}=row;
+  const safety=!/優惠|套裝|搶購|出軌戀情|婚外情|促銷|on sale/i.test(title) &&
+    /撤離|疏散|封閉|停駛|停航|暫停航班|復駛|恢復.{0,6}通車|出軌|墜機|緊急狀態|海嘯警報|(?:低溫|大雨|豪雨|強風|高溫)特報|橙色燈號|紅色燈號|暴雨成災|土石流災情|停電|斷水|撤僑|警戒區|停班停課|evacuat|derail|state of emergency|power outage|tsunami warning|運転見合わせ|避難指示/i.test(title);
+  const publicPolicy=/(外交部|國防部|政府|國會|法院|央行|聯準會|聯合國|議會|最高院|衛生部|白宮|歐盟|central bank|parliament|supreme court|government|congress|cabinet|united nations|federal reserve)/i.test(title)
+    && /宣布|通過|裁定|決議|判決|禁令|制裁|關稅|實施|生效|安全|升息|降息|公布|警告|批准|approves?|passes|rules|sanctions?|cuts?|bans?|tariffs?|announces?/i.test(title);
+  const world=/停火|空襲|軍演(?!訓)|飛彈襲擊|大選結果|政變|戒嚴|ceasefire|airstrikes?|missile attack|general election|military coup|空爆|停戦/i.test(title);
+  const urgent=["high","critical"].includes(severity);
+  const reason=row.progress?"同一事件有多項進展":safety?"交通與民生安全":publicPolicy?"公共政策與官方動態":world?"國際局勢進展":
+    urgent?"重大事件更新":focus>=3?"科技發布與功能更新":status==="official_confirmed"?"官方確認":"今日報導";
+  const impact=urgent?6:safety||world?5:publicPolicy?4:focus>=3?3:focus===2?1:0;
+  const evidence=status==="official_confirmed"?1.25:row.event_id?0.5:0;
+  const speculative=/投資指標|市場預期|押注|市場估|傳聞|投顧|預測|rumou?r|speculation/i.test(title);
+  const language=/^zh[-_](tw|hant|hk)/i.test(row.language)&&/\p{Script=Han}/u.test(title)?"zh-Hant":row.language;
+  // Date-only publications have no precise age.
+  const hours=row.published_at?(Date.parse(at)-Date.parse(row.published_at))/3600000:12;
+  return {row,reason,language,publisher:reportPublisher(row),
+    score:impact+evidence+(row.progress?2:0)-(speculative?3:0)+(language==="zh-Hant"?1.5:0)-hours/8};
+}
+
+export function readerHighlights(rows,at) {
+  // Cross-language and cross-publisher comparisons stay with the newsroom.
+  const pool=groupReports(rows).map(group=>group.map(row=>readerPriority(row,at))
+    .sort((a,b)=>b.score-a.score)[0]);
+  const result=[], publishers=new Map(), languages=new Map(), subjects=new Map(), alerts=new Map();
+  const alert=row=>row.event_type?.startsWith("hazards.") ? [row.source_id,row.event_type].join(":") : null;
+  const count=(map,k)=>map.get(k)??0;
+  const repeat=(map,k)=>Math.log2(1+count(map,k));
+  while (pool.length) {
+    let winner=-1, best=-Infinity;
+    pool.forEach(({score,publisher,language,reason,row},i)=>{
+      const value=score-1.5*repeat(publishers,publisher)-0.5*repeat(languages,language)-repeat(subjects,reason)
+        -3*repeat(alerts,alert(row));
+      if (value>best) {winner=i;best=value;}
+    });
+    if (result.length && best<2) break;
+    const [pick]=pool.splice(winner,1);
+    result.push(pick);
+    const series=alert(pick.row);
+    if (series) alerts.set(series,count(alerts,series)+1);
+    for (const [map,k] of [[publishers,pick.publisher],[languages,pick.language],[subjects,pick.reason]]) {
+      map.set(k,count(map,k)+1);
+    }
+  }
+  return result;
 }

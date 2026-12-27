@@ -289,7 +289,13 @@ profile 只控制欄位與大小，不改變 evidence、verification 或權限�
 
 `presentation` 是 backend capability 的 selection preference，不是新的 event truth。Selector 在 DB `LIMIT` 前先以共享 policy 排除過期、cancelled／superseded 與 retracted／disputed／unverified 候選，再由 capability layer 重做完整 quality gate 與 durable RegionalRelevance 排序；區域證據不足時回傳較少項目與 `coverage_gaps`，不得由 UI 或 MCP 以 global filler 補滿。REST 與 MCP 的 `country=TW|JP` 都是 event location filter，與 presentation 分離；來源所屬國不得填入缺失的 event country。
 
-`representative_media` 是 nullable additive field，可出現在 Document、Story 與 compact Event projection；它包含實際 media-owning `document_id`／`source_id`、attribution、rights class、effective display policy 與 current policy version。Consumer 只有在 `display_policy=remote_embed` 時才可顯示遠端圖片，且 media 不取代 `representative_url` 或 evidence IDs。Backend 會以 persisted media policy 與 current source policy 共同 fail closed，再依 display-aware evidence priority 選圖；Source status 的 `media_policy` 另公開 `display_authorization`、`terms_url`、`reviewed_at` 與 allowed hosts，供稽核 policy 依據。這些欄位是 additive，consumer contract 為 `1.2`。
+`reader=true` 的綜合首頁保留 `focus`，並可回傳 `highlights?: Array<ReaderItem & {reason: string}>`。要聞依推薦順序排列，首項即 `focus`，沒有要聞時為空陣列及 `null`。舊回應缺少 `highlights` 時可沿用 `focus`。篩選、個人清單和續頁不另推要聞。要聞不改變 `items` 的時間倒序、總數、剩餘數或游標。
+
+Timeline 的 `items[]`、`focus`、`highlights[]` 和 `timelineDetail.item` 可含 `representative_media` 或省略。REST 與 MCP 共用文件投影，每頁一次批次讀取，只有本篇來源匹配且持久和現行政策都允許的 `remote_embed` 才帶圖。消費端直接使用原 `url`，保留 `attribution`、原文連結、可用的 `width` / `height` 和來源訊頭，不得代理、保存圖檔或用相關稿補圖。其餘欄位含 `id`、`url_hash`（傳輸網址 UTF-8 的 SHA-256 小寫十六進位）、`document_id`、`source_id`、`rights_class`。
+
+限本機伺服器 `POST /api/v1/media/failure`，使用 `X-Atlas-Personal: 1`、無 Origin、JSON `{documentId,mediaId,urlHash}`。三值直接取同一圖的 `document_id`、`id`、`url_hash`，不送網址。網頁僅在上線且重試仍失敗時通報一次，收起該圖。回覆 `{accepted:boolean}`，已處理、過期或身分不符為 false。處理不觸發網路請求。原排程依來源間隔退避、試顯或更新 metadata。第三次同 URL 失敗停止試顯，新 URL 可獨立採用。
+
+`representative_media` 是 nullable additive field，可出現在 Document、Story 與 compact Event projection；它包含實際 media-owning `document_id`／`source_id`、attribution、rights class、effective display policy 與 current policy version。REST 與 MCP 的一般及 profile 搜尋、清單、詳情、證據包和公司快照均使用相同的展示政策。未通過的代表圖回傳 null 或省略，詳情的 media 陣列也排除不可展示網址。內部採集與稽核仍可區分候選和拒絕原因。Consumer 只有在 `display_policy=remote_embed` 時才可顯示遠端圖片，且 media 不取代 `representative_url` 或 evidence IDs。Backend 會以 persisted media policy 與 current source policy 共同 fail closed，再依 display-aware evidence priority 選圖；Source status 的 `media_policy` 另公開 `display_authorization`、`terms_url`、`reviewed_at` 與 allowed hosts，供稽核 policy 依據。這些欄位是 additive，consumer contract 為 `1.2`。
 
 變更游標由後端管理。續接必須維持相同領域、變更類型、證券身分及順序。切換查詢範圍時請重新開始。
 

@@ -32,12 +32,40 @@ export function createHttpClient(config) {
   };
 }
 
+// A metadata lookup must not buffer the article or forward its body to raw storage.
+async function readArticleHead(response, limit) {
+  const contentType = response.headers.get("content-type") || "";
+  if (response.status !== 200 || !/^text\/html(?:\s*;|$)/i.test(contentType) || !response.body) {
+    response.body?.cancel().catch(() => {});
+    throw new SourceHttpError("Expected an HTML article head", {status:response.status});
+  }
+  const reader = response.body.getReader();
+  const buffer = Buffer.alloc(Math.min(65536, limit));
+  let used = 0;
+  try {
+    while (used < buffer.length) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const start = Math.max(0, used - 16);
+      const take = Math.min(value.length, buffer.length - used);
+      buffer.set(value.subarray(0, take), used);
+      used += take;
+      const end = buffer.toString("latin1", start, used).search(/<\/head\b|<body\b/i);
+      if (end >= 0) { used = start + end; break; }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return {status:200, contentType, data:buffer.toString("utf8",0,used), rawPayload:""};
+}
+
 async function request(url, options, config) {
   const requestUrl = String(url);
   const parsed = URL.parse(requestUrl);
   const safeUrl = ["http:","https:"].includes(parsed?.protocol) ? parsed.origin + "/" : "source";
   const timeoutMs = options.timeoutMs || config.timeoutMs;
-  const retries = Number.isFinite(options.retries) ? options.retries : 1;
+  const articleHead = options.articleHead === true;
+  const retries = articleHead ? 0 : Number.isFinite(options.retries) ? options.retries : 1;
   let lastError;
   const query = options.mopsQuery;
   if (query && !["https://mops.twse.com.tw/mops/api/t05st01","https://mops.twse.com.tw/mops/api/t05st01_detail"].includes(requestUrl))
@@ -51,7 +79,7 @@ async function request(url, options, config) {
       const response = await fetch(requestUrl, {
         method: query ? "POST" : "GET",
         ...(query ? {body:JSON.stringify(query)} : {}),
-        redirect: query || options.userAgent || options.redirect === "error" ? "error" : "follow",
+        redirect: articleHead ? "manual" : query || options.userAgent || options.redirect === "error" ? "error" : "follow",
         headers: {
           ...(query ? {"Content-Type":"application/json"} : {}),
           Accept: options.accept || (options.parse === "json" ? "application/json" : "text/plain, application/xml, application/atom+xml, application/rss+xml, */*"),
@@ -61,7 +89,7 @@ async function request(url, options, config) {
         signal: controller.signal
       });
 
-      if (response.status === 304) {
+      if (response.status === 304 && !articleHead) {
         return {
           url: redactUrl(requestUrl),
           status: 304,
@@ -80,6 +108,7 @@ async function request(url, options, config) {
         const header = response.headers.get("retry-after");
         const next = header && (/^\d+$/.test(header) ? Date.now()+Number(header)*1000 : Date.parse(header));
         const retryAfterAt = next && Number.isFinite(new Date(next).getTime()) ? new Date(next).toISOString() : null;
+        if (articleHead) response.body?.cancel().catch(()=>{});
         throw new SourceHttpError(`HTTP ${response.status} from ${safeUrl}`, {
           status: response.status,
           url: safeUrl,
@@ -87,6 +116,7 @@ async function request(url, options, config) {
         });
       }
 
+      if (articleHead) return await readArticleHead(response, config.maxResponseBytes);
       const contentLength = Number(response.headers.get("content-length"));
       if (Number.isFinite(contentLength) && contentLength > config.maxResponseBytes) {
         throw new SourceHttpError(`Response from ${safeUrl} exceeds ${config.maxResponseBytes} bytes`, {
@@ -200,6 +230,7 @@ export function createWorkerHttpClient({timeoutMs, userAgent, maxResponseBytes, 
         // Only options consumed by request() cross the thread boundary.
         const {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,headers} = options;
         const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,redirect:options.redirect,mopsQuery:options.mopsQuery,
+          articleHead:options.articleHead === true,
           headers:headers && Object.fromEntries(Object.entries(headers).map(([k,v])=>[k,String(v)]))};
         pending.set(id,{method,resolve,reject});
         worker.postMessage({id,method,url:String(url),options:requestOptions});

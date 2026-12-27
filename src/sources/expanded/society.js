@@ -1,4 +1,5 @@
 import { readHeadlineFeed } from "./headlineFeed.js";
+import { publisherMediaPolicy } from "../news/feedMedia.js";
 
 // One publisher key across editions, including the existing ltn-latest feed.
 const yonhap = {
@@ -37,6 +38,7 @@ const feeds = [
 
 export const societySources = feeds.map(def => ({
   id: def.id, name: def.name, providerType: "rss", newsSection: def.section,
+  mediaPolicy: publisherMediaPolicy(def.id),
   sourceClass: def.official ? "official_feed" : "publisher",
   authorityClass: def.official ? "official" : "professional_media",
   documentType: def.official ? "official_statement" : "news",

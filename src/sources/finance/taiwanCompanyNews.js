@@ -1,6 +1,7 @@
 import { createSourceResult } from "../../atlasContracts.js";
 import { relevanceMetadata } from "../../entities/companyNewsRelevance.js";
 import { parseFeedItems } from "../../atlasParsers.js";
+import { feedMedia, publisherMediaPolicy } from "../news/feedMedia.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
 
 const INITIAL_TARGETS = [
@@ -23,6 +24,7 @@ export const taiwanCompanyNewsSources = [{
   countries: ["TW"],
   homepage: "https://tw.stock.yahoo.com/",
   docsUrl: "https://tw.stock.yahoo.com/rss-help",
+  mediaPolicy: publisherMediaPolicy("yahoo-tw-stock-news"),
   attribution: "Yahoo股市",
   policyNote: "Ticker-scoped discovery feed. Personal, non-commercial use only. Store feed metadata and links, not article full text. Yahoo is the discovery provider; publisher remains unknown when the feed does not identify it.",
   cadenceMs: 5 * 60 * 1000,
@@ -85,6 +87,7 @@ export async function fetchYahooTwStockNewsTarget({ source, target, http, config
     if (!item.title || !isAllowedYahooArticleUrl(item.link)) return null;
     return createIntelDocument(source, {
     externalId: item.id || item.link,
+    media: feedMedia(source, item),
     canonicalUrl: item.link,
     title: item.title,
     summary: item.description,
