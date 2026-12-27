@@ -18,8 +18,7 @@ function historyRows(db, before, limit) {
     FROM topic_projection p
     WHERE p.version=? AND p.sort_at<=? AND p.usage_context IS NULL
       AND NOT EXISTS (SELECT 1 FROM topic_changes c WHERE c.document_id=p.document_id)
-    ORDER BY p.sort_at DESC,p.document_id DESC LIMIT ?`).all(TOPIC_VERSION,before,limit)
-    .sort((a,b)=>a.seq-b.seq);
+    ORDER BY p.sort_at DESC,p.document_id DESC LIMIT ?`).all(TOPIC_VERSION,before,limit);
 }
 
 function pendingRows(db,limit) {
@@ -34,16 +33,24 @@ function stored(row) {
 
 // Pin only the read. Neither the local reference calculation nor IPC holds
 // an Atlas SQLite snapshot, writer transaction, scheduler or service lock.
-export function readSnapshot(db,{before,pending=false,limit=32}) {
-  required(Number.isInteger(limit) && limit>=1 && limit<=2000,"INVALID_COUNT");
+export function readSnapshot(db,{before,pending=false,limit}) {
+  const requested=limit===undefined ? 32 : limit;
+  required(Number.isSafeInteger(requested) && requested>=1 && Number.isSafeInteger(requested+1),"INVALID_COUNT");
   required(pending ? !before : typeof before==="string" && Number.isFinite(Date.parse(before))
     && new Date(before).toISOString()===before,"INVALID_CUTOFF");
   db.exec("BEGIN");
   try {
     const state=projectionStatus(db);
     required(state.version===TOPIC_VERSION && (pending || state.activeVersion===TOPIC_VERSION),"RULE_VERSION_CHANGED");
-    const rows=pending ? pendingRows(db,limit) : historyRows(db,before,limit);
+    const rows=pending ? pendingRows(db,requested+1) : historyRows(db,before,requested+1);
+    if(limit!==undefined && rows.length<requested) {
+      throw Object.assign(Error("INSUFFICIENT_ELIGIBLE_DOCUMENTS"),{requested,available:rows.length});
+    }
     required(rows.length>0,"NO_ELIGIBLE_DOCUMENTS");
+    // Drop the lookahead in selection order, before sorting by revision.
+    const has_more=rows.length>requested;
+    if(has_more) rows.pop();
+    if(!pending) rows.sort((a,b)=>a.seq-b.seq);
     const byId=projectionInputReader(db);
     const records=rows.map(row=>{
       const doc=row.prior!=null ? JSON.parse(row.prior) : byId(row.document_id);
@@ -55,7 +62,7 @@ export function readSnapshot(db,{before,pending=false,limit=32}) {
     });
     const schema=db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get().version;
     return {schema,version:state.version,mode:pending?"pending":"history",before:before??null,
-      cursor:state.cursor,watermark:state.watermark,records};
+      cursor:state.cursor,watermark:state.watermark,requested,has_more,records};
   } finally { db.exec("ROLLBACK"); }
 }
 

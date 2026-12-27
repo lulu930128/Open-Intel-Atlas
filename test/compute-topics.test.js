@@ -68,10 +68,41 @@ test("ineligible or changed revisions fail safely and release the read transacti
   rebuildBatch(db);
   assert.deepEqual(readSnapshot(db,{before}).records.map(r=>r.document_id),["b"]);
   assert.throws(()=>readSnapshot(db,{before:"bad date"}),/INVALID_CUTOFF/);
-  assert.throws(()=>readSnapshot(db,{before,limit:2001}),/INVALID_COUNT/);
+  assert.throws(()=>readSnapshot(db,{before,limit:0}),/INVALID_COUNT/);
+  assert.throws(()=>readSnapshot(db,{before,limit:2001}),
+    {message:"INSUFFICIENT_ELIGIBLE_DOCUMENTS",requested:2001,available:1});
   db.exec("UPDATE topic_projection SET content_hash='drift'");
   assert.throws(()=>readSnapshot(db,{before}),/STALE_PROJECTION/);
   assert.equal(db.isTransaction,false);
+});
+
+test("lookahead precedes revision ordering and only shards are limited to 2000 records", t=>{
+  const db=fixture(t);
+  db.exec(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1999)
+      INSERT INTO documents(id,title) SELECT printf('c-%05d',i),'unknown' FROM n`);
+  assert.equal(readSnapshot(db,{pending:true,limit:2001}).has_more,true);
+  assert.equal(rebuildBatch(db,2000).remaining,2);
+  assert.equal(rebuildBatch(db).remaining,0);
+  const preview=readSnapshot(db,{before});
+  assert.equal(preview.records.length,32);
+  assert.equal(preview.has_more,true);
+  const window=readSnapshot(db,{before,limit:2000});
+  // "a" sorts last by ID even though its revision (3) precedes c-*.
+  assert.equal(window.has_more,true);
+  assert.equal(window.records[0].document_id,"b");
+  assert.equal(window.records.at(-1).document_id,"c-01999");
+  assert.ok(!window.records.some(r=>r.document_id==="a"));
+  const full=readSnapshot(db,{before,limit:2001});
+  assert.equal(full.requested,2001);
+  assert.equal(full.has_more,false);
+  const plan=planTopics(full,{batchSize:2000});
+  assert.deepEqual(plan.items.map(i=>i.input.records.length),[2000,1]);
+  assert.deepEqual(plan.items.flatMap(i=>classifyBatch(i.input).records),reference(full,{useStored:true}));
+  assert.throws(()=>planTopics(full,{batchSize:2001}),/INVALID_BATCH_SIZE/);
+  const child=spawnSync(process.execPath,["scripts/compute-topics.mjs","--hub","--before",before,
+    "--expect-key","do-not-submit"],{encoding:"utf8"});
+  assert.equal(child.status,1);
+  assert.equal(JSON.parse(child.stderr).error,"EXPLICIT_COUNT_REQUIRED");
 });
 
 test("standalone UTF-8 bundle is repeatable and rejects version drift and unexpected fields", t=>{

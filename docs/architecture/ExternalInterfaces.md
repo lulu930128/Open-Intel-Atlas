@@ -13,7 +13,8 @@ if ($LASTEXITCODE -ne 0 -or !$plan.key) { throw '快照核對失敗' }
 node --env-file-if-exists=.env scripts/compute-topics.mjs @options --hub --expect-key $plan.key
 ```
 
-- 省略 `--hub` 只在 OLA 唯讀驗算。`--hub` 用 Python 3.12 經 `C:/project/Compute Hub/integrations/shards_v1.py` 提交 `ola.topics.v1`。目標支援 auto、local、f17。每次快照和每片各限 1 至 2000 筆，沿用 `rebuildBatch` 的批量上限，以輸出的實際筆數為準。
+- 省略 `--hub` 只在 OLA 唯讀驗算，未指定筆數時預覽至多 32 筆。`--hub` 用 Python 3.12 經 `C:/project/Compute Hub/integrations/shards_v1.py` 提交 `ola.topics.v1`。目標支援 auto、local、f17。
+- 提交必填 `--limit N`，明訂單次快照需要的總筆數。查詢多讀一筆，回報 `requested`、`records`、`has_more`。不足 N 筆會以 `INSUFFICIENT_ELIGIBLE_DOCUMENTS` 及可用筆數拒絕，超過 N 筆只驗選定範圍。`--batch-size` 控制每片 1 至 2000 筆，沿用 `rebuildBatch` 上限，末片照收。總數可超過 2000，整筆快照與回傳 JSON 需可放入本機記憶體。逾時或回應不完整時保留原鍵查回。
 - `--before` 接受含毫秒的 UTC ISO 時間，以 `sort_at` 截止，只取當前版本、無待改版、無明示 usage_context 的最新已投影文件，核對內容與修訂摘要，再按 revision 遞增切片。這不是還原當時完整資料庫。Hub 歷史結果逐欄核對原投影，避免重跑本機分類。將 `--before` 和時間改成 `--pending` 可按實際待處理序號核對，優先讀取各版本 prior，缺現成投影時以正式分類器作本批參照。遇限制資料、無資料或對帳失敗均非零退出。
 - 使用 `openAtlasStore` 唯讀交易，離開交易並關閉資料庫後才發送。僅傳文件識別、序號、prior 標記與規則所需的文字、標記及中繼資料。限獲准在 Hub 兩端處理和留存的資料。Hub 管理輸入、輸出和收據。OLA 只顯示摘要、數量及收據識別，不採集、不改投影、不推游標。輸出須逐片、逐筆按序符合主題、物件、聲明、未分類原因，並重新讀取來源核對，異動時不可採用。
 - 規則出自 [atlasTopics.js](../../src/atlasTopics.js) 與 [classifyProjectionInput](../../src/documents/projection.js)。`node scripts/compute-topics.mjs --bundle` 以 UTF-8、LF 輸出單檔模組。兩端限載入已審核、SHA-256 相符的部署版本。來源、規則、分片或目標改變會換鍵。提交前保留原鍵，未確認先以 `GET /api/jobs/by-key?key=原鍵` 查回，勿重送。已確認存在時可用原參數和原 `--expect-key` 重新讀回驗算，來源改變時停止。

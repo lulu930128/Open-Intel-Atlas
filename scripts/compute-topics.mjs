@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { constants } from "node:buffer";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { topicBundle } from "./lib/topic-bundle.mjs";
 import { planTopics, readSnapshot, reference, validateReply } from "./lib/topic-snapshot.mjs";
@@ -12,7 +13,7 @@ function hubRequest(plan) {
   const child=spawnSync("py",["-3.12","-I","-X","utf8","-B",
     "C:/project/Compute Hub/integrations/shards_v1.py"],{
     windowsHide:true,env,input:JSON.stringify(plan),encoding:"utf8",timeout:330000,
-    maxBuffer:32*1024*1024
+    maxBuffer:constants.MAX_STRING_LENGTH
   });
   if(child.error || child.status!==0) {
     let code="HUB_UNCONFIRMED";
@@ -29,16 +30,18 @@ function hubRequest(plan) {
 async function audit() {
   const {values}=parseArgs({options:{
     "expect-key":{type:"string"},
-    before:{type:"string"},pending:{type:"boolean"},limit:{type:"string",default:"32"},
+    before:{type:"string"},pending:{type:"boolean"},limit:{type:"string"},
     "batch-size":{type:"string",default:"8"},target:{type:"string",default:"auto"},hub:{type:"boolean"}
   }});
+  if(values.hub && values.limit===undefined) throw Error("EXPLICIT_COUNT_REQUIRED");
+  const limit=values.limit===undefined ? undefined : Number(values.limit);
   const {loadConfig}=await import("../src/config.js");
   const {openAtlasStore}=await import("../src/atlasStore.js");
   const {dbPath}=loadConfig();
   const read=()=>{
     const store=openAtlasStore(dbPath,{readOnly:true});
     try {
-      return readSnapshot(store.db,{before:values.before,pending:values.pending,limit:Number(values.limit)});
+      return readSnapshot(store.db,{before:values.before,pending:values.pending,limit});
     } finally { store.close(); }
   };
   const start=performance.now();
@@ -50,6 +53,7 @@ async function audit() {
   }
   const {mode,schema,version,cursor,watermark,before,records}=snapshot;
   const identity={mode,schema,version,cursor,watermark,before,node:process.version,records:records.length,
+    requested:snapshot.requested,has_more:snapshot.has_more,batch_size:settings.batchSize,
     first_seq:records[0].seq,last_seq:records.at(-1).seq,prior:records.filter(r=>r.prior).length,
     shards:plan.items.length,target:plan.target,key:plan.idempotency_key,source_sha256:plan.source_sha256,
     handler_sha256:plan.handler_sha256,input_bytes:Buffer.byteLength(JSON.stringify(plan.items))};
@@ -78,7 +82,9 @@ if (process.argv.length===3 && process.argv[2]==="--bundle") {
 } else {
   try { console.log(JSON.stringify(await audit())); }
   catch(e) {
-    console.error(JSON.stringify({error:/^[A-Z_0-9]{1,64}$/.test(e.message)?e.message:"TOPIC_AUDIT_FAILED"}));
+    const error=/^[A-Z_0-9]{1,64}$/.test(e.message)?e.message:"TOPIC_AUDIT_FAILED";
+    console.error(JSON.stringify(error==="INSUFFICIENT_ELIGIBLE_DOCUMENTS"
+      ? {error,requested:e.requested,available:e.available} : {error}));
     process.exitCode=1;
   }
 }
