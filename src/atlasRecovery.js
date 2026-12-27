@@ -131,12 +131,16 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
   // The lease owner enforces Retry-After / backoff before planning. Its first
   // permitted DOC call must replay the failed range, not a fresh live slice
   // just because the cooldown lasted longer than the refresh cadence.
-  if (gdelt && state?.pending_from && state.pending_to &&
-      ["rate_limited","failed","legacy_doc_window"].includes(state.reason)) {
+  const pendingDoc = gdelt && state?.pending_from && state.pending_to;
+  const replay = pendingDoc && ["rate_limited","failed"].includes(state.reason);
+  // A pre-upgrade first failure on a split page may already have due=1.
+  if (pendingDoc && (state.reason === "legacy_doc_window" ||
+      (replay && (!state.refresh_due || schedule.consecutive_failures === 1)))) {
     return { mode, missedIntervals, from:state.pending_from, to:state.pending_to,
-      page:state.next_page || 1, gapStatus:"recoverable_partial" };
+      page:state.next_page || 1, gapStatus:"recoverable_partial", docHistory:true };
   }
   const refreshLive = gdelt && state?.gap_status === "recovering"
+    && state.last_refresh_at !== state.last_attempt_at
     && end - Date.parse(state.last_refresh_at) >= cadence;
   if (state?.refresh_due || refreshLive) {
     // A persistently malformed historical page must not starve live collection.
@@ -145,7 +149,8 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
   }
   if (state?.pending_from && state.pending_to) {
     return { mode, missedIntervals, from: state.pending_from, to: state.pending_to,
-      page: state.next_page || 1, gapStatus: "recoverable_partial" };
+      page: state.next_page || 1, gapStatus: "recoverable_partial",
+      ...(gdelt && { docHistory: true }) };
   }
   // A failed pre-upgrade attempt may have requested only the latest day.
   // It cannot supersede the older boundary left by a prior successful poll.
@@ -237,7 +242,12 @@ export function completionState(previous, plan, result, finishedAt) {
       next_page:1, reason:"split_window" };
   }
   if (!complete && !saturated && !hole) {
-    return { ...state, ...base, next_page:plan.page, refresh_due:previous?.pending_to ? 1 : 0,
+    // A first transport failure on an already pending split/empty page also
+    // earns one replay. Only a failed replay hands the next lease to live.
+    // A refresh consumes that turn without changing historical progress.
+    const failedReplay = repeated && ["failed","rate_limited"].includes(previous.reason);
+    const due = plan.docHistory && !valid ? failedReplay : previous?.pending_to;
+    return { ...state, ...base, next_page:plan.page, refresh_due:due ? 1 : 0,
       reason: !valid ? result.status : result.not_modified ? "unverified_304" : "incomplete_window" };
   }
   const behind = Date.parse(finishedAt) - Date.parse(plan.to) > 60000;
@@ -296,8 +306,7 @@ export function windowResult(result, catchup, { next = null, invalid = false, sp
 // A history lease belongs to the same collector as a live poll. A month is
 // requested once per issuer, not once per monitored event or retrying check.
 const exchangeIds=["twse-material-info","tpex-material-info"];
-const civilDay = iso => new Date(Date.parse(iso)+28800000).toISOString().slice(0,10);
-const dayStart = day => new Date(day+"T00:00:00+08:00").toISOString();
+import {issuerPeriods,taipeiDay as civilDay,midnight as dayStart} from "./entities/issuerPeriods.js";
 
 export function initializeIssuerRecovery(db) {
   db.exec(`CREATE INDEX IF NOT EXISTS issuer_day ON documents(source_id,json_extract(raw_metadata_json,'$.company_code'),published_at)
@@ -339,41 +348,113 @@ export function initializeIssuerRecovery(db) {
     END;`);
   if(!db.prepare("PRAGMA table_info(ct_history_clock)").all().some(c=>c.name==="filing_rule"))
     db.exec("ALTER TABLE ct_history_clock ADD COLUMN filing_rule INTEGER NOT NULL DEFAULT 1");
-  if(db.prepare("SELECT filing_rule FROM ct_history_clock").get().filing_rule<3)
+  if(db.prepare("SELECT filing_rule FROM ct_history_clock").get().filing_rule<4)
     db.exec(`UPDATE ct_history_window SET reason='recheck_filing_proof',next_at=start_at
       WHERE reason='unverified_response' AND next_at IS NULL AND lease_until IS NULL;
-      UPDATE ct_history_clock SET filing_rule=3`);
+      UPDATE ct_history_clock SET filing_rule=4,plan_at=NULL`);
+  db.exec(`CREATE INDEX IF NOT EXISTS ct_due_source_item ON ct_due(source_id,item_id) WHERE requested_from IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS recovery_listing ON ct_history_window(source_id,symbol) WHERE next_at IS NULL;
+    CREATE TRIGGER IF NOT EXISTS wake_proof_capability AFTER UPDATE OF enabled,coverage_json,catchup_mode ON sources
+    WHEN NEW.enabled IS NOT OLD.enabled OR NEW.coverage_json IS NOT OLD.coverage_json OR NEW.catchup_mode IS NOT OLD.catchup_mode BEGIN
+      UPDATE ct_due SET next_at=min(next_at,NEW.updated_at)
+        WHERE source_id=NEW.id AND owner IS NULL AND requested_from IS NOT NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS wake_history_listing AFTER INSERT ON ct_listing
+      WHEN NEW.exchange IN ('TWSE','TPEX')
+      AND NOT EXISTS(SELECT 1 FROM ct_listing l WHERE seq=(SELECT max(seq) FROM ct_listing
+        WHERE company_id=NEW.company_id AND security_id=NEW.security_id AND seq<NEW.seq)
+        AND l.active=NEW.active AND l.symbol=NEW.symbol AND l.exchange=NEW.exchange
+        AND l.valid_from IS NEW.valid_from AND l.valid_to IS NEW.valid_to) BEGIN
+      UPDATE ct_history_clock SET plan_at=NULL WHERE plan_at IS NOT NULL;
+      UPDATE ct_history_window SET next_at=NEW.recorded_at,reason='recheck_filing_proof'
+        WHERE source_id=CASE WHEN NEW.exchange='TWSE' THEN 'twse-material-info' ELSE 'tpex-material-info' END
+        AND symbol=NEW.symbol AND lease_until IS NULL AND next_at IS NULL
+        AND (reason='listing_conflict' OR (reason='market_period_unknown' AND company_id=NEW.company_id
+          AND NEW.valid_from IS NOT NULL AND NEW.valid_to IS NOT NULL));
+      UPDATE ct_due SET next_at=min(next_at,NEW.recorded_at) WHERE owner IS NULL AND requested_from IS NOT NULL
+        AND source_id=CASE WHEN NEW.exchange='TWSE' THEN 'twse-material-info' ELSE 'tpex-material-info' END
+        AND item_id IN (SELECT id FROM ct_item WHERE company_id IN
+          (SELECT company_id FROM ct_listing WHERE exchange=NEW.exchange AND symbol=NEW.symbol));
+    END;
+    CREATE TRIGGER IF NOT EXISTS wake_history_filing AFTER INSERT ON ct_association
+      WHEN NEW.source_id IN ('twse-material-info','tpex-material-info') AND NEW.links_json<>'[]' BEGIN
+      UPDATE ct_history_window SET next_at=NEW.recorded_at,reason='recheck_filing_proof'
+        WHERE source_id=NEW.source_id AND company_id IN (SELECT json_extract(value,'$.entity_id')
+          FROM json_each(NEW.links_json) WHERE json_extract(value,'$.role')='issuer'
+          AND json_extract(value,'$.method')='structured_identifier')
+        AND reason IN ('no_identity_proof','unverified_response') AND lease_until IS NULL AND finished_at<NEW.recorded_at
+        AND EXISTS(SELECT 1 FROM documents d WHERE d.id=NEW.document_id AND d.source_id=NEW.source_id
+          AND json_extract(d.raw_metadata_json,'$.company_code')=ct_history_window.symbol
+          AND d.published_at BETWEEN start_at AND end_at AND d.first_seen_at>ct_history_window.finished_at);
+    END;`);
 }
 
 export function planIssuerDays(db,at) {
-  const today=civilDay(at),days=new Map();
+  const today=civilDay(at),days=new Map(),period=issuerPeriods(db);
   for(const w of db.prepare("SELECT source_id,start_at FROM ct_window WHERE reason='DATED_DISCLOSURE_BATCH'").all())
     days.set(w.source_id+"|"+civilDay(w.start_at),true);
   const backlog=db.prepare(`SELECT DISTINCT d.source_id,i.company_id,l.symbol,d.requested_from,d.requested_to
-    FROM ct_due d JOIN ct_item i ON i.id=d.item_id JOIN ct_listing l ON l.company_id=i.company_id
+    FROM ct_due d CROSS JOIN ct_item i ON i.id=d.item_id CROSS JOIN ct_listing l INDEXED BY ct_listing_owner ON l.company_id=i.company_id
     WHERE d.requested_from IS NOT NULL AND d.source_id IN ('twse-material-info','tpex-material-info')
     AND l.exchange=CASE WHEN d.source_id='twse-material-info' THEN 'TWSE' ELSE 'TPEX' END
-    AND l.active=1 AND l.seq=(SELECT max(seq) FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id)
+    AND (l.active=1 OR l.valid_to IS NOT NULL) AND l.seq=(SELECT max(seq) FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id)
     ORDER BY d.requested_from`).all();
-  const months=new Map();
+  const months=new Map(),segments=new Map(),calendar=new Map();
   for(const item of backlog) {
     const last=civilDay(item.requested_to);
-    for(let date=civilDay(item.requested_from);date<=last&&date<today;date=iso(Date.parse(date)+86400000).slice(0,10)){
+    for(let date=civilDay(item.requested_from);date<=last&&date<today;date=calendar.get(date)){
+      if(!calendar.has(date)) calendar.set(date,iso(Date.parse(date)+86400000).slice(0,10));
       if(days.has(item.source_id+"|"+date)) continue;
       const month=date.slice(0,7),key=JSON.stringify([item.source_id,item.company_id,month]);
-      if(!months.has(key)) months.set(key,{...item,month,days:new Set()});
-      months.get(key).days.add(date);
+      const scope=key+"|"+item.symbol;
+      if(!segments.has(scope)) {
+        const start_at=dayStart(month+"-01"),end_at=iso(Math.min(Date.parse(dayStart(today)),
+          Date.parse(dayStart(iso(Date.UTC(+month.slice(0,4),+month.slice(-2),1)).slice(0,10))))-1);
+        if(period({...item,start_at,end_at})) {
+          segments.set(scope,{...item,start_at,end_at,days:new Set()});
+        } else {
+          const lookup=new Map();
+          let segment;
+          for(let d=month+"-01";d<today&&d.startsWith(month);d=iso(Date.parse(d)+86400000).slice(0,10)) {
+            const start_at=dayStart(d),end_at=iso(Date.parse(start_at)+86399999);
+            const listing=period({...item,start_at,end_at});
+            if(!listing) {segment=null;continue;}
+            if(segment?.seq!==listing.seq) segment={...item,seq:listing.seq,start_at,days:new Set()};
+            segment.end_at=end_at;
+            lookup.set(d,segment);
+          }
+          segments.set(scope,lookup);
+        }
+      }
+      const range=segments.get(scope);
+      const m=range instanceof Map?range.get(date):range;
+      if(m) {months.set(scope+m.start_at,m);m.days.add(date);}
     }
   }
   const insert=db.prepare(`INSERT OR IGNORE INTO ct_history_window
     (source_id,company_id,symbol,start_at,end_at,days,next_at,reason) VALUES(?,?,?,?,?,?,?,'planned')`);
+  const previous=db.prepare(`SELECT rowid,* FROM ct_history_window WHERE source_id=? AND company_id=? AND symbol=?
+    AND end_at>=? AND start_at<=? ORDER BY end_at DESC`);
+  const extend=db.prepare("UPDATE ct_history_window SET days=? WHERE rowid=? AND lease_until IS NULL");
+  const resume=db.prepare("UPDATE ct_history_window SET reason='recheck_filing_proof',next_at=? WHERE rowid=? AND next_at IS NULL AND lease_until IS NULL");
   let added=0;
   for(const m of months.values()) {
-    const start=dayStart(m.month+"-01"), end=iso(Math.min(Date.parse(dayStart(today)),
-      Date.parse(dayStart(new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(-2),1)).toISOString().slice(0,10))))-1);
-    const prior=db.prepare("SELECT max(end_at) last FROM ct_history_window WHERE source_id=? AND company_id=? AND start_at=?")
-      .get(m.source_id,m.company_id,start);
-    if(prior.last && [...m.days].every(d=>dayStart(d)<=prior.last)) continue;
+    const {start_at:start,end_at:end}=m;
+    const prior=previous.all(m.source_id,m.company_id,m.symbol,start,end).filter(period);
+    const uncovered=new Set(m.days);
+    for(const w of prior) {
+      const requested=new Set(JSON.parse(w.days)),before=requested.size;
+      for(const d of uncovered) {
+        const t=dayStart(d);
+        if(w.start_at<=t&&t<=w.end_at) {requested.add(d);uncovered.delete(d);}
+      }
+      const retry=w.reason==="listing_conflict" || (w.reason==="covered_elsewhere" && requested.size>before) ||
+          (w.reason==="market_period_unknown" && period(w).valid_from && period(w).valid_to);
+      if(requested.size>before && (retry||w.next_at)) extend.run(JSON.stringify([...requested].sort()),w.rowid);
+      if(retry) resume.run(at,w.rowid);
+      if(!uncovered.size) break;
+    }
+    if(!uncovered.size) continue;
     added+=insert.run(m.source_id,m.company_id,m.symbol,start,end,JSON.stringify([...m.days].sort()),at).changes;
   }
   db.prepare("UPDATE ct_history_clock SET plan_at=?").run(iso(Date.parse(dayStart(today))+86400000));
@@ -390,10 +471,7 @@ export function claimIssuerHistory(store,at,busy) {
       JOIN source_schedule_state a ON a.source_id=w.source_id
       WHERE s.enabled=1 AND w.next_at<=? AND (w.lease_until IS NULL OR w.lease_until<=?)
         AND a.next_due_at>? AND a.lease_owner IS NULL AND (a.backoff_until IS NULL OR a.backoff_until<=?)
-        AND w.source_id NOT IN (?,?) AND EXISTS (SELECT 1 FROM ct_listing l
-          WHERE l.company_id=w.company_id AND l.symbol=w.symbol AND l.active=1 AND l.exchange=CASE
-          WHEN w.source_id='twse-material-info' THEN 'TWSE' ELSE 'TPEX' END AND l.seq=(SELECT max(seq)
-          FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id))
+        AND w.source_id NOT IN (?,?)
       ORDER BY w.next_at,w.rowid LIMIT 1`).get(at,at,iso(Date.parse(at)+15000),at,
         ...exchangeIds.map(id=>busy.has(id)?id:""));
     if(!job) return;
@@ -402,6 +480,20 @@ export function claimIssuerHistory(store,at,busy) {
     if(job.lease_until) db.prepare(`UPDATE source_runs SET status='failed',finished_at=?,error_type='ProcessInterrupted',
         error_message='Issuer history lease expired' WHERE status='running' AND trigger_kind='issuer_history'
         AND source_id=? AND started_at<=?`).run(at,job.source_id,job.lease_until);
+    const period=issuerPeriods(db);
+    const valid=period(job);
+    const other=db.prepare(`SELECT * FROM ct_history_window WHERE source_id=? AND company_id=? AND reason='verified'
+      AND end_at>=? AND start_at<=?`).all(job.source_id,job.company_id,job.start_at,job.end_at).filter(period);
+    const batch=db.prepare(`SELECT 1 FROM ct_window WHERE source_id=? AND reason='DATED_DISCLOSURE_BATCH'
+      AND start_at<=? AND end_at>=?`);
+    if(!valid || JSON.parse(job.days).every(d=>{
+      const start=dayStart(d),end=iso(Date.parse(start)+86399999);
+      return batch.get(job.source_id,start,end)||other.some(w=>w.start_at<=start&&w.end_at>=end);
+    })) {
+      db.prepare("UPDATE ct_history_window SET next_at=NULL,lease_until=NULL,reason=? WHERE rowid=?")
+        .run(valid?"covered_elsewhere":"listing_conflict",job.rowid);
+      return;
+    }
     db.prepare("UPDATE ct_history_window SET attempt=attempt+1,lease_until=? WHERE rowid=?").run(iso(Date.parse(at)+120000),job.rowid);
     // Only one public MOPS query chain in flight across both exchanges.
     db.prepare("UPDATE ct_history_clock SET next_at=?").run(iso(Date.parse(at)+120000));
@@ -411,20 +503,31 @@ export function claimIssuerHistory(store,at,busy) {
 
 export function finishIssuerHistory(store,job,result,at) {
   store.transaction(()=>{
-    const ok=result.status==="success" && !result.failed_count && !result.truncated && result.upstream_item_count>0;
+    const db=store.db;
+    const success=result.status==="success" && !result.failed_count && !result.truncated && result.upstream_item_count>0 &&
+      db.prepare(`SELECT 1 FROM source_runs r WHERE id=? AND source_id=? AND trigger_kind='issuer_history'
+        AND catchup_from=? AND catchup_to=? AND status='success' AND failed_count=0 AND truncated=0
+        AND upstream_item_count=? AND EXISTS(SELECT 1 FROM raw_fetch_records f WHERE f.source_run_id=r.id
+          AND f.source_id=r.source_id AND f.http_status=200 AND f.payload_truncated=0 AND f.payload_digest IS NOT NULL)`)
+        .get(result.run_id??null,job.source_id,job.start_at,job.end_at,result.upstream_item_count);
+    const ok=success && issuerPeriods(db)(job);
     const limited=result.http_status===429;
     const retry=iso(Date.parse(at)+(result.status==="partial"?60000:Math.min(86400000,3600000*2**Math.min(job.attempt,5))));
     const next=result.retry_after_at>retry?result.retry_after_at:retry;
-    const reason=ok?"verified":limited?"rate_limited":result.warnings?.includes("MOPS_DETAIL_PENDING")?"detail_pending":
+    const reason=ok?"verified":success?"listing_conflict":result.status==="success"?"unverified_response":
+      limited?"rate_limited":result.warnings?.includes("MOPS_DETAIL_PENDING")?"detail_pending":
+      result.warnings?.includes("MOPS_ROWS_MATCHED_MARKET_PERIOD_UNKNOWN")?"market_period_unknown":
       result.warnings?.includes("MOPS_NO_MATCH_WITHOUT_ISSUER_PROOF")?"no_identity_proof":
       (result.warnings?.includes("MOPS_IDENTITY_OR_RANGE_UNVERIFIED")||result.error_message==="MOPS_IDENTITY_OR_RANGE_UNVERIFIED")?"unverified_response":"temporary_failure";
-    const db=store.db;
+    const terminal=["verified","no_identity_proof","unverified_response","market_period_unknown","listing_conflict"].includes(reason);
     if(!db.prepare(`UPDATE ct_history_window SET run_id=?,reason=?,finished_at=?,next_at=?,lease_until=NULL
-      WHERE rowid=? AND attempt=?`).run(result.run_id??null,reason,at,ok||reason==="no_identity_proof"||reason==="unverified_response"?null:next,job.rowid,job.attempt+1).changes)return;
+      WHERE rowid=? AND attempt=? AND source_id=? AND company_id=? AND symbol=? AND start_at=? AND end_at=?
+        AND (lease_until IS NOT NULL OR reason='planned')`).run(result.run_id??null,reason,at,terminal?null:next,
+          job.rowid,job.attempt+1,job.source_id,job.company_id,job.symbol,job.start_at,job.end_at).changes)return;
     db.prepare("UPDATE ct_history_clock SET next_at=?").run(limited || result.retry_after_at?next:
       reason==="temporary_failure"?iso(Date.parse(at)+60000):at);
 
-    if(ok) db.prepare(`UPDATE ct_due SET next_at=min(next_at,?) WHERE source_id=? AND owner IS NULL
+    if(terminal) db.prepare(`UPDATE ct_due SET next_at=min(next_at,?) WHERE source_id=? AND owner IS NULL
         AND item_id IN (SELECT id FROM ct_item WHERE company_id=?) AND requested_from<=? AND requested_to>=?`)
       .run(at,job.source_id,job.company_id,job.end_at,job.start_at);
   });

@@ -166,6 +166,18 @@ export function createCollector({ store, registry, http, config, logger = consol
         finalizeTargetRuns(store, targetExecution.outcomes, config.collector, finishedAt, error);
         targetRunsFinalized = true;
       }
+      // A fully rejected publisher feed is still a failed poll. Archive its
+      // validation receipt without promoting a partial success or a validator.
+      const rejected = error?.rejectedFeed;
+      const evidence = rejected?.source_id === sourceId && rejected.counts?.failed_count > 0 &&
+        rejected.counts.failed_count === rejected.counts.upstream_item_count ? rejected : null;
+      if (evidence) {
+        try {
+          store.saveRawFetches(runId,sourceId,evidence.fetches,evidence.finished_at);
+        } catch {
+          evidence.warnings.push("rejected_feed_archive_failed");
+        }
+      }
       const status = error?.status === 429 ? "rate_limited" : "failed";
       const result = {
         source_id: sourceId,
@@ -176,7 +188,8 @@ export function createCollector({ store, registry, http, config, logger = consol
         error_type: error?.name || "Error",
         error_message: String(error?.message || error).slice(0, 2000),
         retry_after_at: error?.retryAfterAt || null,
-        http_status: error?.status ?? null
+        http_status: evidence?.fetches[0]?.http_status ?? error?.status ?? null,
+        ...(evidence && { ...evidence.counts, warnings:evidence.warnings })
       };
       if (options.schedulerOwner) result[recoveryEvidence] = { responded };
       store.finishSourceRun(runId, {
@@ -185,7 +198,10 @@ export function createCollector({ store, registry, http, config, logger = consol
         httpStatus: result.http_status,
         errorType: result.error_type,
         errorMessage: result.error_message,
-        warnings: error?.retryAfterAt ? ["provider_retry_at:" + error.retryAfterAt] : [],
+        upstreamItemCount: result.upstream_item_count,
+        processedItemCount: result.processed_item_count,
+        failedCount: result.failed_count,
+        warnings: result.warnings ?? (error?.retryAfterAt ? ["provider_retry_at:" + error.retryAfterAt] : []),
         durationMs: result.duration_ms
       });
       if (!options.history) lastResults.set(sourceId, result);

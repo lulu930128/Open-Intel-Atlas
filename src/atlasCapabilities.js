@@ -773,12 +773,13 @@ function laterTimestamp(left, right) {
 function buildCompactBrief(events, sources, selection, generatedAt) {
   const byDomain = Object.fromEntries([...DOMAIN_IDS].map((domain) => [domain, 0]));
   for (const event of events) byDomain[event.primary_domain] = (byDomain[event.primary_domain] || 0) + 1;
-  const healthy = sources.filter((source) => ["healthy", "degraded"].includes(source.health.status)).length;
+  const healthy = sources.filter((source) => source.health.status === "healthy").length;
+  const degraded = sources.filter((source) => source.health.status === "degraded").length;
   return {
     generated_at: generatedAt,
     event_count: events.length,
     selection,
-    source_health: { usable: healthy, total: sources.length },
+    source_health: { usable: healthy + degraded, healthy, degraded, total: sources.length },
     domain_counts: byDomain,
     highlights: events.slice(0, 8).map(projectCompactEvent)
   };

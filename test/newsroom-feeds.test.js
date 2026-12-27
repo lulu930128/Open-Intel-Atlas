@@ -214,8 +214,8 @@ test("異常日期、主機與 credentials 不發布，過期與重複跳過，�
   await assert.rejects(project("cna-world", rss("https://example.org/news/1")), /no valid dated/);
   await assert.rejects(project("nist-news"), /No parseable/);
   const limited = await project("nist-news", ...Array.from({ length: 57 }, (_, i) => rss("https://www.nist.gov/news/" + i)));
-  assert.equal(limited.documents.length, 40);
-  assert.equal(limited.counts.intentionally_skipped_count, 17);
+  assert.equal(limited.documents.length, 57);
+  assert.equal(limited.counts.intentionally_skipped_count, 0);
 });
 
 test("同篇跨欄只有一份事件原件，保留兩條來源觀測。304 沿用既有文件，原文不送入模型", async t => {

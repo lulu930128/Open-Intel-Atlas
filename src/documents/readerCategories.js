@@ -46,9 +46,22 @@ const headlines = [
   ["hazards", /災害|地震|強震|颱風|水災|山火|\b(?:disasters?|earthquakes?|typhoons?|wildfires?)\b/i]
 ];
 
+// A financial disclosure need not be a capital purchase. A clinical trial
+// need not be a published paper. Keep these signals in navigation only.
+export function unmatchedCategories(sourceId, title) {
+  const result = [];
+  if (["twse-material-info","tpex-material-info","yahoo-tw-stock-news"].includes(sourceId)
+      && /(?:取得|處分|承租|租賃).{0,18}使用權資產|(?:取得|處分)有價證券|衍生性商品交易資訊|股務代理機構|上櫃首日|上市首日/.test(title)) result.push("finance");
+  if (/臨床試驗|新增適應症|\bclinical trials?\b/i.test(title)) result.push("science");
+  if (/聲押|判刑.{0,12}(?:年|月|定讞)|檢方相驗|長照給付|\b(?:sentenced to prison|charged with murder)\b/i.test(title)) result.push("society");
+  if (/修正三讀|憲政運作|重返執政|在野黨|\b(?:prime minister|vetoes .{1,45} bill|no-confidence vote)\b/i.test(title)) result.push("politics");
+  return result;
+}
+
 export function readerCategories(doc, topics) {
   const found = new Set();
   const title = [doc.title, doc.product].filter(Boolean).join(" ").normalize("NFKC");
+  if (!topics.length) for (const category of unmatchedCategories(doc.sourceId, doc.title || "")) found.add(category);
   // Remove only the incidental weather phrase. Keep actual warnings, effects,
   // other hazards and structured observations, even in the same headline.
   const context = title.replace(/(?:不畏|無懼|不怕|冒著|頂著)(?:強烈)?寒流/g, "");

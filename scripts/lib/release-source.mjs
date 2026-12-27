@@ -13,6 +13,8 @@ export const requiredEntries = [
   "scripts/compact-atlas.py","scripts/audit-capacity.py","scripts/capacity-inventory.py",
   "scripts/profile-capacity.mjs","scripts/verify-capacity-backup.py","scripts/verify-legacy-capacity.py","scripts/capacity-progress.py",
   "scripts/verify-capacity.mjs","src/entities/researchStorage.sql",
+  "scripts/repair-gdacs-p37.mjs", "src/atlasStore.js", "src/atlasPromotion.js",
+  "src/entities/issuerPeriods.js", "src/sources/finance/issuerHistory.js",
   "scripts/collect-p16-recovery.py", "scripts/backup-p16.py", "scripts/switch-p16.ps1", "scripts/p16-checkpoint.py", "scripts/p16-archive-reader.py",
   "scripts/p16-history.py", "scripts/verify-p16-live.mjs", "scripts/verify-p16-recovery.mjs", "scripts/verify-watch-restart.mjs",
   "scripts/verify-p16-rollback.mjs", "scripts/audit-p16-yahoo.py", "scripts/audit-p16-recovery.mjs", "scripts/audit-yahoo-index-r3.mjs",

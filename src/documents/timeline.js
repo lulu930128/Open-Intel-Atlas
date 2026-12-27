@@ -84,7 +84,18 @@ export function timelineCapabilities(context,now) {
       }
       return {version:TOPIC_VERSION,index,groups:[...groups.values()],objects:catalogObjects(db,index.activeVersion,usage)};
     },
-    timeline:input=>page(db,usage,now(),input),
+    timeline(input) {
+      const result = page(db,usage,now(),input);
+      if (!result.items || !Object.hasOwn(result,"focus")) return result;
+      // R4 page evidence only. Neither a ready projection nor pagination
+      // establishes the completeness of the upstream category.
+      const items = result.items;
+      return {...result, coverage:{
+        scope:"reader_page", status:"unknown", category:input.category ?? null,
+        returned:items.length, classified:items.filter(item=>item.categories?.length).length,
+        warnings:result.index.ready ? ["QUERY_COVERAGE_UNKNOWN"] : ["INDEX_NOT_READY","QUERY_COVERAGE_UNKNOWN"]
+      }};
+    },
     timelineDetail:({documentId})=>{
       const index = projectionStatus(db);
       if (db.prepare("SELECT 1 FROM topic_changes WHERE version=? AND document_id=? AND prior IS NULL").get(index.activeVersion,documentId))
@@ -259,7 +270,7 @@ function page(db,usage,now,input={}) {
 }
 
 
-function conditions(f,version,at,index,add,reader=false) {
+function conditions(f,version,at,index,add,reader=false,seekText=false) {
   const any=values=>values.map(()=>"?").join(",");
   if (f.sources) add(`p.source_id IN (${any(f.sources)})`,...f.sources);
   if (f.language) add("p.language=?",f.language);
@@ -296,7 +307,8 @@ function conditions(f,version,at,index,add,reader=false) {
     if(f.q){tests.push(`instr(${haystack},lower(?))>0`);words.push(f.q);}
     for(const word of f.exclude||[]){tests.push(`instr(${haystack},lower(?))=0`);words.push(word);}
     const match=tests.join(" AND ");
-    add(sequential ? `p.document_id IN (SELECT d.id FROM documents d NOT INDEXED WHERE ${match})` : match,...words);
+    if (sequential && seekText) add(`EXISTS(SELECT 1 FROM documents d WHERE d.id=p.document_id AND ${match})`,...words);
+    else add(sequential ? `p.document_id IN (SELECT d.id FROM documents d NOT INDEXED WHERE ${match})` : match,...words);
   }
   const clauses=["c.version=p.version","c.document_id=p.document_id"], values=[];
   if(f.type){clauses.push("c.type=?");values.push(f.type);}
@@ -344,16 +356,51 @@ function selection(value) {
 
 // Collapse simple legacy topic subscriptions into one indexed membership lookup.
 // Expressions with more than one condition remain independent AND groups.
+function subscriptionTopics(f) {
+  if (Object.keys(f).length!==1) return null;
+  return f.topics || (f.groups ? topicCatalog.filter(t=>f.groups.includes(t.groupId)).map(t=>t.id) : null);
+}
+
 function unionFilters(watches) {
   const list=[], topics=new Set();
   for (const {filters:raw,muted} of watches) {
     if (muted) continue;
     const f=filters(raw);
-    if (Object.keys(f).length!==1 || !(f.groups||f.topics)) list.push(f);
-    else for (const id of f.topics || topicCatalog.filter(t=>f.groups.includes(t.groupId)).map(t=>t.id)) topics.add(id);
+    const ids=subscriptionTopics(f);
+    if (!ids) list.push(f);
+    else for (const id of ids) topics.add(id);
   }
   if (topics.size) list.push({topics:[...topics]});
   return list;
+}
+
+// Run substring matching once, including on an epoch recheck. Stream in
+// winner order, hashing every member (even losing evidence) in exactly the
+// same format as group_concat(json_array(...)) used by existing cursors.
+function searchPage(db,cte,args,last,size,recheck) {
+  const after=last?"(sort_at,document_id)<(?,?)":"1";
+  const stmt=db.prepare(cte+` SELECT document_id,event_id,sort_at,${after},
+    ${recheck?"json_array(revision,event_id)":"NULL"} FROM eligible ORDER BY sort_at DESC,document_id DESC`);
+  stmt.setReturnArrays(true);
+  const rows=[], seen=new Set(), hash=createHash("sha256");
+  let total=0;
+  for (const [document_id,event_id,sort_at,inPage,member] of stmt.iterate(...args,...(last?[last.sort,last.id]:[]))) {
+    if (recheck) {
+      if (total) hash.update(",");
+      hash.update(member);
+    }
+    if (event_id!==null) {
+      if (seen.has(event_id)) continue;
+      seen.add(event_id);
+    }
+    total++;
+    if (inPage && rows.length<size) rows.push({document_id,event_id,sort_at});
+    if (!recheck && rows.length===size) break;
+  }
+  if (!recheck) return {rows,total:last.total,fingerprint:last.fingerprint};
+  const fingerprint=hash.digest("base64url");
+  if (last && (last.fingerprint!==fingerprint || last.total!==total)) changed();
+  return {rows,total,fingerprint};
 }
 
 function readerPage(db,usage,now,input) {
@@ -391,8 +438,16 @@ function readerPage(db,usage,now,input) {
   const where=["p.version=?","p.revision<=?",visible,"+p.sort_at<=?","p.eligible=1",
     "p.source_id IN (SELECT id FROM sources WHERE enabled=1)"];
   if(dirty.length) where.push("p.document_id NOT IN (SELECT document_id FROM topic_changes WHERE prior IS NULL)");
-  const gate=readerEventGate(at);
+  // A worker can load new code before the owner next installs indexes.
+  const covering=db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='reader_event_visibility'").get();
+  const gate=readerEventGate(at,!!covering);
   where.push(gate.sql); args.push(...gate.values);
+  const recheck=!last || last.epoch!==epoch;
+  // A dense, unchanged search normally fills a page with a few hundred
+  // key lookups. Sparse terms still get one sequential pass. This estimate
+  // only chooses the access path, never a limit on the candidate set.
+  const seekText=!recheck && index.ready && last.total*32>=index.processed;
+  const hasText=rule=>!!(rule.q || rule.exclude);
   function expression(rule) {
     const parts=[];
     const add=(sql,...values)=>{parts.push(sql);args.push(...values);};
@@ -416,7 +471,7 @@ function readerPage(db,usage,now,input) {
         add(`EXISTS(SELECT 1 FROM topic_projection article JOIN documents d ON d.id=article.document_id
           WHERE article.version=p.version AND article.document_id=p.document_id AND (${clause.replace(/p\.(title|url|language|claims_json)\b/g,"article.$1")}))`,...values);
       } else add(clause,...values);
-    },true);
+    },true,seekText);
     return "("+ (parts.join(" AND ")||"1") +")";
   }
   where.push(expression(f));
@@ -436,8 +491,22 @@ function readerPage(db,usage,now,input) {
         watchCounts.push(...batch.map(({id})=>({id,muted:true,total:0})));
         continue;
       }
-      const counts=batch.map(w=>w.muted?"0":`count(DISTINCT CASE WHEN ${expression(filters(w.filters))}
-        THEN coalesce(p.event_id,p.document_id) END)`);
+      // Drive simple subscriptions from topic_by_id. DISTINCT is per watch:
+      // multiple topics and multiple matching documents can represent one event.
+      const rules=batch.map(w=>w.muted?null:filters(w.filters));
+      const subscriptions=rules.map(rule=>rule?subscriptionTopics(rule):[]);
+      if (subscriptions.every(Boolean) && !hasText(f)) {
+        const totals=db.prepare(`SELECT w.key slot,count(DISTINCT coalesce(p.event_id,p.document_id)) n
+          FROM json_each(?) w CROSS JOIN json_each(w.value) t
+          CROSS JOIN topic_links l ON l.version=? AND l.topic_id=t.value
+          CROSS JOIN reader_rows p ON p.document_id=l.document_id
+          WHERE ${where.join(" AND ")} GROUP BY w.key`).all(JSON.stringify(subscriptions),version,...args);
+        const bySlot=new Map(totals.map(row=>[row.slot,row.n]));
+        batch.forEach(({id,muted},j)=>watchCounts.push({id,muted,total:bySlot.get(j)??0}));
+        continue;
+      }
+      const counts=rules.map(rule=>rule?`count(DISTINCT coalesce(p.event_id,p.document_id))
+        FILTER (WHERE ${expression(rule)})`:"0");
       const stmt=db.prepare(`WITH matches AS NOT MATERIALIZED (SELECT p.* FROM reader_rows p WHERE ${where.join(" AND ")})
         SELECT ${counts.join(",")} FROM matches p`);
       stmt.setReturnArrays(true);
@@ -451,12 +520,21 @@ function readerPage(db,usage,now,input) {
     return {items:[],total:0,remaining:0,nextCursor:null,snapshot:at,index,focus:null};
   }
   if(watchId) where.push("("+rules.map(expression).join(" OR ")+")");
-  const cte=`WITH eligible AS NOT MATERIALIZED (SELECT p.* FROM reader_rows p WHERE ${where.join(" AND ")})`;
+  const search=hasText(f) || rules.some(hasText);
+  const topicScan=rules.length===1 && subscriptionTopics(rules[0]) && !search;
+  // A topic membership lookup saves work for a complete count. The page
+  // itself still seeks directly on the chronological primary key.
+  const eligible=scan=>`WITH eligible AS NOT MATERIALIZED (SELECT p.* FROM reader_rows p ${scan} WHERE ${where.join(" AND ")})`;
+  const cte=eligible("");
   // Writers may replace evidence with identical rows. Only revalidate this
   // query when the change marker moves, not for every page or new append.
   let total=last?.total, fingerprint=last?.fingerprint;
-  if (!last || last.epoch!==epoch) {
-    const check=db.prepare(cte+` SELECT count(*)-count(event_id)+count(DISTINCT event_id) n,
+  let rows;
+  if (search && !seekText) {
+    ({rows,total,fingerprint}=searchPage(db,cte,args,last,size,recheck));
+  } else if (recheck) {
+    const summary=topicScan?eligible("INDEXED BY reader_document"):cte;
+    const check=db.prepare(summary+` SELECT count(*)-count(event_id)+count(DISTINCT event_id) FILTER (WHERE event_id IS NOT NULL) n,
       group_concat(json_array(revision,event_id)) members FROM (
         SELECT revision,event_id FROM eligible ORDER BY sort_at DESC,document_id DESC
       )`).get(...args);
@@ -471,7 +549,7 @@ function readerPage(db,usage,now,input) {
     WHERE p.event_id IS NOT NULL AND p.event_id=r.event_id AND (p.sort_at,p.document_id)>(r.sort_at,r.document_id)
       AND ${where.join(" AND ")}))`;
   const ordered="r.sort_at DESC,r.document_id DESC";
-  const rows=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.sort_at FROM eligible r
+  rows??=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.sort_at FROM eligible r
     WHERE ${last?"(r.sort_at,r.document_id)<(?,?) AND ":""}${winner} ORDER BY ${ordered} LIMIT ?`)
     .all(...args,...(last?[last.sort,last.id]:[]),...args,size);
   const hydrate=r=>entry(db,version,usage,r.document_id,at,r.event_id);

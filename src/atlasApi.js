@@ -117,13 +117,13 @@ export async function handleV1Api(request, response, requestUrl, context) {
     return sendV1Json(response, {
       data: domain ? sources.filter((source) => source.domains.includes(domain)) : sources,
       collector: context.collector.status()
-    }, context, 200, { domain });
+    }, context, 200, { domain }, queryState(context, {domain}, {includeDomains:false, allSources:sources}));
   }
 
   if (request.method === "GET" && pathname === "/api/v1/freshness") {
     const domain = parseDomain(requestUrl.searchParams.get("domain"));
     const state = queryState(context, { domain });
-    return sendV1Json(response, { data: state }, context, 200, { domain });
+    return sendV1Json(response, { data: state }, context, 200, { domain }, state);
   }
 
   if (request.method === "GET" && pathname === "/api/v1/documents") {
@@ -559,12 +559,11 @@ function publicStats(stats) {
   return safeStats;
 }
 
-function sendV1Json(response, payload, context, statusCode = 200, scope = {}) {
-  return sendJson(response, v1Payload(payload, context, scope), statusCode);
+function sendV1Json(response, payload, context, statusCode = 200, scope = {}, state) {
+  return sendJson(response, v1Payload(payload, context, scope, state), statusCode);
 }
 
-function v1Payload(payload, context, scope = {}) {
-  const state = queryState(context, scope, { includeDomains: false });
+function v1Payload(payload, context, scope = {}, state = queryState(context, scope, { includeDomains: false })) {
   return {
     contract_version: CONSUMER_CONTRACT_VERSION,
     generated_at: new Date().toISOString(),

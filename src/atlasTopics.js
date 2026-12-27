@@ -595,6 +595,36 @@ function readClaims(fields, objects, input, aiContext) {
   return [...claims.values()];
 }
 
+// Narrow headline fallback for otherwise unmatched documents. The same
+// predicate selects historical candidates without reclassifying every body.
+export function unmatchedHeadlineTopics(sourceId, title) {
+  const text = title.normalize("NFKC").toLowerCase();
+  const results = [];
+  const add = (id, reason, context) => results.push({ id, field: "title", reason, ...(context && { context }) });
+  const issuer = twDisclosures.has(sourceId) || (sourceId === "yahoo-tw-stock-news" &&
+    /【公告】|代(?:重要)?子公司|本公司|受邀參加/.test(text));
+  if (issuer) {
+    if (/(?:取得|處分|出售|買入).{0,14}有價證券/.test(text) &&
+        /達實收資本額|一年內累積|代(?:重要)?子公司|櫃檯買賣市場|集中交易市場/.test(text)) {
+      add("company.finance","issuer_security_transaction");
+    }
+    if (/受邀(?:參加|出席).{0,60}(?:證券|投信|投資銀行|goldman sachs|morgan stanley|美銀).{0,50}(?:論壇|座談會|conference|summit|forum)/.test(text)
+        && !/研討會|永續|公益|取消/.test(text)) add("company.briefing","broker_investor_forum","announced");
+    if (/法人董事.{0,12}(?:改派|指派|重新委派).{0,8}代表人|改派法人董事代表人/.test(text)) {
+      add("company.people","director_representative_change");
+    }
+    if (/到期應付款.{0,15}應償還借款.{0,30}現金收支/.test(text)) add("company.finance","issuer_debt_schedule");
+  }
+  if (sourceId === "tw-ncdr-active-cap-alerts" && !/測試|演練|test/i.test(text)) {
+    if (/^河川高水位.*已達[一二三]級警戒|^分洪警報.*已達分洪標準/.test(text)) add("hazard.flood","ncdr:water_level");
+    if (/^空氣品質.*aqi大於150/.test(text)) add("hazard.pollution","ncdr:aqi_warning");
+  }
+  if (/\b(?:nuclear weapons?|ballistic missiles?|nuclear warheads?|military drills?)\b/.test(text)) add("world.defense","strategic_weapons_or_exercise");
+  if (/\b(?:air strikes?|drone attacks?|missile attacks?|missile strikes?|cross-border shelling)\b/.test(text)) add("world.conflict","armed_attack");
+  if (/槍擊送醫|持刀傷人|酒駕肇事|\b(?:mass shooting|fatal stabbing|deadly crash|shooting spree)\b/.test(text)) add("society.safety","public_safety_incident");
+  return results;
+}
+
 export function classifyTopics(input = {}) {
   const { title, summary, excerpt } = input;
   const tags = strings(input.tags).map(t=>t.trim()).filter(t=>t && !/^\[object Object\]$/i.test(t));
@@ -656,6 +686,9 @@ export function classifyTopics(input = {}) {
       const id = "anthropic.claude." + tier.toLowerCase().replace("seat-based ", "");
       if (!objects.some(o => o.id === id)) objects.push({ id, type: "plan", name: "Claude " + tier });
     }
+  }
+  if (!hits.size && typeof title === "string" && !secSources.has(input.sourceId) && input.sourceId !== "federal-register") {
+    for (const hit of unmatchedHeadlineTopics(input.sourceId,title)) hits.set(hit.id,hit);
   }
   const topics = [...hits.values()];
   return { topics, objects, unknownReason: topics.length ? null : unmatched(input,fields), claims };

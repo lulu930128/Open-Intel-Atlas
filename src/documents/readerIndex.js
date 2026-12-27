@@ -1,6 +1,7 @@
 import { readerFocusScore } from "../atlasNewsroom.js";
 import { readerGeo } from "./readerGeo.js";
-import { readerEligible, readerCategories } from "./readerCategories.js";
+import { readerEligible, readerCategories, unmatchedCategories } from "./readerCategories.js";
+import { TOPIC_VERSION, unmatchedHeadlineTopics } from "../atlasTopics.js";
 import { briefCandidatePolicy } from "../atlasBriefSelector.js";
 
 // A compact covering projection for the reader. Article text stays in documents.
@@ -18,6 +19,8 @@ export function installReaderIndex(db) {
     ) WITHOUT ROWID;
     CREATE UNIQUE INDEX IF NOT EXISTS reader_document ON reader_rows(document_id,version);
     CREATE INDEX IF NOT EXISTS reader_event ON reader_rows(event_id,version,sort_at DESC,document_id DESC);
+    CREATE INDEX IF NOT EXISTS reader_event_visibility ON events(id,lifecycle,verification_status,occurred_at)
+      WHERE publication_status='published';
     CREATE TABLE IF NOT EXISTS reader_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL);
     INSERT OR IGNORE INTO reader_state VALUES(1,0);
     CREATE TRIGGER IF NOT EXISTS reader_deleted AFTER DELETE ON reader_rows BEGIN
@@ -50,6 +53,9 @@ export function installReaderIndex(db) {
   if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(2)").run().changes) {
     queueReaderCorrections(db);
   }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(37)").run().changes) {
+    queueImpactAndTopicCorrections(db);
+  }
   for (const op of ["INSERT","DELETE","UPDATE"]) {
     const event=op==="DELETE"?"OLD":"NEW";
     db.exec(`CREATE TRIGGER IF NOT EXISTS reader_place_${op} AFTER ${op} ON event_locations
@@ -60,6 +66,23 @@ export function installReaderIndex(db) {
       UPDATE reader_rows SET event_id=(${mapping("reader_rows.document_id")}) WHERE document_id IN (${ids});
     END`);
   }
+}
+
+// Same-version correction. Revisit completed rows even during a partially
+// built target. Pending old snapshots never replace the current work item.
+export function queueImpactAndTopicCorrections(db, {rollback=false}={}) {
+  if (!db.prepare("SELECT 1 FROM topic_build WHERE version=? AND target=1").get(TOPIC_VERSION)) return 0;
+  const candidates = db.prepare(`SELECT document_id,source_id,title FROM topic_projection
+    WHERE version=? AND (? OR source_id='gdacs-events' OR unknown_reason IN ('no_rule_match','insufficient_detail'))`);
+  const enqueue = db.prepare(`INSERT INTO topic_changes(version,document_id)
+    SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM topic_changes WHERE document_id=? AND prior IS NULL)`);
+  let queued = 0;
+  for (const row of candidates.iterate(TOPIC_VERSION,+rollback)) {
+    if (row.source_id !== "gdacs-events" && !unmatchedHeadlineTopics(row.source_id,row.title).length
+        && !unmatchedCategories(row.source_id,row.title).length) continue;
+    queued += enqueue.run(TOPIC_VERSION,row.document_id,row.document_id).changes;
+  }
+  return queued;
 }
 
 // Also used when rehearsing rollback. Only the projection worker writes
@@ -100,9 +123,9 @@ export function readerWriter(db) {
   };
 }
 
-export function readerEventGate(at) {
+export function readerEventGate(at,covering=false) {
   const policy=briefCandidatePolicy(null,at);
-  return {sql:`(p.event_id IS NULL OR EXISTS(SELECT 1 FROM events ev WHERE ev.id=p.event_id
+  return {sql:`(p.event_id IS NULL OR EXISTS(SELECT 1 FROM events ev ${covering?"INDEXED BY reader_event_visibility":""} WHERE ev.id=p.event_id
     AND ev.publication_status='published' AND ev.lifecycle NOT IN (SELECT value FROM json_each(?))
     AND ev.verification_status NOT IN (SELECT value FROM json_each(?))
     AND (ev.occurred_at IS NULL OR ev.occurred_at<=?)))`,

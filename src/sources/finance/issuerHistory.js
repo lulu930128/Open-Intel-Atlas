@@ -3,6 +3,7 @@ import {twseDisclosureResult} from "../../atlasAdaptersFinance.js";
 import {tpexDisclosureResult} from "./taiwanCompanies.js";
 import {createSourceResult} from "../../atlasContracts.js";
 import {stableId} from "../../core/utils.js";
+import {issuerPeriods,midnight,taipeiDay} from "../../entities/issuerPeriods.js";
 
 const api="https://mops.twse.com.tw/mops/api/t05st01";
 const kinds={"twse-material-info":["上市公司","sii"],"tpex-material-info":["上櫃公司","otc"]};
@@ -87,9 +88,10 @@ export async function issuerHistory(context,job,db) {
 
 async function fetchMonth({source,http,now},job,db,fetches) {
   const began=now(),[market,kind]=kinds[source.id];
-  const local=stamp=>new Date(Date.parse(stamp)+28800000).toISOString().slice(0,10);
+  const local=taipeiDay;
   const first=local(job.start_at),last=local(job.end_at);
-  valid(first.slice(0,7)===last.slice(0,7)&&job.end_at<began&&job.source_id===source.id);
+  valid(first.slice(0,7)===last.slice(0,7)&&job.start_at<=job.end_at&&job.end_at<began&&job.source_id===source.id &&
+    job.start_at===midnight(first)&&Date.parse(job.end_at)===Date.parse(midnight(last))+86399999);
   const params={companyId:job.symbol,year:String(Number(first.slice(0,4))-1911),
     month:String(Number(first.slice(5,7))),firstDay:String(Number(first.slice(-2))),lastDay:String(Number(last.slice(-2)))};
   async function query(url,body) {
@@ -100,22 +102,31 @@ async function fetchMonth({source,http,now},job,db,fetches) {
     fetches.push({...f,rawPayload:JSON.stringify({query:body,response:f.data})});
     if(f.data?.code===406 && url===api && f.data.message==="查無相符資料") return null;
     const r=f.data?.result;
-    valid(f.data?.code===200 && r?.marketName===market && r.companyId===job.symbol &&
-      Array.isArray(r.data) && r.data.length>0 && !r.hasMore && !r.nextPage && !r.truncated &&
-      (!r.total || Number(r.total)===r.data.length));
+    valid(f.data?.code===200 && (r?.marketName===market || (url===api && r?.marketName==="公開發行公司")) &&
+      r.companyId===job.symbol && Array.isArray(r.data) && r.data.length>0 &&
+      [r,f.data].every(x=>!x.hasMore && !x.nextPage && !x.nextCursor && !x.truncated &&
+        (x.totalPages==null||Number(x.totalPages)===1) && (x.page==null||Number(x.page)===1) &&
+        [x.total,x.totalCount].every(n=>n==null||Number(n)===r.data.length)));
     return r;
   }
   const page=await query(api,params);
   if(!page) return createSourceResult({source,fetches,documents:[],startedAt:began,finishedAt:now(),
     status:"partial",completeness:{status:"unknown"},warnings:["MOPS_NO_MATCH_WITHOUT_ISSUER_PROOF"]});
-  valid(page.titles?.slice(0,5).map(t=>t.main).join(",")==="公司代號,公司名稱,發言日期,發言時間,主旨");
+  const changed=page.marketName!==market;
+  const hasListing=db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ct_listing'").get() &&
+    db.prepare("SELECT 1 FROM ct_listing WHERE exchange=? AND symbol=?").get(kind==="sii"?"TWSE":"TPEX",job.symbol);
+  const period=hasListing&&issuerPeriods(db)(job);
+  if(changed||hasListing||job.rowid!=null) valid(period);
+  valid(Array.isArray(page.titles)&&page.titles.slice(0,5).map(t=>t?.main).join(",")==="公司代號,公司名稱,發言日期,發言時間,主旨");
   const keys=new Map(), docs=[], byStamp=new Map();
+  valid(page.data.every(Array.isArray));
   for(const [code,name,date,clock,subject,action] of page.data) {
     const p=action?.parameters;
     valid(code===job.symbol && name && clean(subject) && action?.apiName==="t05st01_detail" &&
-      p?.companyId===code && p.marketKind===kind && filingKey(p.enterDate) &&
+      p?.companyId===code && p.marketKind===(changed?"pub":kind) && filingKey(p.enterDate) &&
       /^\d+$/.test(p.serialNumber) && /^\d{3}\/\d\d\/\d\d$/.test(date) && /^\d\d:\d\d:\d\d$/.test(clock));
     const day=String(Number(date.slice(0,3))+1911)+date.slice(3).replaceAll("/","-");
+    valid(Number.isFinite(Date.parse(day+"T"+clock+"+08:00")));
     const stamp=new Date(day+"T"+clock+"+08:00").toISOString();
     const id=stamp+"|"+p.enterDate+"|"+p.serialNumber;
     valid(day>=first && day<=last && local(stamp)===day && !keys.has(id));
@@ -126,13 +137,24 @@ async function fetchMonth({source,http,now},job,db,fetches) {
   const known=db.prepare(`SELECT id,raw_fetch_id,title,published_at,json_extract(raw_metadata_json,'$.mops_serial') serial,json_extract(raw_metadata_json,'$.mops_entry') entry FROM documents WHERE source_id=? AND published_at BETWEEN ? AND ?
     AND json_extract(raw_metadata_json,'$.company_code')=?`).all(source.id,job.start_at,job.end_at,job.symbol);
   const existing=new Set(),extra=[],matched=[];
+  const associations=period&&db.prepare("SELECT links_json FROM ct_association WHERE document_id=? ORDER BY seq DESC LIMIT 1");
   for(const d of known) {
+    if(associations) {
+      const links=JSON.parse(associations.get(d.id)?.links_json??"[]").filter(x=>x.role==="issuer");
+      valid(links.length<=1 && links.every(x=>x.entity_id===job.company_id));
+    }
     if(!byStamp.has(d.published_at)) {extra.push(d);continue;}
     const matches=(byStamp.get(d.published_at)||[]).filter(id=>!existing.has(id) &&
       (!d.serial||d.serial===keys.get(id).p.serialNumber) && (!d.entry||d.entry===keys.get(id).p.enterDate) && compared(d.title).endsWith(compared("："+keys.get(id).subject)));
     valid(matches.length>0);
     const exact=matches.find(id=>clean(d.title).endsWith(clean("："+keys.get(id).subject)));
-    if(!exact) {
+    if(changed) {
+      // pub describes MOPS routing today. Never feed a pub-only filing to
+      // the exchange parser. Every returned row needs its own exchange proof.
+      valid(matches.length===1 && !d.serial && !d.entry);
+      const row=dailyProof(db,job,d),name=clean(keys.get(matches[0]).name);
+      valid(name && name===clean(row["公司名稱"]??row.CompanyName) && name===clean(page.companyAbbreviation));
+    } else if(!exact) {
       valid(matches.length===1);
       dailyProof(db,job,d);
     }
@@ -140,6 +162,13 @@ async function fetchMonth({source,http,now},job,db,fetches) {
     matched.push(d);
   }
   verifyRepeats(db,job,extra,matched);
+  if(changed) {
+    valid(existing.size===keys.size);
+    if(!period.valid_from || !period.valid_to)
+      return createSourceResult({source,fetches,documents:[],startedAt:began,finishedAt:now(),
+        status:"partial",completeness:{status:"unknown"},warnings:["MOPS_ROWS_MATCHED_MARKET_PERIOD_UNKNOWN"],
+        counts:{upstream_item_count:keys.size,intentionally_skipped_count:existing.size,processed_item_count:0}});
+  }
   for(const [id,{p,name,clock,subject,date,stamp}] of keys) {
     if(existing.has(id)) continue;
     // Yield to the normal source when its deadline approaches. Re-enter via
@@ -147,7 +176,7 @@ async function fetchMonth({source,http,now},job,db,fetches) {
     if(job.deadline && Date.parse(now())+15000>=Date.parse(job.deadline)) break;
     const detail=await query(api+"_detail",p);
     const row=detail.data[0];
-    valid(detail.data.length===1 && row[0]===p.serialNumber && row[1]===date && row[2]===clock &&
+    valid(detail.data.length===1 && Array.isArray(row) && row[0]===p.serialNumber && row[1]===date && row[2]===clock &&
       clean(row[6])===clean(subject) && clean(row[9]));
     const item={"公司代號":job.symbol,"公司名稱":name,SecuritiesCompanyCode:job.symbol,CompanyName:name,
       "發言日期":date.replaceAll("/",""),"發言時間":String(Number(clock.replaceAll(":",""))),"主旨":subject,

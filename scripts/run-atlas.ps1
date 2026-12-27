@@ -65,10 +65,18 @@ while (Test-Path -LiteralPath $maintenance -PathType Leaf) {
     }
     Start-Sleep -Milliseconds 750
 }
-# The hidden Tray can inherit background I/O from an interactive launcher.
-# Normalize only its dedicated runner before spawning Node (and reader children).
-# CPU priority, user-wide settings and the Tray itself stay unchanged.
+# The Tray may pass background CPU and I/O priorities to its dedicated runner.
+# Restore ordinary scheduling here, before Node and its readers inherit them.
 if ($StartupGatePath) {
+    try {
+        $runner = [System.Diagnostics.Process]::GetCurrentProcess()
+        if ($runner.PriorityClass -in 'BelowNormal', 'Idle') {
+            $runner.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
+        }
+    }
+    catch {
+        Write-Warning "Atlas runner CPU priority normalization unavailable: $($_.Exception.Message)"
+    }
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($python -and $python.Source -notlike "*\WindowsApps\*") {
         & $python.Source -I -B -c "import os,psutil,sys; p=psutil.Process(os.getppid()); assert p.pid==int(sys.argv[1]); p.ionice(psutil.IOPRIO_NORMAL) if p.ionice()==psutil.IOPRIO_LOW else None" $PID

@@ -1,4 +1,4 @@
-import { projectEventGeography } from "../atlasPromotion.js";
+import { affectedCountryAssertions, indirectImpactEvidenceForRegion, projectEventGeography } from "../atlasPromotion.js";
 
 // Reader navigation groups. Membership is one-way: an EU issuer does not
 // imply a particular member state. The Middle East overlaps continents.
@@ -116,17 +116,11 @@ export function titleRegions(title) {
 // Read normalized document evidence and, when available, the published
 // event's geography. Only visible supporting documents can attest impacts.
 // A source's jurisdiction, language or relevance score alone is insufficient.
-export function readerGeo({ title, locationJson, affectedCountriesJson, locations = [], relevance = [], supportingSources = [] } = {}) {
+export function readerGeo({ sourceId, title, locationJson, affectedCountriesJson, locations = [], relevance = [], supportingSources = [] } = {}) {
   const direct = new Set(), related = new Set();
   addCountry(direct, decode(locationJson)?.country_code);
-  const affected = decode(affectedCountriesJson);
-  if (Array.isArray(affected)) {
-    for (const item of affected) {
-      const ref = item?.evidence_ref;
-      if (typeof ref !== "string" || !ref.trim() || ref.length > 500) continue;
-      if (item.impact === "direct") addCountry(direct, item.country_code);
-      if (item.impact === "indirect") addCountry(related, item.country_code);
-    }
+  for (const item of affectedCountryAssertions(sourceId, decode(affectedCountriesJson))) {
+    addCountry(item.impact === "direct" ? direct : related, item.country_code);
   }
   if (locations.length || relevance.length) {
     const entries = relevance.map(row => ({
@@ -136,6 +130,11 @@ export function readerGeo({ title, locationJson, affectedCountriesJson, location
     }));
     const geography = projectEventGeography(locations, entries, supportingSources);
     for (const code of geography.direct_countries) addCountry(direct, code);
+    for (const item of entries.flatMap(indirectImpactEvidenceForRegion)) {
+      if (supportingSources.some(doc => doc.id === item.document_id && doc.source_id === item.source_id)) {
+        addCountry(related, item.country_code);
+      }
+    }
   }
   // Mentioning an explicitly indirect target is not stronger evidence than
   // the structured assertion. An independent direct location still wins.

@@ -17,8 +17,8 @@ def read(path,sealed=False):
     return db
 def allrows(db,sql,*args):return [dict(row) for row in db.execute(sql,args)]
 def one(db,sql,*args):return db.execute(sql,args).fetchone()[0]
-def baseline(db):
-    windows={(r[0],day(r[1])) for r in db.execute("select source_id,start_at from ct_window where reason='DATED_DISCLOSURE_BATCH'")}
+def baseline(db,exclude_batches=True):
+    windows={(r[0],day(r[1])) for r in db.execute("select source_id,start_at from ct_window where reason='DATED_DISCLOSURE_BATCH'")} if exclude_batches else set()
     gaps=collections.defaultdict(lambda:collections.defaultdict(set))
     items=collections.defaultdict(set)
     for src,company,item,start,end in db.execute("""select d.source_id,i.company_id,d.item_id,d.requested_from,d.requested_to
@@ -63,7 +63,7 @@ def audit_history(db):
                 check((int(q["year"])+1911,int(q["month"]),int(q["firstDay"]),int(q["lastDay"]))==
                       (start.year,start.month,start.day,end.day),"range")
                 if w["reason"]=="no_identity_proof":
-                    check(r["code"]==406 and not w["next_at"],"empty")
+                    check(r["code"]==406 and r["message"]=="查無相符資料" and not w["next_at"],"empty")
                     empty+=1
                     continue
                 data=r["result"]
@@ -106,25 +106,76 @@ def resolution_batches(db,before):
     new=batches(db,"resolution_record r cross join resolution_scope s on s.scope=r.scope","r.seq>"+str(base))
     return dict(before=old,after=new)
 
-def sample(before,db):
-    gaps,items=baseline(before)
+def issuer_report(before,db):
+    capabilities=allrows(db,"select id,catchup_mode,coverage_json from sources")
+    latest={r["id"] for r in capabilities if r["catchup_mode"]=="latest_only"
+            and json.loads(r["coverage_json"]).get("guarantee")=="best_effort"}
+    batches={(src,day(t).isoformat()):run for src,t,run in db.execute("""
+        select source_id,start_at,run_id from ct_window where reason='DATED_DISCLOSURE_BATCH'
+        order by finished_at,run_id""")}
+    periods=collections.defaultdict(list)
+    for r in db.execute("""select * from ct_listing l where exchange in ('TWSE','TPEX')
+        and seq=(select max(seq) from ct_listing where company_id=l.company_id and security_id=l.security_id)"""):
+        periods[r["exchange"],r["symbol"]].append(r)
+    def bound(s):return datetime.fromisoformat(s+("T00:00:00+08:00" if len(s)==10 else ""))
+    def eligible(w):
+        rows=[r for r in periods["TWSE" if w["source_id"]=="twse-material-info" else "TPEX",w["symbol"]]
+              if (not r["valid_to"] or bound(r["valid_to"])>bound(w["start_at"])) and
+              (not r["valid_from"] or bound(r["valid_from"])<=bound(w["end_at"]))]
+        if len(rows)!=1:return False
+        r=rows[0]
+        return r["company_id"]==w["company_id"] and (r["active"] or r["valid_to"]) and (
+            not r["valid_from"] or bound(r["valid_from"])<=bound(w["start_at"])) and (
+            not r["valid_to"] or bound(r["valid_to"])>bound(w["end_at"]))
     proof={}
-    rows=allrows(db,"select * from ct_history_window order by end_at")
-    for w in rows:
-        for x in json.loads(w["days"]):
-            key=(w["source_id"],w["company_id"],x)
-            if proof.get(key)!="verified":proof[key]=w["reason"]
-    report={"as_of":now.isoformat(),"baseline":stamp,"source":{}}
-    for src,orig in items.items():
-        closed=collections.Counter()
-        open_items=set()
-        for (cid,x),ids in gaps[src].items():
-            reason=proof.get((src,cid,x),"no_proof_writer" if not src.endswith("-material-info") else
-                    "open_day" if x>=day(now.isoformat()).isoformat() else "unplanned_or_no_listing")
-            closed[reason]+=1
-            if reason!="verified":open_items.update(ids)
-        report["source"][src]=dict(items=len(orig),issuer_days=len(gaps[src]),
-              item_days=sum(len(z) for z in gaps[src].values()),still_unproven_items=len(open_items),days=closed)
+    unresolved=collections.defaultdict(set)
+    for w in db.execute("select * from ct_history_window order by end_at,finished_at"):
+        src,cid=w["source_id"],w["company_id"]
+        if w["reason"]=="no_identity_proof":
+            for x in json.loads(w["days"]):unresolved[src,cid,x].add(w["run_id"])
+        reason=w["reason"] if eligible(w) else "listing_conflict"
+        x=day(w["start_at"])
+        while x<=day(w["end_at"]):
+            key=src,cid,x.isoformat()
+            if proof.get(key,(None,))[0]!="verified":proof[key]=(reason,w["run_id"])
+            x+=timedelta(days=1)
+    def resolve(src,cid,x):
+        if (src,x) in batches:return "verified",batches[src,x],"batch"
+        if (src,cid,x) in proof:return (*proof[src,cid,x],"month")
+        if src.endswith("-material-info"):
+            return ("open_day" if x>=day(now.isoformat()).isoformat() else "unplanned_or_no_listing"),None,None
+        return ("no_proof_writer" if src in latest else "unverified_capability"),None,None
+    def summarize(population):
+        gaps,items=population
+        report={}
+        for src,orig in items.items():
+            closed=collections.Counter()
+            open_items=set()
+            evidence=[]
+            for (cid,x),ids in gaps[src].items():
+                reason,run,kind=resolve(src,cid,x)
+                closed[reason]+=1
+                if reason!="verified":open_items.update(ids)
+                evidence.append(dict(company=cid,date=x,status=reason,run=run,via=kind,items=len(ids)))
+            report[src]=dict(items=len(orig),issuer_days=len(evidence),evidence=evidence,
+                item_days=sum(map(len,gaps[src].values())),still_unproven_items=len(open_items),days=closed)
+        return report
+    evidence=[]
+    for key,runs in unresolved.items():
+        result,run,kind=resolve(*key)
+        evidence.append(dict(source=key[0],company=key[1],date=key[2],requests=sorted(runs),
+            status=result,via=kind if result=="verified" else None,run=run))
+    fixed,current=summarize(baseline(before)),summarize(baseline(db,False))
+    return dict(as_of=now.isoformat(),baseline=stamp,source=fixed,
+                current_requests=current,identity_days=evidence,
+                identity_totals=collections.Counter(x["via"] or x["status"] for x in evidence),
+                capabilities=[r for r in capabilities if r["id"] in fixed or r["id"] in current])
+
+def sample(before,db):
+    report=issuer_report(before,db)
+    if "--issuer-only" in sys.argv:
+        if "--audit" in sys.argv:report["archive_proof"]=audit_history(db)
+        return report
     report["jobs"]=allrows(db,"""select source_id,reason,count(*) windows,max(attempt) attempts,
       min(next_at) next,max(finished_at) last from ct_history_window group by 1,2""")
     report["clock"]=allrows(db,"select * from ct_history_clock")
@@ -199,4 +250,5 @@ def sample(before,db):
 with closing(read(old,True)) as before,closing(read(Path(initial["main"]))) as db:
     result=sample(before,db)
     Path(sys.argv[2]).write_text(json.dumps(result,indent=2))
-    print(result["current"],result["rates"],result["jobs"])
+    if "--issuer-only" in sys.argv:print(result["identity_totals"],result.get("archive_proof",{}))
+    else:print(result["current"],result["rates"],result["jobs"])

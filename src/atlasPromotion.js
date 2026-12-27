@@ -131,10 +131,15 @@ export function deriveRegionalRelevance(event, documents, evaluatedAt = new Date
   for (const document of documents || []) {
     // Only normalized, explicit assertions qualify. Opaque provider country names,
     // source scopes and topical mentions never establish an affected country.
-    for (const impact of structuredDirectImpacts(document)) {
-      if (byRegion.has(impact.country_code)) {
-        addEvidence(byRegion.get(impact.country_code), 1, "explicit_affected_country", impact);
-      }
+    for (const assertion of affectedCountryAssertions(document.source_id, document.raw_metadata?.affected_countries)) {
+      const { country_code, impact, evidence_ref } = assertion;
+      const direct = impact === "direct";
+      const evidence = { type: direct ? "direct_impact" : "indirect_impact",
+        document_id: document.id, source_id: document.source_id, country_code, evidence_ref };
+      if (!validImpact(evidence)) continue;
+      if (!byRegion.has(country_code)) byRegion.set(country_code, emptyRegion(country_code));
+      addEvidence(byRegion.get(country_code), direct ? 1 : 0.75,
+        direct ? "explicit_affected_country" : "explicit_indirect_country", evidence);
     }
     const scopes = new Set([
       ...(document.source_countries || []).map(normalizeRegion),
@@ -183,10 +188,17 @@ function emptyRegion(regionCode) {
   return { region_code: regionCode, score: 0, reason_codes: [], evidence: [] };
 }
 
+const evidenceKeys = new WeakMap();
 function addEvidence(entry, score, reason, evidence) {
   entry.score = Math.max(entry.score, score);
   if (!entry.reason_codes.includes(reason)) entry.reason_codes.push(reason);
-  if (!entry.evidence.some((item) => JSON.stringify(item) === JSON.stringify(evidence))) entry.evidence.push(evidence);
+  if (!evidenceKeys.has(entry)) evidenceKeys.set(entry, new Set());
+  const keys = evidenceKeys.get(entry);
+  const key = JSON.stringify(evidence);
+  if (!keys.has(key)) {
+    keys.add(key);
+    entry.evidence.push(evidence);
+  }
 }
 
 function normalizeRegion(value) {
@@ -200,21 +212,67 @@ export function countriesForRegions(regions) {
   return [...new Set(regions.flatMap(region => region === "EAST_ASIA" ? EAST_ASIA_REGIONS : [region]))];
 }
 
-export function isDirectImpactEvidence(evidence) {
-  return evidence?.type === "direct_impact" && /^[A-Z]{2}$/.test(evidence.country_code || "")
-    && typeof evidence.document_id === "string" && Boolean(evidence.document_id)
-    && typeof evidence.source_id === "string" && Boolean(evidence.source_id)
-    && typeof evidence.evidence_ref === "string" && evidence.evidence_ref.trim().length > 0
-    && evidence.evidence_ref.length <= 500;
+// ISO 3166-1 pairs, independent of the reader's navigation groups.
+const isoPairs = `ABWAW AFGAF AGOAO AIAAI ALAAX ALBAL ANDAD AREAE ARGAR ARMAM ASMAS ATAAQ ATFTF ATGAG AUSAU AUTAT AZEAZ
+BDIBI BELBE BENBJ BESBQ BFABF BGDBD BGRBG BHRBH BHSBS BIHBA BLMBL BLRBY BLZBZ BMUBM BOLBO BRABR BRBBB BRNBN BTNBT BVTBV BWABW
+CAFCF CANCA CCKCC CHECH CHLCL CHNCN CIVCI CMRCM CODCD COGCG COKCK COLCO COMKM CPVCV CRICR CUBCU CUWCW CXRCX CYMKY CYPCY CZECZ
+DEUDE DJIDJ DMADM DNKDK DOMDO DZADZ ECUEC EGYEG ERIER ESHEH ESPES ESTEE ETHET FINFI FJIFJ FLKFK FRAFR FROFO FSMFM
+GABGA GBRGB GEOGE GGYGG GHAGH GIBGI GINGN GLPGP GMBGM GNBGW GNQGQ GRCGR GRDGD GRLGL GTMGT GUFGF GUMGU GUYGY
+HKGHK HMDHM HNDHN HRVHR HTIHT HUNHU IDNID IMNIM INDIN IOTIO IRLIE IRNIR IRQIQ ISLIS ISRIL ITAIT JAMJM JEYJE JORJO JPNJP
+KAZKZ KENKE KGZKG KHMKH KIRKI KNAKN KORKR KWTKW LAOLA LBNLB LBRLR LBYLY LCALC LIELI LKALK LSOLS LTULT LUXLU LVALV
+MACMO MAFMF MARMA MCOMC MDAMD MDGMG MDVMV MEXMX MHLMH MKDMK MLIML MLTMT MMRMM MNEME MNGMN MNPMP MOZMZ MRTMR MSRMS MTQMQ MUSMU MWIMW MYSMY MYTYT
+NAMNA NCLNC NERNE NFKNF NGANG NICNI NIUNU NLDNL NORNO NPLNP NRUNR NZLNZ OMNOM PAKPK PANPA PCNPN PERPE PHLPH PLWPW PNGPG POLPL PRIPR PRKKP PRTPT PRYPY PSEPS PYFPF
+QATQA REURE ROURO RUSRU RWARW SAUSA SDNSD SENSN SGPSG SGSGS SHNSH SJMSJ SLBSB SLESL SLVSV SMRSM SOMSO SPMPM SRBRS SSDSS STPST SURSR SVKSK SVNSI SWESE SWZSZ SXMSX SYCSC SYRSY
+TCATC TCDTD TGOTG THATH TJKTJ TKLTK TKMTM TLSTL TONTO TTOTT TUNTN TURTR TUVTV TWNTW TZATZ UGAUG UKRUA UMIUM URYUY USAUS UZBUZ VATVA VCTVC VENVE VGBVG VIRVI VNMVN VUTVU WLFWF WSMWS YEMYE ZAFZA ZMBZM ZWEZW`;
+const isoCodes = new Map(isoPairs.split(/\s+/).map(pair => [pair.slice(0,3), pair.slice(3)]));
+export function iso3ToIso2(value) {
+  return typeof value === "string" ? isoCodes.get(value.trim().toUpperCase()) ?? null : null;
+}
+const countries = new Set(isoCodes.values());
+const validRef = ref => typeof ref === "string" && ref.trim().length > 0 && ref.length <= 500;
+
+// Preserve the original array and its offsets. Only GDACS explicitly defines
+// these provider records as affected countries. Never parse a label or a tag.
+export function affectedCountryAssertions(sourceId, items) {
+  if (!Array.isArray(items)) return [];
+  const result = [];
+  const providerCountries = new Set();
+  for (const [index, item] of items.entries()) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if ("impact" in item || "country_code" in item || "evidence_ref" in item) {
+      if (countries.has(item.country_code) && ["direct","indirect"].includes(item.impact) && validRef(item.evidence_ref)) {
+        result.push({ country_code: item.country_code, impact: item.impact, evidence_ref: item.evidence_ref });
+      }
+      continue;
+    }
+    if (sourceId !== "gdacs-events") continue;
+    const iso2 = typeof item.iso2 === "string" ? item.iso2.trim().toUpperCase() : null;
+    const mapped = iso3ToIso2(item.iso3);
+    if ((item.iso2 != null && !countries.has(iso2)) || (item.iso3 != null && !mapped)
+        || (iso2 && mapped && iso2 !== mapped) || !(iso2 || mapped)) continue;
+    const code = iso2 || mapped;
+    if (providerCountries.has(code)) continue;
+    providerCountries.add(code);
+    result.push({ country_code: code, impact: "direct", evidence_ref: `properties.affectedcountries[${index}]` });
+  }
+  return result;
 }
 
-function structuredDirectImpacts(document) {
-  const impacts = document.raw_metadata?.affected_countries;
-  if (!Array.isArray(impacts)) return [];
-  return impacts.filter(item => item && typeof item === "object" && item.impact === "direct")
-    .map(item => ({ type: "direct_impact", country_code: item.country_code,
-      document_id: document.id, source_id: document.source_id, evidence_ref: item.evidence_ref }))
-    .filter(isDirectImpactEvidence);
+function validImpact(evidence) {
+  return countries.has(evidence?.country_code)
+    && typeof evidence.document_id === "string" && Boolean(evidence.document_id)
+    && typeof evidence.source_id === "string" && Boolean(evidence.source_id)
+    && validRef(evidence.evidence_ref);
+}
+
+export function isDirectImpactEvidence(evidence) {
+  return evidence?.type === "direct_impact" && validImpact(evidence);
+}
+
+export function indirectImpactEvidenceForRegion(entry) {
+  if (!(Number(entry.score) > 0) || !Array.isArray(entry.reason_codes)
+      || !entry.reason_codes.includes("explicit_indirect_country") || !Array.isArray(entry.evidence)) return [];
+  return entry.evidence.filter(item => item?.type === "indirect_impact" && validImpact(item) && item.country_code === entry.region_code);
 }
 
 export function projectEventGeography(locations, relevance, supportingSources) {

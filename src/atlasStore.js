@@ -1718,7 +1718,9 @@ class AtlasStore {
         entry.region_code,
         entry.score,
         JSON.stringify(entry.reason_codes || []),
-        boundedJson(entry.evidence || [], 16000),
+        // SQL direct-impact matching requires an array of supporting IDs.
+        // A large event is still evidence, never a truncation envelope.
+        JSON.stringify(entry.evidence || []),
         entry.method,
         entry.version,
         entry.evaluated_at
@@ -1801,9 +1803,10 @@ class AtlasStore {
       ORDER BY s.enabled DESC, s.name
     `).all();
     const recovery = recoveryRows(this.db);
+    const observedAt = Date.now();
     return rows.map(row => ({
       id: row.id, domains: parseJson(row.domains_json, []),
-      enabled: Boolean(row.enabled), cadence_ms: Number(row.cadence_ms), health: sourceHealth(row, recovery.get(row.id))
+      enabled: Boolean(row.enabled), cadence_ms: Number(row.cadence_ms), health: sourceHealth(row, recovery.get(row.id), observedAt)
     }));
   }
 
@@ -1829,7 +1832,8 @@ class AtlasStore {
       ORDER BY s.enabled DESC, s.name
     `).all();
     const recovery = recoveryRows(this.db);
-    return rows.map(row => sourceRow(row, recovery.get(row.id) || null));
+    const observedAt = Date.now();
+    return rows.map(row => sourceRow(row, recovery.get(row.id) || null, observedAt));
   }
 
   listDocuments(filters = {}) {
@@ -3136,10 +3140,10 @@ const completedRunHealth = `(SELECT f.status FROM source_runs f WHERE f.source_i
   (SELECT f.error_message FROM source_runs f WHERE f.source_id=s.id AND f.status<>'running'
     AND f.finished_at IS NOT NULL AND f.trigger_kind<>'issuer_history' ORDER BY f.started_at DESC LIMIT 1) AS completed_error`;
 
-function sourceHealth(row, recovery) {
+function sourceHealth(row, recovery, observedAt = Date.now()) {
   const effective = row.last_status==="running" ? row.completed_status : row.last_status;
   const lastSuccess = Date.parse(row.last_success_at || "");
-  const ageMs = Number.isFinite(lastSuccess) ? Math.max(0, Date.now() - lastSuccess) : null;
+  const ageMs = Number.isFinite(lastSuccess) ? Math.max(0, observedAt - lastSuccess) : null;
   const freshnessStatus = !Number.isFinite(lastSuccess)
     ? "missing"
     : ageMs > Math.max(60_000, Number(row.cadence_ms || 0)) * 2
@@ -3162,11 +3166,12 @@ function sourceHealth(row, recovery) {
     last_checked_at: row.last_checked_at || null,
     last_success_at: row.last_success_at || null,
     last_error: (row.last_status==="running" ? row.completed_error : row.last_error) || null,
-    last_gap_status: recovery?.gap_status === "unknown" ? "unknown" : row.last_gap_status || "none"
+    last_gap_status: recovery?.gap_status === "unknown" || recovery?.first_gap_at || recovery?.unresolved_windows
+      ? "unknown" : recovery?.gap_status === "recovering" ? "recoverable_partial" : row.last_gap_status || "none"
   };
 }
 
-function sourceRow(row, recovery) {
+function sourceRow(row, recovery, observedAt) {
   return {
     recovery,
     id: row.id,
@@ -3190,7 +3195,7 @@ function sourceRow(row, recovery) {
     cadence_ms: Number(row.cadence_ms),
     timeout_ms: Number(row.timeout_ms),
     health: {
-      ...sourceHealth(row, recovery),
+      ...sourceHealth(row, recovery, observedAt),
       expected_next_at: row.next_due_at || null,
       last_failure_at: row.last_failure_at || null,
       last_item_count: Number(row.last_item_count || 0),

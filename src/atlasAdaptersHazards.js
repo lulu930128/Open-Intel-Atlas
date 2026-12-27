@@ -1,4 +1,5 @@
 import { windowResult } from "./atlasRecovery.js";
+import { iso3ToIso2 } from "./atlasPromotion.js";
 import { asArray, canonicalizeUrl, cleanText, contentHash, safeNumber, toIsoTimestamp } from "./core/utils.js";
 import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems, readTag, walkObjects } from "./atlasParsers.js";
@@ -594,7 +595,12 @@ function gdacsCountries(item, affected) {
     if (name) tags.add(name);
   }
   // Affected countries are not ordered by the location of the centroid.
-  const countryCode = iso3ToIso2(primary) || (matches.size === 1 ? [...matches][0] : null);
+  const mapped = iso3ToIso2(primary);
+  // A moving cyclone may have left its origin. For a fire with a provider
+  // footprint, retain the existing requirement for a consistent member.
+  const conflict = matches.size > 1 || (matches.size && !matches.has(mapped));
+  const outsideFire = item.eventtype === "WF" && affected.length && !matches.has(mapped);
+  const countryCode = conflict || outsideFire ? null : mapped;
   return { tags, countryCode };
 }
 
@@ -665,7 +671,8 @@ async function fetchGdacs({ source, http, now }) {
         rawMetadata: {
           // A new episode replaces the previous set of country and alert tags.
           revision_hash: contentHash(JSON.stringify([title, summary, labels, location, origin,
-            item.episodeid, item.alertscore, item.severitydata])),
+            item.episodeid, item.alertscore, item.severitydata, affected])),
+          primary_iso3: gdacsText(item.iso3)?.toUpperCase() ?? null,
           episode_id: item.episodeid ?? null,
           event_eligible: true,
           event_type: item.eventtype,
@@ -977,25 +984,4 @@ function resolveOfficialUrl(value, baseUrl) {
   } catch {
     return null;
   }
-}
-
-function iso3ToIso2(value) {
-  return {
-    USA: "US",
-    TWN: "TW",
-    CHN: "CN",
-    JPN: "JP",
-    KOR: "KR",
-    GBR: "GB",
-    DEU: "DE",
-    FRA: "FR",
-    ITA: "IT",
-    IND: "IN",
-    IDN: "ID",
-    PHL: "PH",
-    AUS: "AU",
-    CAN: "CA",
-    MEX: "MX",
-    BRA: "BR"
-  }[String(value || "").toUpperCase()] || null;
 }

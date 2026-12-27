@@ -2,10 +2,21 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { redactUrl } from "./core/utils.js";
 
+// Never echo arbitrary error.code, messages, response excerpts or URL paths.
+const transportCodes = new Set([
+  "ECONNRESET","ECONNREFUSED","ECONNABORTED","ETIMEDOUT","ENETUNREACH","EHOSTUNREACH",
+  "ENOTFOUND","EAI_AGAIN","EPIPE","EADDRNOTAVAIL","EACCES","EPROTO","ABORT_ERR",
+  "UND_ERR_CONNECT_TIMEOUT","UND_ERR_HEADERS_TIMEOUT","UND_ERR_BODY_TIMEOUT","UND_ERR_SOCKET",
+  "UND_ERR_RES_CONTENT_LENGTH_MISMATCH","ERR_TLS_CERT_ALTNAME_INVALID","CERT_HAS_EXPIRED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT","SELF_SIGNED_CERT_IN_CHAIN","UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY","ERR_TLS_HANDSHAKE_TIMEOUT"
+]);
+
 export class SourceHttpError extends Error {
   constructor(message, details = {}) {
     super(message);
     this.name = "SourceHttpError";
+    this.code = transportCodes.has(details.code) ? details.code : null;
     this.status = details.status ?? null;
     this.url = details.url ?? null;
     this.retryable = details.retryable ?? false;
@@ -23,7 +34,8 @@ export function createHttpClient(config) {
 
 async function request(url, options, config) {
   const requestUrl = String(url);
-  const safeUrl = redactUrl(requestUrl);
+  const parsed = URL.parse(requestUrl);
+  const safeUrl = ["http:","https:"].includes(parsed?.protocol) ? parsed.origin + "/" : "source";
   const timeoutMs = options.timeoutMs || config.timeoutMs;
   const retries = Number.isFinite(options.retries) ? options.retries : 1;
   let lastError;
@@ -51,7 +63,7 @@ async function request(url, options, config) {
 
       if (response.status === 304) {
         return {
-          url: safeUrl,
+          url: redactUrl(requestUrl),
           status: 304,
           contentType: response.headers.get("content-type") || null,
           etag: response.headers.get("etag") || options.headers?.["If-None-Match"] || null,
@@ -98,8 +110,8 @@ async function request(url, options, config) {
       if (options.parse === "json") {
         try {
           data = JSON.parse(text.replace(/^\uFEFF/, ""));
-        } catch (error) {
-          throw new SourceHttpError(`Invalid JSON from ${safeUrl}: ${error.message}`, {
+        } catch {
+          throw new SourceHttpError(`Invalid JSON from ${safeUrl}`, {
             status: response.status,
             url: safeUrl,
             retryable: false
@@ -112,7 +124,7 @@ async function request(url, options, config) {
       // The configured transport byte limit above still applies to every response.
       const rawPayload = options.archiveCompleteArtifact ? rawText : rawText.slice(0, config.rawPayloadBytes);
       return {
-        url: safeUrl,
+        url: redactUrl(requestUrl),
         status: response.status,
         contentType: response.headers.get("content-type") || null,
         etag: response.headers.get("etag") || null,
@@ -142,13 +154,13 @@ function normalizeError(error, url) {
   }
 
   if (error?.name === "AbortError") {
-    return new SourceHttpError(`Request timed out: ${url}`, { url, retryable: true });
+    return new SourceHttpError(`Request timed out: ${url}`, { url, code:"ETIMEDOUT", retryable: true });
   }
 
-  const errorCode = error?.cause?.code || error?.code || null;
-  const message = errorCode ? `Request failed (${errorCode}): ${url}` : error?.message || `Request failed: ${url}`;
+  const code = [error?.cause?.code, error?.code].find(value => transportCodes.has(value));
+  const message = code ? `Request failed (${code}): ${url}` : `Request failed: ${url}`;
   return new SourceHttpError(message, {
-    url,
+    url, code,
     retryable: true
   });
 }
@@ -187,7 +199,7 @@ export function createWorkerHttpClient({timeoutMs, userAgent, maxResponseBytes, 
       try {
         // Only options consumed by request() cross the thread boundary.
         const {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,headers} = options;
-        const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,mopsQuery:options.mopsQuery,
+        const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,redirect:options.redirect,mopsQuery:options.mopsQuery,
           headers:headers && Object.fromEntries(Object.entries(headers).map(([k,v])=>[k,String(v)]))};
         pending.set(id,{method,resolve,reject});
         worker.postMessage({id,method,url:String(url),options:requestOptions});

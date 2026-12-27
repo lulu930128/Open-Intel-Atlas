@@ -111,6 +111,15 @@ NCDR、氣象署天氣警特報與美國 NWS 警報以文件的 `published_at` �
 
 Target-based sources 在 Source `health.targets` 另外公開 `registered`、`enabled`、`failed` 與 `latest_success_at` 摘要。Company snapshot 的 `coverage.general_news` 使用 company-specific target state，並公開 rolling 30-day `document_count`。來源健康不能替未執行的 target 宣告 current。
 
+### 來源狀態與查詢範圍
+
+`GET /api/v1/sources?profile=source_status_v1` 與 MCP `atlas.sources.status` 共用 `coverage.scope=source_registry_health`。以 `registry_domain` 內啟用的 `expected_sources` 為分母，null 表示全域。停用另列。以下各軸分別對帳，不跨軸加總。
+
+- `healthy_sources`、`degraded_sources`、`failed_sources`、`unknown_sources` 依最近完成輪次判定。進行中看 `health.last_fetch_status`。簡報的 `source_health.usable` 保留下游相容語意，另列 healthy 與 degraded。舊版來源 ok 須 healthy 且 current。
+- `successful_sources` 與 `ever_successful_sources` 均計有 `last_success_at` 的來源，沿用 success 或 partial。時效另看 `current_sources`、`stale_sources`、`missing_sources`。
+- `collection_gaps` 依 `health.last_gap_status` 分列 none、bounded、recoverable_partial、unrecoverable、unknown。`gap_unknown_sources` 同 unknown。none 僅指未報缺口。全數健康、曾成功、時效 current 且均無已報缺口才可在此範圍回 full。無曾成功來源為 missing，其餘為 partial。逐源警告含 SOURCE_DEGRADED 與 SOURCE_GAP_UNKNOWN。
+- `history_coverage.status`、`filter_coverage.status` 均為 unknown。歷史連續區間另查 recovery。提供 query_scope 時另有 QUERY_COVERAGE_UNKNOWN。閱讀頁的統計範圍見 [OLA Reader R4](#ola-reader-r4)。
+
 下列管理介面仍在規劃中。
 
 | Method / Path | 用途 | 狀態 |
@@ -339,6 +348,12 @@ Rerun dry-run must show zero changes. Originals, source runs and observations ar
 
 coverage.progress 區分 traversed、drained、deferred 和 archive_pending。歷史查詢省略現在的進度。last_check.coverage 描述這次比較範圍，history_complete 保留歷史缺口。evidence 為來源識別與定位資料，後補的 legacy_current_only 不能證明早期狀態。on_time 目前保留空值。
 
+清單與詳情的查核列依 [追蹤查核](../../src/entities/tracking.js) 回傳 `last_check.coverage`。無適用查核時 last_check 為 null，異動列表不附查核內容。新查核在原 requested_from、requested_to 和 reason 之外增加下列可空欄位，舊紀錄可能省略。判斷本次是否完成仍看 required_scope_complete。
+
+- `first_uncovered_at` 是請求區間內第一個未連續覆蓋的時間，從起點或已證終點下一毫秒算起，格式為 UTC ISO。區間已覆蓋時為 null，即使仍有其他查核阻礙。
+- `proof_status` 描述該處的證據狀態。交易所來源可為 open_day、awaiting_history、listing_conflict 或對應歷史窗的終態原因，如 no_identity_proof、market_period_unknown。無整日證明能力的來源可為 no_proof_writer。null 表示已覆蓋或此處無額外診斷，不能單獨推論零公告。
+- `proof_run_id` 指向該缺口對應的已結束歷史窗 run，可能是未能核身的回應。無對應 run 或請求區間已覆蓋時為 null。實際用來證明連續範圍的 run 仍看 effective_runs。台灣發行人依台北日與掛牌有效期核對，部分證據不推展到整月。
+
 沿用相同參數與 pagination.next_cursor。異動用 coverage.upper_sequence 固定上界，最後一頁才將 through_sequence 用作下一輪 after_sequence。游標經 24 小時失效或範圍不同時，409 cursor_expired_rebuild_from_sequence_0 表示從序號 0 重建。原 changes 不會回傳 ct_revision。
 
 ## 主題、完整時間軸與個人關注
@@ -355,4 +370,10 @@ MOPS 歷史重大訊息透過既有採集器、HTTP worker 與 raw 管線，只�
 
 [R4 對接契約](../agent-runs/OLA-Reader-R4-Contract.md) 補充 reader=true 的 GET timeline 與私有 POST timeline，後者只讀。公開 atlas_timeline 可用 reader、category、regions、includeRelated，無 watchId 或個人清單。沿用單一能力層與唯讀程序。未傳 R4 條件的 P16 使用原模式，舊版單筆靜音仍可檢視。R4 的單筆與聯集均排除靜音，啟用關注與全域條件分別求值後取交集。
 
-投影 1.2.0 的 reader_rows 隨 topic_projection 在同一交易更新。顯示資格、時效與內容用途先於事件去重。時間序以 sortAt、documentId 由新到舊，僅第一頁計算精確總數，後續按複合鍵續讀。新增資料由 revision 上界排除，投影修訂、事件重組、地區或來源變更可能令其他篩選的游標也失效，409 時整批重讀。titleRegions 僅說明標題中的直接線索，directRegions 另含結構化地點與有證據的直接對象。relatedRegions 要求明確間接證據。無證據不按來源或語言推定。日期精度只保留日期，不能用 sortAt 宣稱發稿時刻。新聞焦點分數不參與 Event 發布、領域分類或 OMI。
+投影 1.2.0 的 reader_rows 隨 topic_projection 在同一交易更新。顯示資格、時效與內容用途先於事件去重。時間序以 sortAt、documentId 由新到舊，首頁計算精確總數，穩定續頁沿用快照。新增資料由 revision 上界排除，投影修訂、事件重組、地區或來源變更可能觸發重驗，409 時整批重讀。日期精度只保留日期，不能用 sortAt 宣稱發稿時刻。新聞焦點分數不參與 Event 發布、領域分類或 OMI。
+
+R4 timeline Page 的 `coverage.scope=reader_page`。category 為請求指定值或 null，returned 是本頁 items 筆數，classified 是其中具至少一個分類的筆數，多分類仍只計一次。完整性 status 固定 unknown，coverage.warnings 含 QUERY_COVERAGE_UNKNOWN。索引未就緒另含 INDEX_NOT_READY。`index.ready` 只描述投影狀態。countsOnly 與 P16 原頁面維持原契約。
+
+[地區投影](../../src/documents/readerGeo.js) 的 directRegions 含標題直接線索、結構化地點及有證據的直接受影響對象。relatedRegions 僅收明示間接影響，重疊時直接優先，篩選預設只用直接，includeRelated=true 才納入間接。事件層須核對支持文件與來源。來源國、語言、標籤和相關分數本身不能證明受影響地區。
+
+[事件地理證據](../../src/atlasPromotion.js) 區分主地點與受影響國。GDACS 的 properties.affectedcountries 依有效 ISO 二碼或三碼識別，兩碼系統互相矛盾或僅有國名時不採用，重複國家保留首個有效陣列位置。通用結構須具有效 country_code、direct 或 indirect 的 impact 與非空 evidence_ref。僅直接證據進入 geography.affected_countries，無證據時狀態為 unknown。間接證據不改寫事件地點或 country 篩選。

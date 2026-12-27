@@ -136,28 +136,62 @@ function articleCredit(def, item) {
   return { author, summary, local: true };
 }
 
-function projectItem(def, source, item, fetchedAt, matchTitle) {
-  // Undefined marks feed drift/malformed rows. Null means ineligible by policy.
+// Replay the validation decision without retaining untrusted strings, third
+// party material, URL components or bylines. Precedence matches projection.
+export function publisherDisposition(facts) {
+  const reject = reason => ({ outcome:"rejected", reason });
+  const skip = reason => ({ outcome:"excluded", reason });
+  if (!facts.has_date) return reject("time_missing");
+  if (facts.age_ms === null) return reject("time_invalid");
+  if (!facts.zoned) return reject("time_zone_missing");
+  if (facts.age_ms < 0) return reject("time_future");
+  if (facts.age_ms > 7 * 86400000) return skip("outside_window");
+  if (!facts.title_length) return reject("title_missing");
+  if (facts.title_length >= 1000) return reject("title_limit");
+  if (!facts.has_link) return reject("url_missing");
+  if (facts.link_length >= 2000) return reject("url_limit");
+  if (!facts.parsed) return reject("url_invalid");
+  if (facts.credentials) return reject("url_credentials");
+  if (!facts.https) return reject("url_protocol");
+  if (!facts.allowed_origin) return reject("url_origin");
+  if (facts.unapproved_query) return reject("url_query");
+  if (facts.fragment) return reject("url_fragment");
+  if (facts.root) return reject("url_root");
+  if (facts.other_edition) return skip("other_edition");
+  if (facts.restricted) return skip("rights_policy");
+  return null;
+}
+
+function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
   const time = toIsoTimestamp(item.publishedAt);
-  if (!time || time > fetchedAt || !/(?:Z|GMT|UTC|[+-]\d\d:?\d\d)$/i.test(item.publishedAt)) return undefined;
-  // A feed may retain old articles syndicated from other sites. An out-of-
-  // window entry is ineligible before its publisher is considered.
-  if (Date.parse(fetchedAt) - Date.parse(time) > 7 * 86400000) return null;
   const url = def.id === "twse-news" && /^\/rwd\/zh\/news\/newsDetail\/[a-z0-9]+$/i.test(item.link)
     ? URL.parse(item.link, def.homepage) : URL.parse(item.link);
   if (url?.protocol === "http:" && ["tw-trade-press", "boj-news"].includes(def.id)) url.protocol = "https:";
   const tradeLink = def.id === "tw-trade-press" && url && /^\/Pages\/Detail\.aspx\?nodeid=40&pid=\d+$/i.test(url.pathname + url.search);
   const linked = url?.protocol === "https:" && !url.port && def.linkedHosts?.includes(url.hostname);
-  if (!item.title || item.title.length >= 1000 || !url || (!linked && url.origin !== new URL(def.homepage).origin)
-      || url.username || url.password || (url.search && !tradeLink) || url.hash || url.pathname === "/") return undefined;
-  // Leave finance, international and military URLs to the dedicated editions.
-  if (def.id === "ltn-latest" && (url.hostname === "ec.ltn.com.tw" || /^\/news\/(world|def)\//.test(url.pathname))) return null;
-  // CNA sometimes includes /news/afe stories in its technology feed. Preserve
-  // the original company-title matcher and canonical owner in cna-finance.
-  if (def.rights === "cna" && !/^\/news\/(?!afe\/)[a-z]+\/\d+\.aspx$/i.test(url.pathname)) return null;
-  if (def.id === "uk-fcdo" && !/^\/government\/(?:speeches|news)\//.test(url.pathname)) return null;
-  const credit = articleCredit(def, item);
-  if (!credit) return null;
+  const facts = {
+    has_date: Boolean(item.publishedAt), age_ms: time ? Date.parse(fetchedAt)-Date.parse(time) : null,
+    zoned: /(?:Z|GMT|UTC|[+-]\d\d:?\d\d)$/i.test(item.publishedAt),
+    title_length: item.title?.length || 0, has_link: Boolean(item.link), link_length:item.link?.length || 0,
+    parsed: Boolean(url),
+    credentials: Boolean(url?.username || url?.password), https: url?.protocol === "https:",
+    allowed_origin: Boolean(linked || url?.origin === new URL(def.homepage).origin),
+    unapproved_query: Boolean(url?.search && !tradeLink), fragment: Boolean(url?.hash), root: url?.pathname === "/",
+    other_edition: Boolean(url && (
+      (def.id === "ltn-latest" && (url.hostname === "ec.ltn.com.tw" || /^\/news\/(world|def)\//.test(url.pathname))) ||
+      (def.rights === "cna" && !/^\/news\/(?!afe\/)[a-z]+\/\d+\.aspx$/i.test(url.pathname)) ||
+      (def.id === "uk-fcdo" && !/^\/government\/(?:speeches|news)\//.test(url.pathname))))
+  };
+  let decision = publisherDisposition(facts);
+  const credit = decision ? null : articleCredit(def,item);
+  if (!decision && !credit) {
+    facts.restricted = true;
+    decision = publisherDisposition(facts);
+  }
+  if (decision) {
+    Object.assign(audit, decision, { facts });
+    return null;
+  }
   const updatedOnly = def.atom && !readTag(item.raw, "published");
   return createIntelDocument(source, {
     externalId: item.link, canonicalUrl: url.href, title: item.title, summary: credit.summary,
@@ -244,32 +278,48 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   if (!/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
   const items = parseFeedItems(response.data);
   if (!items.length) throw new Error("No parseable newsroom entries");
-  const selected = items.slice(0, def.discovery ? 50 : 40);
   const international = def.id === "yahoo-tw-international";
+  const videoKey = item => JSON.stringify([item.link,toIsoTimestamp(item.publishedAt)]);
+  const current = international && new Set(items.map(videoKey));
   const replay = international ? pendingVideos.filter(i => videoCandidate(i,finishedAt) &&
-    !selected.some(item => item.link===i.link && toIsoTimestamp(item.publishedAt)===i.publishedAt)) : [];
-  const rows = [...selected,...replay];
+    !current.has(videoKey(i))) : [];
+  const rows = [...items,...replay];
   const {evidence,limited,retryAfterAt} = international ? await resolveVideoTitles(rows,http,finishedAt) : {};
   const unresolved = [];
-  const projected = rows.map(item => {
+  const audit = rows.map(()=>({}));
+  const projected = rows.map((item,index) => {
     const candidate = international && videoCandidate(item,finishedAt);
     const match = candidate && evidence.get(item.link);
     if (!match || candidate.publishedAt!==match.publishedAt) {
       if (candidate) unresolved.push(candidate);
-      return projectItem(def,source,item,finishedAt,matchTitle);
+      return projectItem(def,source,item,finishedAt,matchTitle,audit[index]);
     }
-    const doc = projectItem(def,source,{...item,title:match.title},finishedAt,matchTitle);
+    const doc = projectItem(def,source,{...item,title:match.title},finishedAt,matchTitle,audit[index]);
     if (doc) doc.raw_metadata.title_evidence = {kind:"yahoo_video_sitemap",url:match.url,
       sha256:match.sha256, published_at:match.publishedAt, rss_title_missing:true,
       ...(item.originalRawId && {original_raw_id:item.originalRawId})};
     return doc;
   });
-  const malformed = projected.filter(item => item === undefined).length;
-  if (malformed === projected.length && !unresolved.length) throw new Error("Newsroom feed has no valid dated publisher links");
   const documents = dedupeDocuments(projected);
+  const accepted = new Set(documents);
+  const exceptions = [];
+  const reasons = new Map();
+  const counts = {accepted:documents.length,excluded:0,duplicate:0,rejected:0};
+  for (const [index,doc] of projected.entries()) {
+    if (accepted.has(doc)) continue;
+    const entry = audit[index];
+    if (doc) Object.assign(entry,{outcome:"duplicate",reason:"duplicate_document"});
+    counts[entry.outcome]++;
+    reasons.set(entry.reason,(reasons.get(entry.reason) || 0)+1);
+    const item = rows[index];
+    exceptions.push({...entry, ordinal:index+1,
+      item_sha256:contentHash(JSON.stringify([item.id,item.link,item.publishedAt,item.title]))});
+  }
   const archive = {
     representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(response.data),
-    ...(international && {unresolved, rss_item_count:items.length, replay_count:replay.length}),
+    rss_item_count:items.length, replay_count:replay.length, evaluated_at:finishedAt,
+    validation_version:1, counts, exceptions, reason_counts:Object.fromEntries(reasons),
+    ...(international && {unresolved}),
     items: documents.map(d => ({
       ...(d.raw_metadata?.title_evidence && {titleEvidence:d.raw_metadata.title_evidence}),
       title: d.title, link: d.canonical_url, publishedAt: d.published_at, observedAt: d.observed_at,
@@ -282,18 +332,21 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
       ...response, contentType: "application/json", rawPayload: JSON.stringify(archive), payloadTruncated: false
     },
     counts: {
-      upstream_item_count: items.length+replay.length, processed_item_count: documents.length,
-      intentionally_skipped_count: items.length+replay.length - documents.length - malformed, failed_count: malformed
+      upstream_item_count: rows.length, processed_item_count: counts.accepted,
+      intentionally_skipped_count: counts.excluded + counts.duplicate, failed_count: counts.rejected
     },
     warnings: [
       ...(documents.length ? [] : ["no_eligible_newsroom_entries"]),
       ...(unresolved.length ? ["missing_yahoo_video_title:"+unresolved.length] : []),
       ...(limited ? ["yahoo_video_rate_limited"] : []),
       ...(replay.length ? ["replayed_rss_candidates:"+replay.length] : []),
-      ...(malformed ? ["invalid_newsroom_title_url_or_time"] : [])
+      ...[...reasons].map(([reason,count]) => "newsroom_"+reason+":"+count)
     ]
   });
   if (limited) result.retry_after_at = retryAfterAt || new Date(Date.parse(now())+source.cadenceMs).toISOString();
+  if (counts.rejected === rows.length && !unresolved.length) {
+    throw Object.assign(new Error("Newsroom feed has no valid dated publisher links"), { rejectedFeed:result });
+  }
   return result;
 }
 

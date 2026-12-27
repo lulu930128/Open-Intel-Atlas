@@ -1,5 +1,6 @@
 import {createHash} from "node:crypto";
 import {preserveBaseline} from "./evidence.js";
+import {issuerPeriods,taipeiDay,midnight} from "./issuerPeriods.js";
 import {classify,RULE,venue,movedMeeting,meetingDescription,conditionalDelay} from "./trackingRules.js";
 
 const hash = s => createHash("sha256").update(s).digest("hex");
@@ -16,17 +17,27 @@ export function syncListings(db,at) {
   // Record knowledge time separately from any stated validity interval.
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS current_listings AS
     SELECT r.from_entity_id company_id,t.entity_id security_id,t.authority exchange,t.normalized_value symbol,
-      json_extract(e.metadata_json,'$.industry_code') industry,r.valid_from,r.valid_to
+      json_extract(e.metadata_json,'$.industry_code') industry,
+      CASE WHEN t.valid_from IS NULL THEN r.valid_from WHEN r.valid_from IS NULL THEN t.valid_from
+        ELSE max(r.valid_from,t.valid_from) END valid_from,
+      CASE WHEN t.valid_to IS NULL THEN r.valid_to WHEN r.valid_to IS NULL THEN t.valid_to
+        ELSE min(r.valid_to,t.valid_to) END valid_to,
+      (r.status='active' AND t.status='active') active
     FROM entity_relations r JOIN entity_identifiers t ON t.entity_id=r.to_entity_id
       JOIN entities e ON e.id=r.from_entity_id
-    WHERE r.relation_type='listed_as' AND r.status='active' AND t.namespace='ticker' AND t.status='active'
+    WHERE r.relation_type='listed_as' AND t.namespace='ticker'
+      AND (r.status='active' AND t.status='active' OR
+        (r.status='inactive' OR t.status='inactive') AND (r.valid_to IS NOT NULL OR t.valid_to IS NOT NULL)
+        AND r.status<>'superseded' AND t.status<>'superseded'
+        AND NOT EXISTS(SELECT 1 FROM entity_identifiers a WHERE a.entity_id=t.entity_id
+          AND a.namespace='ticker' AND a.status='active' AND a.id<>t.id))
       AND e.entity_type='company' AND t.authority=t.scope;
     CREATE INDEX IF NOT EXISTS temp.ct_pair ON current_listings(company_id,security_id);`);
   db.prepare(`INSERT INTO ct_listing(company_id,security_id,exchange,symbol,industry,active,recorded_at,valid_from,valid_to)
-    SELECT c.company_id,c.security_id,c.exchange,c.symbol,c.industry,1,?,c.valid_from,c.valid_to
+    SELECT c.company_id,c.security_id,c.exchange,c.symbol,c.industry,c.active,?,c.valid_from,c.valid_to
     FROM current_listings c LEFT JOIN ct_listing l ON l.seq=(SELECT max(seq) FROM ct_listing
       WHERE company_id=c.company_id AND security_id=c.security_id)
-    WHERE l.active IS NOT 1 OR l.industry IS NOT c.industry OR l.symbol<>c.symbol OR l.exchange<>c.exchange
+    WHERE l.active IS NOT c.active OR l.industry IS NOT c.industry OR l.symbol<>c.symbol OR l.exchange<>c.exchange
       OR c.valid_from IS NOT l.valid_from OR c.valid_to IS NOT l.valid_to`).run(at);
   db.prepare(`INSERT INTO ct_listing(company_id,security_id,exchange,symbol,industry,active,recorded_at,valid_from,valid_to)
     SELECT company_id,security_id,exchange,symbol,industry,0,?,valid_from,valid_to FROM ct_listing l
@@ -316,11 +327,13 @@ export function finishDue(store,job,started,at) {
       sql(db,`SELECT * FROM ct_window WHERE source_id=? AND finished_at<=? AND end_at>=? AND start_at<=?
         AND reason='DATED_DISCLOSURE_BATCH' ORDER BY start_at,end_at DESC`).all(job.source_id,at,checkFrom,checkTo);
     const exchange=["twse-material-info","tpex-material-info"].includes(job.source_id);
+    let history=[];
     if(exchange) {
-      const history=sql(db,`SELECT run_id,start_at,end_at FROM ct_history_window
-        WHERE source_id=? AND company_id=? AND finished_at<=? AND end_at>=? AND start_at<=? AND reason='verified'`)
+      const period=issuerPeriods(db);
+      history=sql(db,`SELECT * FROM ct_history_window
+        WHERE source_id=? AND company_id=? AND finished_at<=? AND end_at>=? AND start_at<=? ORDER BY end_at DESC`)
         .all(job.source_id,item.company_id,at,checkFrom,checkTo);
-      windows.push(...history);
+      windows.push(...history.filter(w=>w.reason==="verified" && period(w)));
       windows.sort((a,b)=>a.start_at.localeCompare(b.start_at)||b.end_at.localeCompare(a.end_at));
     }
     const {from,to,ids,covered}=coveredInterval(windows,checkFrom,checkTo);
@@ -334,15 +347,25 @@ export function finishDue(store,job,started,at) {
       !covered?"WINDOW_NOT_COVERED":null;
     // A newer latest-only response cannot prove the same historical day.
     // Calendar evidence, changed issuer links or an actual deadline wake the job.
-    const suspended=gap==="WINDOW_NOT_COVERED" && !sec && !complete;
+    const missing=covered?null:to?plus(to,1):checkFrom;
+    const failed=missing && history.find(w=>w.start_at<=missing&&w.end_at>=missing&&w.next_at==null);
+    const proofStatus=covered?null:exchange?
+      (failed?.reason==="verified"?"listing_conflict":failed?.reason??(missing>=midnight(taipeiDay(at))?"open_day":"awaiting_history")):
+      !complete && job.source_id!=="sec-issuer-submissions"?"no_proof_writer":null;
+    const suspended=proofStatus && !["open_day","awaiting_history"].includes(proofStatus) &&
+      !backoff && evidence && !follow.pending;
     const nextRun=[scope?.next_due_at,source.next_due_at].filter(x=>x>at).sort().at(-1);
     let next=backoff || (gap && nextRun) || plus(at,gap?Math.max(60000,scope?.cadence_ms||86400000):86400000);
-    if(suspended) next=plus(at,86400000);
+    // Bounded local reconciliation survives rollback to collectors without
+    // capability triggers. It never schedules another provider request.
+    if(suspended) next=plus(at,7*86400000);
+    else if(exchange&&gap==="WINDOW_NOT_COVERED") next=plus(at,86400000);
     if(!due && deadline && Date.parse(next)>deadline && !backoff) next=new Date(deadline).toISOString();
     const result=gap?"partial":"no_change";
     const coverage={source_id:job.source_id,target_id:target?.id??null,run_id:run?.id??null,
       target_run_id:targetRun?.id??null,payload_run_id:payload?.id??null,requested_from:checkFrom,requested_to:checkTo,
-      effective_runs:ids,collection_finished_at:last??null,
+      effective_runs:ids,collection_finished_at:last??null,proof_status:proofStatus,
+      first_uncovered_at:missing,proof_run_id:failed?.run_id??null,
       observed_from:from??null,observed_to:to??null,examined:follow.examined,pending:follow.pending,
       evidence_id:prev.evidence_id,required_scope_complete:!gap,history_complete:false,
       last_success_at:scope?.last_success_at??null,reason:gap,backoff_until:backoff??null};
@@ -356,7 +379,8 @@ export function finishDue(store,job,started,at) {
       sql(db,"SELECT revision,coverage FROM ct_check WHERE item_id=? ORDER BY seq DESC LIMIT 1").get(item.id):null;
     const before=prior && JSON.parse(prior.coverage);
     const duplicate=before && prior.revision===revision && ["source_id","target_id","requested_from","requested_to",
-      "observed_from","observed_to","examined","pending","evidence_id","reason","effective_runs","backoff_until"]
+      "observed_from","observed_to","examined","pending","evidence_id","reason","effective_runs","backoff_until",
+      "proof_status","first_uncovered_at","proof_run_id"]
       .every(key=>JSON.stringify(before[key])===JSON.stringify(coverage[key]));
     if(!duplicate) sql(db,`INSERT INTO ct_check(item_id,attempt,revision,due_at,started_at,finished_at,result,coverage,next_at)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(item.id,job.generation,revision,job.next_at,started,at,result,JSON.stringify(coverage),next);

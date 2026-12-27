@@ -234,7 +234,7 @@ function toLegacyEvent(event) {
 
 function toLegacySource(source) {
   const health = source.health;
-  const ok = ["healthy", "degraded"].includes(health.status) && health.freshness_status === "current";
+  const ok = health.status === "healthy" && health.freshness_status === "current";
   return {
     id: source.id,
     name: source.name,
