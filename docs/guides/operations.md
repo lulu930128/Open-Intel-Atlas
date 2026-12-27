@@ -19,10 +19,20 @@
 
 自訂 DB 以實際 `ATLAS_DB_PATH` 為準。Legacy category DB 可能仍存在，但現行 canonical runtime 不以它們作為資料來源；更新不應擅自刪除它們。
 
+## 換版與儲存
+
+一般換版只換程式，沿用原庫、路徑與身分。禁止例行整庫複製、還原、替換或每組克隆。必要結構變更由原 owner 原地增量遷移，要求可重入、可回復、可核對。例外大遷移另案說明必要性、容量峰值及回退，另取得明確授權。
+
+更新前後比對儲存身分、schema 版本、代表性資料與服務健康。遷移先查版本與前置條件，已完成就跳過，未知就停止。以小型合成資料驗證中斷、續跑、重入與回退。採交易或分批提交並留水位、筆數與核對結果。失敗先隔離寫入，依相容性回切程式或前向修復，不以舊快照覆蓋新增寫入。
+
+大遷移或災難復原先列出原地方式不可行的原因、唯一執行人、逐卷可用量、同時存在的原庫、暫存、索引、WAL、增量與回退空間、安全餘量、停止門檻、預計停寫窗口、回退步驟與驗收。容量不足或證據不齊就停止。核准例外才可按批准的份數、位置和時限建立隔離副本。正常備份依既有保留政策獨立管理。
+
+OLA 由 Tray 協調原 SQLite writer，核對主檔絕對路徑、檔案身分、WAL、raw_archive_binding 的 archive_id 及外部原件位置。保護 checkpoint、共用 seed、全增量、尾差與停寫點，不讓還原鏈依賴 temp。OMI 的 PostgreSQL 與獨立 Journal 依其 Launcher 契約管理，不能套用檔案交換程序。測試依[開發指南](development.md#測試收尾)結案。
+
 ## 更新既有 checkout
 
 1. 記錄 commit、Node 版本、設定及實際 DB 路徑。
-2. 用正常 owner 停止 writer，建立一致備份。
+2. 核對既有還原點和程式相容性。需停寫時沿原 owner 操作，例行更新不另建整庫。
 3. 先看 `git status --short --branch`；有未提交工作時先理解歸屬。
 4. 對乾淨、可 fast-forward 的 checkout 執行 `git pull --ff-only`，再執行 `npm ci`。
 5. 比較新的 `.env.example`，不要覆蓋私人設定。
@@ -32,6 +42,8 @@
 啟動會開啟／遷移 SQLite；source 更新不等於 runtime 已採用。Migration 不會自動重建缺少的歷史資料或完成 consumer 設定。
 
 ## 備份與回復
+
+以下限既有備份計畫與另案核准的復原。
 
 使用 SQLite 一致備份方式，或停止所有 writer 後保存 DB 及仍存在的 WAL／SHM sidecar。不要在 runtime 持續寫入時只複製主 DB，便宣稱備份完整。
 
@@ -63,7 +75,7 @@
 
 ### OLA 容量維護與中斷復原
 
-只沿原 Tray 執行。維護前讀 runtime、owner 與 loaded fingerprint，核准停機時由 ProjectTestTemp 包住 scripts/switch-capacity.ps1，傳入新的 ReceiptDir（manifest.json 內 old/new 為核過的指紋）、ExpectedPid、ExpectedTray、SeedDirectory 與 Priority。通常等待 300 秒無工作。只有確認排程工作長佔且同 owner 租約可恢復，才用 -ResumeLeases，逐項對帳 leases.json 與後續 ProcessInterrupted、正常採集。不得中斷個人寫入或手動工作。
+以下換庫流程只供另案核准的容量遷移及其中斷復原。一般更新沿原 Tray，只換程式時明示 `-RuntimeOnly`。維護前讀 runtime、owner 與 loaded fingerprint，核准停機時由 ProjectTestTemp 包住 scripts/switch-capacity.ps1，傳入新的 ReceiptDir（manifest.json 內 old/new 為核過的指紋）、ExpectedPid、ExpectedTray、SeedDirectory 與 Priority。通常等待 300 秒無工作。只有確認排程工作長佔且同 owner 租約可恢復，才用 -ResumeLeases，逐項對帳 leases.json 與後續 ProcessInterrupted、正常採集。不得中斷個人寫入或手動工作。
 
 * data/db/.atlas-maintenance 是原啟動入口的單一閘門。owner 與程序建立 ticks 一起檢驗，不按時間解鎖。只有原 Tray 有啟動權。維護中勿另啟 Node。故障讀取 runner stderr 和狀態檔內 receipts。staging 僅改隔離副本。若該 owner 消失，runner 走 python -B scripts/stage-capacity.py recover，檢查無 listener、原主檔 NTFS ID、C/E 綁定、archive 身分、quick_check 和 FK 後才釋放。若失敗，保留原件和狀態檔。
 * replacing 期間不自動開庫。確認維護者已退出、無 8790 listener 或 Writer，執行 python -B scripts/stage-capacity.py inspect，再以 Get-FileHash -LiteralPath data/db/atlas.sqlite 比對 staged.json 的 sha256 與 original_sha256，確認無 WAL / journal、新寫入、其他相依或未決錯誤。核對 before-cap.json、latest-restore.json、audit.json 全項、pre-cap 清冊及原始封存。明確符合完整新庫或完整原庫才可執行 Remove-Item -LiteralPath data/db/.atlas-maintenance，從原 Tray 啟動。未知狀態維持阻擋，保留現場。只有確證尚無新寫入且新庫無法啟用時，才可在離線狀態用 [IO.File]::Replace 將已驗 original-cutover.db 換回、另存異常主庫。任何已有新增的情況以現庫及 WAL 建新還原點，回切已驗舊程式保留現庫，不覆蓋採集或關注。

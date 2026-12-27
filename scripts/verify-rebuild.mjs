@@ -33,9 +33,11 @@ assert.deepEqual(fingerprint, sourceFingerprint(projectRoot));
 
 // The export is inside the parent run lock. The nested project only accepts a
 // temp root belonging to itself. No production environment or user npmrc.
-const temp = join(checkout, "temp");
+const base = join(checkout, "temp");
+mkdirSync(base);
+const temp = join(base, "run-" + crypto.randomUUID().replaceAll("-", ""));
 mkdirSync(temp);
-writeFileSync(join(temp, ".gitignore"), "*\n", { flag: "wx" });
+writeFileSync(join(base, ".gitignore"), "*\n", { flag: "wx" });
 const { SystemRoot, SystemDrive, ProgramData, ComSpec } = process.env;
 const drive = SystemDrive || "C:";
 const env = {

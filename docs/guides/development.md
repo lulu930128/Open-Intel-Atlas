@@ -2,6 +2,8 @@
 
 先看[模組與依賴方向](../architecture/RepositoryLayout.md)。使用 Node.js 24 以上與 npm，從 OLA 根目錄操作。內建網頁由 Node 直接提供，不需要額外打包。
 
+一般換版只換程式，沿用原庫、路徑與身分。禁止例行整庫複製、還原、替換或每組克隆。必要結構變更由原 owner 原地增量遷移，要求可重入、可回復、可核對。例外大遷移另案說明必要性、容量峰值及回退，另取得明確授權。詳見[換版與儲存](operations.md#換版與儲存)。
+
 ## 選擇改動位置
 
 | 工作 | 實作順序 | 最小驗證 |
@@ -9,7 +11,7 @@
 | 新增來源 | 確認使用權、識別碼與頻率。在領域內新增解析器，由來源登錄表啟用 | 正常、空值、上游格式改變、限速及停用情境。固定樣本保留必要欄位 |
 | 修改公司或總經規則 | 先定義權威識別、時間精度與缺值語意，查詢共用同一份投影 | 修訂、重放、跨市場範圍、缺資料及單位 |
 | 新增 API 或 MCP 工具 | 先補能力層，再接必要的傳輸層及文件 | 正確資料、錯誤碼、範圍、分頁及兩端結果比對 |
-| 修改 SQLite | 在既有 schema 流程中加遷移，保留舊值與索引語意 | 新庫、舊庫副本、重開、完整性、外鍵與回復演練 |
+| 修改 SQLite | 在既有 schema 流程中加遷移，保留舊值與索引語意 | 合成新庫、舊版小型 fixture、重開、完整性、外鍵與回復演練 |
 | 修改網頁或常駐服務 | 保留現有使用入口。異動部署路徑時同步[必要檔案表](../../scripts/lib/release-source.mjs) | 隔離啟動、最接近的互動測試及實際載入版本 |
 | 文件 | 操作說明放指南，穩定契約放架構，未來方向放產品文件 | 讀回 UTF-8、相對連結、指令與 `git diff --check` |
 
@@ -30,11 +32,31 @@ npm test
 node --import ./scripts/lib/test-environment.mjs --test --test-isolation=none test/clean-start.test.js test/macro-verification-output.test.js
 ```
 
+
+## 測試收尾
+
+由啟動測試的人記錄任務、checkout、run 名稱、可丟棄的精確相對檔名、證據與收尾時點。每次使用 ProjectTestTemp.ps1，所有子程序共用這次的四個暫存變數，測試、快取、建置與報告均在本樹 temp/run 下。候選樹由建立或整合者負責，未全域登記時沿任務私有、與共用入口雜湊相同的 runner 和只列該樹的清冊，核對鎖與路徑。勿改全域排程或借用主樹 temp。
+
+本機使用下列共用入口（Windows、Python 3.12、pywin32、psutil），由它呼叫原 ProjectTestTemp.ps1。只對這兩個正式 checkout 和其同 Git common dir、已登記且位於對應 engineering 目錄的候選樹生效。從最外層傳入測試，等所有子程序退出，有錯要拋出或回傳非零退出碼。先選定可重建產物，成功後自動回收，失敗保留現場。測試結束後另存必要的最小證據。禁止登記失敗待查、唯一輸入或還原鏈，也不可讓它們長期依賴 temp。
+
+~~~powershell
+$close = 'C:/work/engineering/_shared/project-test-temp/Invoke-ProjectTestCloseout.ps1'
+$receipt = @{}
+& $close -ProjectRoot $PWD.Path -DiscardFile probe.scratch -Test {
+    $receipt.run = Split-Path $env:PROJECT_TEST_TEMP -Leaf
+    [IO.File]::WriteAllText((Join-Path $env:PROJECT_TEST_TEMP 'probe.scratch'), 'fixture')
+}
+# 預覽應為零筆。中斷時核對剩餘清單，再用同一命令加 -Apply 重跑。
+& $close -ProjectRoot $PWD.Path -Run $receipt.run -DiscardFile probe.scratch
+~~~
+
+候選樹傳入 `-CandidateRunner` 指向該任務私有 ProjectTestTemp.ps1，仍須沿候選 owner 的環境隔離與安全檢查。成功後以共用專案讀鎖配合獨占 run 標記結案。舊 run 無標記時要求專案獨占鎖。原有直接執行方式不會自動收尾，須由 owner 用 `-Run` 核銷。使用 `-DiscardFile` 傳入相對於 run 的檔名陣列，或明示 `-Generated` 限 node-tests 下的 atlas-search 測試庫。其他演練輸出逐檔核准。執行後重跑預覽，確認零筆，保存摘要。鎖忙、內容改變、連結、開檔、SQLite sidecar 或不明項保留，記錄原因和下次處理者，待釐清再預覽。工具不刪整個 run。14 天排程只兜底，未登記的候選樹須由整合者自行核銷。
+
 ## 驗證產物
 
 有共用測試入口的環境先透過 `ProjectTestTemp.ps1 -ProjectRoot <專案根目錄> -Test { ... }` 執行。入口維護清理鎖，設定 `PROJECT_TEST_TEMP`、`TEMP`、`TMP` 與 `TMPDIR`。另有快取或報告設定時，指定同一次執行的子目錄。
 
-獨立 checkout 未設定 `PROJECT_TEST_TEMP` 時，[共用輸出函式](../../scripts/lib/verification-output.mjs)在專案 `temp/` 下建立目錄。已設定時，必須是這個專案 `temp/` 或其中已存在的絕對路徑。指向其他專案、相對路徑、連結或不存在的指定目錄都會失敗。新增驗證指令從 `scripts/` 使用以下模式。
+僅無本機 runner 的獨立 checkout 未設定 `PROJECT_TEST_TEMP` 時，[共用輸出函式](../../scripts/lib/verification-output.mjs)在專案 `temp/` 下建立獨立 run。已設定時使用既有 run 或其子目錄的絕對路徑，不可直接指定 temp 根。指向其他專案、相對路徑、連結或不存在的指定目錄都會失敗。新增驗證指令從 `scripts/` 使用以下模式。
 
 ```js
 import { join } from "node:path";
@@ -47,7 +69,7 @@ writeFileSync(output, JSON.stringify({ directory }), { flag: "wx" });
 console.log(output);
 ```
 
-SQLite 驗證副本使用 [backupVerificationDatabase](../../scripts/lib/verification-backup.mjs)，輸入以唯讀方式開啟。目的檔或同名 SQLite 輔助檔已存在時會停止。綁定外部原始資料封存的資料庫不可直接製成可寫驗證副本，請用獨立樣本或依[備份與回復](operations.md)處理。測試服務若需要端點檔，明確指定該次執行目錄下的 `endpointStatePath`，其餘傳入 `null`。
+已核准的 SQLite 驗證副本或小型 fixture 使用 [backupVerificationDatabase](../../scripts/lib/verification-backup.mjs)，輸入以唯讀方式開啟。目的檔或同名 SQLite 輔助檔已存在時會停止。綁定外部原始資料封存的資料庫不可直接製成可寫驗證副本，請用獨立樣本或依[備份與回復](operations.md)處理。測試服務若需要端點檔，明確指定該次執行目錄下的 `endpointStatePath`，其餘傳入 `null`。
 
 | 入口 | 輸入與副作用 |
 | --- | --- |

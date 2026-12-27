@@ -48,9 +48,11 @@ test("a checkout without the runner uses its own temp and rejects an invalid exp
     JSON.stringify(pathToFileURL(script).href) + '; console.log(createVerificationDirectory("check"))'];
   const result = run(workspace, args);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(dirname(result.stdout.trim()), join(workspace, "temp"));
+  const runRoot = dirname(result.stdout.trim());
+  assert.equal(dirname(runRoot), join(workspace, "temp"));
+  assert.match(runRoot.slice(-36), /^run-[a-f0-9]{32}$/);
   assert.equal(readFileSync(join(workspace, "temp", ".gitignore"), "utf8").trim(), "*");
-  for (const wrong of ["relative", workspace, join(workspace, "temp", "missing")]) {
+  for (const wrong of ["relative", workspace, join(workspace, "temp"), join(workspace, "temp", "missing")]) {
     assert.notEqual(run(workspace, args, wrong).status, 0);
   }
   assert.deepEqual(readdirSync(workspace).sort(), ["scripts", "temp"]);

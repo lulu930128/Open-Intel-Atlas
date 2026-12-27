@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
+let standaloneRun;
 const projectTemp = resolve(import.meta.dirname, "../../temp");
 
 function descendant(parent, path) {
@@ -44,7 +46,14 @@ export function verificationRoot() {
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
     }
+    if (!standaloneRun) {
+      const run = join(projectTemp, "run-" + randomUUID().replaceAll("-", ""));
+      mkdirSync(run);
+      standaloneRun = run;
+    }
+    return checkDescendants(projectTemp, descendant(projectTemp, standaloneRun));
   }
+  if (!suffix) throw new Error("PROJECT_TEST_TEMP must name a dedicated run");
   return checkDescendants(projectTemp, suffix);
 }
 
