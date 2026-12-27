@@ -27,6 +27,9 @@ async function request(url, options, config) {
   const timeoutMs = options.timeoutMs || config.timeoutMs;
   const retries = Number.isFinite(options.retries) ? options.retries : 1;
   let lastError;
+  const query = options.mopsQuery;
+  if (query && !["https://mops.twse.com.tw/mops/api/t05st01","https://mops.twse.com.tw/mops/api/t05st01_detail"].includes(requestUrl))
+    throw new SourceHttpError("Invalid MOPS query endpoint");
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const controller = new AbortController();
@@ -34,9 +37,11 @@ async function request(url, options, config) {
 
     try {
       const response = await fetch(requestUrl, {
-        method: "GET",
-        redirect: options.userAgent || options.redirect === "error" ? "error" : "follow",
+        method: query ? "POST" : "GET",
+        ...(query ? {body:JSON.stringify(query)} : {}),
+        redirect: query || options.userAgent || options.redirect === "error" ? "error" : "follow",
         headers: {
+          ...(query ? {"Content-Type":"application/json"} : {}),
           Accept: options.accept || (options.parse === "json" ? "application/json" : "text/plain, application/xml, application/atom+xml, application/rss+xml, */*"),
           "User-Agent": options.userAgent || config.userAgent,
           ...(options.headers || {})
@@ -182,7 +187,7 @@ export function createWorkerHttpClient({timeoutMs, userAgent, maxResponseBytes, 
       try {
         // Only options consumed by request() cross the thread boundary.
         const {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,headers} = options;
-        const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,
+        const requestOptions = {accept,userAgent,timeoutMs,retries,archiveCompleteArtifact,mopsQuery:options.mopsQuery,
           headers:headers && Object.fromEntries(Object.entries(headers).map(([k,v])=>[k,String(v)]))};
         pending.set(id,{method,resolve,reject});
         worker.postMessage({id,method,url:String(url),options:requestOptions});

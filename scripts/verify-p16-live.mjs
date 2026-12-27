@@ -36,7 +36,7 @@ async function tool(name,args){
 }
 
 try{
- assert.ok(["during","ready"].includes(run));
+ assert.ok(["during","ready","capacity"].includes(run));
  const rt=await api("runtime");
  assert.equal(rt.pid,post.pid);
  report.pid=rt.pid;
@@ -52,7 +52,7 @@ try{
  assert.deepEqual(ids(g),ids(results.at(-1)));
  assert.equal(new Set([...ids(g),...ids(g2)]).size,4);
  assert.equal(new Set([...ids(all),...ids(a2)]).size,60);
- if(run==="ready"){
+ if(run==="ready" || run==="capacity"){
   assert.equal(topics.index.activeVersion,"1.1.2");
   assert.equal(f.total,g.total);
   assert.deepEqual(ids(f),ids(g));
@@ -63,7 +63,34 @@ try{
   const x=await api("timeline",{topics:topics.groups.flatMap(g=>g.topics.map(t=>t.id)),limit:1},"allTopicIds");
   assert.ok(x.total);
  }
+ if(run==="capacity"){
+   const list=await tool();
+   const call=(name,input)=>tool(list.includes(name)?name:name.replaceAll(".","_"),input);
+   const item_id="ct-011fe7c2ee3d5bdb9c322bab2beaf18a861a9cf6b6ab64c17fdf331f943bd8aa";
+   const params={as_of:"2026-12-26T14:32:05.785Z",limit:3};
+   const route="company-tracking/items/"+item_id;
+   const [r,m,s1,s2]=await Promise.all([api(route,params,"tracking"),call("atlas.company.tracking.detail",{item_id,...params}),
+     api("sources",{profile:"source_status_v1"}),call("atlas.sources.status",{})]);
+   report.asOf=r.data.map(x=>x.id);
+   assert.deepEqual(report.asOf,["check-668715","check-666370","check-666354"]);
+   assert.deepEqual(report.asOf,m.data.map(x=>x.id));
+   const b=await api(route,{...params,cursor:r.pagination.next_cursor},"tracking2");
+   report.asOf2=b.data.map(x=>x.id);
+   assert.equal(new Set([...report.asOf,...report.asOf2]).size,6);
+   assert.deepEqual(s1.data.map(x=>x.id),s2.data.map(x=>x.id));
+   report.sources=s1.data.length;
+   report.recovery=[];
+   for(const id of ["twse-material-info","tpex-material-info","gdelt-doc"]){
+     const [x,y]=[s1,s2].map(o=>o.data.find(k=>k.id===id));
+     assert.ok(x.recovery&&y.recovery);
+     if(id!=="gdelt-doc")assert.ok(x.recovery.issuer_history && y.recovery.issuer_history);
+     report.recovery.push({id,rest:x.recovery.issuer_history,mcp:y.recovery.issuer_history,health:[x.health.status,y.health.status]});
+   }
+   report.running=s1.data.filter(x=>x.health.last_fetch_status==="running").map(x=>[x.id,x.health.status,!!x.health.last_success_at]);
+   assert.ok(report.running.every(([,status,prior])=>!prior||status!=="unknown"));
+ }
  const health=await api("health");
+ report.capacity=health.storage?.capacity;
  report.health={storage:health.storage?.schema_version,scheduler:health.scheduler?.enabled,reader:health.search_readers};
  report.ok=true;
 }finally{save();console.log(run,report.index,report.paths.map(x=>x.key?[x.key,x.status,x.ttfb,x.total]:x))}

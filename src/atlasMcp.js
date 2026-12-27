@@ -272,7 +272,7 @@ function buildAtlasMcpServer(capabilities, { searchReader, store }, httpSignal) 
   const topics = z.array(z.string()).max(topicCatalog.length).optional();
   for (const [name,kind,schema,title] of [
     ["atlas_topics","topics",{},"Browse the versioned topic and object catalog"],
-    ["atlas_timeline","timeline",{q:text,exclude:list,topics,groups:list,objects:list,sources:list,
+    ["atlas_timeline","timeline",{reader:z.boolean().optional(),category:text,regions:list,includeRelated:z.boolean().optional(),q:text,exclude:list,topics,groups:list,objects:list,sources:list,
       domain:text,language:text,from:text,to:text,mode:z.enum(["all","events","leads"]).optional(),
       type:text,status:text,active:z.boolean().optional(),upcoming:z.boolean().optional(),
       limit:z.number().int().min(1).max(100).optional(),cursor:text},"Search all indexed events and leads. Claims do not prove execution"],

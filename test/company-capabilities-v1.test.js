@@ -661,3 +661,21 @@ test("T08 dated move requires both dates, unique venue, time, field 4, and an un
   db.exec("update ct_work set disposition=null");drain();
   assert.equal(one("SELECT max(revision) n FROM ct_revision").n,item.revision);
 });
+
+test("unchanged SOURCE_INCOMPLETE advances live scheduling without rewriting historical checks",async t=>{
+  const {db,put,drain,one,run}=await researchFixture(t);
+  put("goal","本公司預計2026年12月10日量產");
+  db.prepare("UPDATE source_runs SET finished_at=?,status='partial' WHERE id=?").run(clock,run);
+  drain();
+  const check=one("SELECT * FROM ct_check ORDER BY seq DESC");
+  assert.equal(JSON.parse(check.coverage).reason,"SOURCE_INCOMPLETE");
+  const retry=one("SELECT next_at FROM ct_due").next_at;
+  drain(retry);
+  const next=one("SELECT next_at FROM ct_due").next_at;
+  assert.ok(next>retry);
+  assert.equal(one("SELECT max(seq) n FROM ct_check").n,check.seq);
+  const current=input=>trackingRead(db,input,"company_tracking_detail_v1",retry).data[0];
+  assert.equal(current({item_id:check.item_id}).next_check_at,next);
+  assert.equal(current({item_id:check.item_id,as_of:clock}).next_check_at,check.next_at);
+  assert.equal(trackingRead(db,{exchange:"TWSE",symbol:"2330"},"company_tracking_v1",retry).data[0].next_check_at,next);
+});

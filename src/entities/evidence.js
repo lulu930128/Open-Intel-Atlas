@@ -48,7 +48,7 @@ function latest(db, id) {
   return db.prepare("SELECT * FROM ct_input WHERE document_id=? ORDER BY seq DESC LIMIT 1").get(id);
 }
 
-export function capture(db, id, state, lineage = {}) {
+export function capture(db, id, state, lineage = {}, signature = null) {
   const d = db.prepare(`SELECT id,source_id,external_id,canonical_url,title,summary,body_excerpt,
     content_hash,published_at,observed_at,source_run_id,raw_fetch_id,raw_metadata_json
     FROM documents WHERE id=?`).get(id);
@@ -80,6 +80,8 @@ export function capture(db, id, state, lineage = {}) {
     AND content_version=? AND locator=?`).get(...key);
   const prev = latest(db,id);
   if (prev?.evidence_id === evidence.id) {
+    if (state === "pending" && signature && ["resolved","unresolved"].includes(prev.state) &&
+        db.prepare("SELECT 1 FROM ct_resolved WHERE input_seq=? AND signature=?").get(prev.seq,signature)) return true;
     if (state === "pending") db.prepare(`UPDATE ct_input SET state='pending',source_id=?,source_run_id=?,raw_fetch_id=?
       WHERE seq=?`).run(lineage.sourceId,lineage.sourceRunId,lineage.rawFetchId,prev.seq);
     return;

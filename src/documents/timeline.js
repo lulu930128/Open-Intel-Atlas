@@ -1,12 +1,15 @@
+import { categoryCodes } from "./readerCategories.js";
+import { readerGeo, regionCodes, titleRegions } from "./readerGeo.js";
+import { readerEventGate, unpack } from "./readerIndex.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CapabilityError } from "../contracts/consumer.js";
 import { topicCatalog, TOPIC_VERSION } from "../atlasClassification.js";
-import { projectionStatus, catalogObjects, reportedAnnouncementInstant } from "./projection.js";
+import { projectionStatus, catalogObjects, publicationDay, reportedAnnouncementInstant } from "./projection.js";
 
 const fail = () => { throw new CapabilityError(400,"invalid_filter","Invalid timeline filter or cursor"); };
 const missing = () => { throw new CapabilityError(404,"not_found","Record not found"); };
-const arrays = ["topics","objects","groups","exclude","sources"];
-const keys = [...arrays,"q","from","to","mode","domain","language","type","status","active","upcoming"];
+const arrays = ["topics","objects","groups","exclude","sources","regions"];
+const keys = [...arrays,"q","from","to","mode","domain","language","type","status","active","upcoming","category","includeRelated"];
 function filters(input) {
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(k=>!keys.includes(k))) fail();
   const result = {};
@@ -19,13 +22,15 @@ function filters(input) {
       if (!Array.isArray(v) || v.length > maxItems || v.some(x=>typeof x !== "string" || !x.trim() || x.length>200)) fail();
       if (!v.length) continue;
       v = [...new Set(v.map(x=>x.trim()))].sort();
+      if (k==="regions" && v.some(id=>!regionCodes.has(id))) fail();
       if (["groups","topics"].includes(k) && v.some(id=>!topicCatalog.some(t=>id===(k==="groups"?t.groupId:t.id)))) fail();
-    } else if (["active","upcoming"].includes(k)) {
+    } else if (["active","upcoming","includeRelated"].includes(k)) {
       if (![true,false,"true","false"].includes(v)) fail();
       v = String(v)==="true";
     } else {
       if (typeof v !== "string" || !v.trim() || v.length>200) fail();
       v = v.trim();
+      if (k==="category" && !categoryCodes.has(v)) fail();
       if (k==="mode" && !["all","events","leads"].includes(v)) fail();
       if (k==="from" || k==="to") {
         if (!/(?:Z|[+-]\d\d:\d\d)$/.test(v) || !Number.isFinite(Date.parse(v))) fail();
@@ -103,12 +108,17 @@ export function timelineCapabilities(context,now) {
       }
       // A rules-only rebuild can produce the same source observation in
       // several versions. Preserve distinct evidence and A -> B -> A edits.
-      const observations = new Map();
+      const observations = new Map(), latest = new Map();
       for (const row of revisions.sort((a,b)=>a.revision-b.revision)) {
         const key = JSON.stringify([row.documentId,row.rawFetchId,row.observedAt,row.contentHash,row.title,row.url,row.claims]);
-        const prior = observations.get(key);
-        if (prior?.version === row.version) observations.set(key+"-"+row.revision,row);
-        else if (!prior || row.version===index.activeVersion) observations.set(key,row);
+        // Collapse consecutive rule replays only, never A -> B -> A.
+        const previous=latest.get(row.documentId);
+        if(previous?.key===key) {
+          if(row.version===index.activeVersion) observations.set(previous.seq,row);
+        } else {
+          latest.set(row.documentId,{key,seq:row.revision});
+          observations.set(row.revision,row);
+        }
       }
       return {item,eventChanges,revisions:[...observations.values()].sort((a,b)=>a.observedAt.localeCompare(b.observedAt)||a.revision-b.revision)};
     }
@@ -127,6 +137,7 @@ function entry(db,version,usage,id,at,eventId) {
     json_extract(d.raw_metadata_json,'$.original_verified') originalVerified,
     json_extract(d.raw_metadata_json,'$.reported_announcement_at') reportedAnnouncementAt,
     json_extract(d.raw_metadata_json,'$.time_precision') timePrecision,
+    json_extract(d.raw_metadata_json,'$.publication_day') publicationDay,
     coalesce(json_extract(d.raw_metadata_json,'$.original_timestamp'),json_extract(d.raw_metadata_json,'$.source_timestamp')) sourceTimestamp,
     json_extract(d.raw_metadata_json,'$.weekly_refresh_unchanged') weeklyRefreshUnchanged,
     (SELECT domain FROM document_domains WHERE document_id=p.document_id ORDER BY confidence DESC,domain LIMIT 1) domain
@@ -156,11 +167,18 @@ function entry(db,version,usage,id,at,eventId) {
   for (const link of evidence) link.originalVerified = link.originalVerified==null ? null : !!link.originalVerified;
   const dated = claims.filter(c=>c.startAt && c.status!=="withdrawn" && !cancelled);
   const bounded = dated.filter(c=>c.endAt);
-  return {id:eventId||id,documentId:id,eventId,kind:e?"event":"lead",title:p.title,
-    summary:rights?.verbatim_lead_text??(rights?.local_summary_allowed===false?null:p.summary),url:p.url,sourceId:p.source_id,sourceName:p.name,
+  const day=publicationDay(p.publicationDay,p.timePrecision);
+  const facets=version===TOPIC_VERSION && db.prepare("SELECT categories,direct,related FROM reader_rows WHERE document_id=? AND version=?").get(id,version);
+  const places=facets && eventId ? db.prepare("SELECT country_code FROM event_locations WHERE event_id=?").all(eventId) : [];
+  const directRegions=facets ? [...new Set([...unpack(facets.direct),...readerGeo({locations:places}).directRegions])] : [];
+  return {categories:facets?unpack(facets.categories):[],directRegions,
+    relatedRegions:facets?unpack(facets.related).filter(code=>!directRegions.includes(code)):[],
+    titleRegions:titleRegions(p.title).filter(code=>directRegions.includes(code)),publicationDay:day,
+    id:eventId||id,documentId:id,eventId,kind:e?"event":"lead",title:p.title,
+    summary:rights?.verbatim_lead_text??(rights?.verbatim_lead===true?p.summary:rights?.requires_unmodified_display||rights?.local_summary_allowed===false?null:p.summary),url:p.url,sourceId:p.source_id,sourceName:p.name,
     weeklyRefreshUnchanged:p.weeklyRefreshUnchanged==null?null:!!p.weeklyRefreshUnchanged,
     rights,attribution:p.attribution,language:p.language,domain:e?.primary_domain??p.domain,
-    sortAt:p.sort_at,sortBasis:p.published_at?"published":
+    sortAt:p.sort_at,sortBasis:p.published_at?"published":day && p.sort_at===day+"T00:00:00.000Z"?"publication_day":
       reportedAnnouncementInstant(p.reportedAnnouncementAt,p.timePrecision)===p.sort_at?"reported_announcement":"first_seen",
     timePrecision:p.timePrecision,sourceTimestamp:p.sourceTimestamp,reportedAnnouncementAt:p.reportedAnnouncementAt,
     publishedAt:p.published_at,firstSeenAt:p.first_seen_at,lastCheckedAt:p.last_seen_at,
@@ -175,10 +193,15 @@ function entry(db,version,usage,id,at,eventId) {
 // Seek on the winning document in each event, after matching all filters.
 // The projection sequence excludes later inserts even when their dateline is old.
 function page(db,usage,now,input={}) {
-  const {limit=30,cursor,watchId,...requested}=input;
+  if (input.reader===true || input.reader==="true" || input.category!==undefined || input.regions!==undefined ||
+      input.includeRelated!==undefined || input.watchId==="all") return readerPage(db,usage,now,input);
+  const {limit=30,cursor,watchId,reader=false,...requested}=input;
+  if (![false,"false"].includes(reader)) fail();
   const size=Number(limit);
   if (!Number.isInteger(size)||size<1||size>100) fail();
-  const f=filters(watchId ? {...findWatch(db,watchId).filters,...requested} : requested);
+  const saved=watchId ? findWatch(db,watchId).filters : null;
+  if (saved?.category || saved?.regions || saved?.includeRelated) return readerPage(db,usage,now,input);
+  const f=filters(saved ? {...saved,...requested} : requested);
   const index=projectionStatus(db), version=index.activeVersion;
   const scope=createHash("sha256").update(JSON.stringify([version,usage,watchId,f])).digest("base64url");
   let boundary=index.ready?index.cursor:(db.prepare("SELECT cursor FROM topic_build WHERE active=1").get()?.cursor??0), at=now, last=null;
@@ -195,6 +218,48 @@ function page(db,usage,now,input={}) {
     "p.document_id NOT IN (SELECT c.document_id FROM topic_changes c WHERE c.version=? AND c.prior IS NULL)"];
   args.push(version);
   function add(sql,...values) { where.push(sql); args.push(...values); }
+  const {text,sequential,splitScan,timed,narrow}=conditions(f,version,at,index,add);
+  // Event-only reads start from evidence and seek the corresponding projection.
+  // All-mode searches can reject unmatched text before touching event tables.
+  const eventsOnly = f.mode==="events" && !narrow;
+  const needJoin = f.mode==="events" || f.mode==="leads" || timed || f.status || f.type;
+  const join = eventsOnly ? `(
+      SELECT ee.document_id,min(ee.event_id) event_id FROM event_evidence ee JOIN events e ON e.id=ee.event_id
+      WHERE ee.supports=1 AND e.publication_status='published' GROUP BY ee.document_id
+    ) m CROSS JOIN topic_projection p ON m.document_id=p.document_id`
+    : needJoin ? `LEFT JOIN event_evidence m ON m.document_id=p.document_id AND m.event_id=${mappedEvent}` : "";
+  const hasIndex = name => db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='topic_projection' AND name=?").get(name);
+  const ordered = !narrow && !eventsOnly && hasIndex("timeline_order");
+  const bySource = f.sources && hasIndex("topic_by_source");
+  const scan = bySource ? "INDEXED BY topic_by_source" : ordered ? "INDEXED BY timeline_order" : "";
+  const query=`
+    SELECT p.document_id id,p.sort_at sort,${needJoin?"m.event_id":mappedEvent} eid,p.revision
+    FROM ${eventsOnly?join:`topic_projection p ${scan} ${join}`}
+    ${text&&!sequential&&!splitScan?"CROSS JOIN documents d ON d.id=p.document_id":""} WHERE ${where.join(" AND ")}
+    ORDER BY ${ordered?"":"+"}p.sort_at DESC,p.document_id DESC`;
+  const rows=[], seen=new Set(), hash=createHash("sha256");
+  let total=0, rest=0;
+  const matches=db.prepare(query);
+  matches.setReturnArrays(true);
+  for (const [id,sort,eid,revision] of matches.iterate(...args)) {
+    hash.update(eid===null ? "["+revision+",null]" : JSON.stringify([revision,eid]));
+    if (eid && seen.has(eid)) continue;
+    if (eid) seen.add(eid);
+    total++;
+    if (last && (sort>last.sort || (sort===last.sort && id>=last.id))) continue;
+    rest++;
+    if(rows.length<size) rows.push({id,sort,eid});
+  }
+  const fingerprint=hash.digest("base64url");
+  if(last && last.fingerprint!==fingerprint) throw new CapabilityError(409,"snapshot_changed","Refresh from the first page");
+  const items=rows.map(r=>entry(db,version,usage,r.id,at,r.eid));
+  const remaining=rest-rows.length, end=rows.at(-1);
+  const nextCursor=remaining?Buffer.from(JSON.stringify({scope,boundary,at,fingerprint,sort:end.sort,id:end.id})).toString("base64url"):null;
+  return {items,total,remaining,nextCursor,snapshot:at,index};
+}
+
+
+function conditions(f,version,at,index,add,reader=false) {
   const any=values=>values.map(()=>"?").join(",");
   if (f.sources) add(`p.source_id IN (${any(f.sources)})`,...f.sources);
   if (f.language) add("p.language=?",f.language);
@@ -215,7 +280,7 @@ function page(db,usage,now,input={}) {
   // During a rebuild the prior version can differ, so use its own fields.
   const fullText = text && !f.sources && !f.objects && !f.topics && !f.groups
     && !f.type && !f.domain && !f.from && !f.to && f.active===undefined && f.upcoming===undefined;
-  const sequential = fullText && index.ready;
+  const sequential = (reader || fullText) && index.ready;
   const splitScan = fullText && !index.ready && f.q && !f.exclude && !/[\r\n]/.test(f.q);
   if (splitScan) {
     // During a rebuild the article may have been amended. Scan the old
@@ -265,41 +330,162 @@ function page(db,usage,now,input={}) {
   else if (f.type) add(`p.document_id IN (SELECT document_id FROM claim_links WHERE version=? AND type=?
     UNION SELECT ee.document_id FROM events e JOIN event_evidence ee ON ee.event_id=e.id
       WHERE e.event_type=? AND ee.supports=1 AND e.publication_status='published')`,version,f.type,f.type);
-  // Event-only reads start from evidence and seek the corresponding projection.
-  // All-mode searches can reject unmatched text before touching event tables.
-  const eventsOnly = f.mode==="events" && !narrow;
-  const needJoin = f.mode==="events" || f.mode==="leads" || timed || f.status || f.type;
-  const join = eventsOnly ? `(
-      SELECT ee.document_id,min(ee.event_id) event_id FROM event_evidence ee JOIN events e ON e.id=ee.event_id
-      WHERE ee.supports=1 AND e.publication_status='published' GROUP BY ee.document_id
-    ) m CROSS JOIN topic_projection p ON m.document_id=p.document_id`
-    : needJoin ? `LEFT JOIN event_evidence m ON m.document_id=p.document_id AND m.event_id=${mappedEvent}` : "";
-  const hasIndex = name => db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='topic_projection' AND name=?").get(name);
-  const ordered = !narrow && !eventsOnly && hasIndex("timeline_order");
-  const bySource = f.sources && hasIndex("topic_by_source");
-  const scan = bySource ? "INDEXED BY topic_by_source" : ordered ? "INDEXED BY timeline_order" : "";
-  const query=`
-    SELECT p.document_id id,p.sort_at sort,${needJoin?"m.event_id":mappedEvent} eid,p.revision
-    FROM ${eventsOnly?join:`topic_projection p ${scan} ${join}`}
-    ${text&&!sequential&&!splitScan?"CROSS JOIN documents d ON d.id=p.document_id":""} WHERE ${where.join(" AND ")}
-    ORDER BY ${ordered?"":"+"}p.sort_at DESC,p.document_id DESC`;
-  const rows=[], seen=new Set(), hash=createHash("sha256");
-  let total=0, rest=0;
-  const matches=db.prepare(query);
-  matches.setReturnArrays(true);
-  for (const [id,sort,eid,revision] of matches.iterate(...args)) {
-    hash.update(eid===null ? "["+revision+",null]" : JSON.stringify([revision,eid]));
-    if (eid && seen.has(eid)) continue;
-    if (eid) seen.add(eid);
-    total++;
-    if (last && (sort>last.sort || (sort===last.sort && id>=last.id))) continue;
-    rest++;
-    if(rows.length<size) rows.push({id,sort,eid});
+  return {text,sequential,splitScan,timed,narrow};
+}
+
+const digest=value=>createHash("sha256").update(JSON.stringify(value)).digest("base64url");
+const changed=()=>{throw new CapabilityError(409,"snapshot_changed","Refresh from the first page");};
+function selection(value) {
+  if (value===undefined) return null;
+  if (typeof value==="string") value=value.split(",");
+  if (!Array.isArray(value) || value.some(v=>typeof v!=="string" || !v || v.length>256)) fail();
+  return [...new Set(value)].sort();
+}
+
+// Collapse simple legacy topic subscriptions into one indexed membership lookup.
+// Expressions with more than one condition remain independent AND groups.
+function unionFilters(watches) {
+  const list=[], topics=new Set();
+  for (const {filters:raw,muted} of watches) {
+    if (muted) continue;
+    const f=filters(raw);
+    if (Object.keys(f).length!==1 || !(f.groups||f.topics)) list.push(f);
+    else for (const id of f.topics || topicCatalog.filter(t=>f.groups.includes(t.groupId)).map(t=>t.id)) topics.add(id);
   }
-  const fingerprint=hash.digest("base64url");
-  if(last && last.fingerprint!==fingerprint) throw new CapabilityError(409,"snapshot_changed","Refresh from the first page");
-  const items=rows.map(r=>entry(db,version,usage,r.id,at,r.eid));
-  const remaining=rest-rows.length, end=rows.at(-1);
-  const nextCursor=remaining?Buffer.from(JSON.stringify({scope,boundary,at,fingerprint,sort:end.sort,id:end.id})).toString("base64url"):null;
-  return {items,total,remaining,nextCursor,snapshot:at,index};
+  if (topics.size) list.push({topics:[...topics]});
+  return list;
+}
+
+function readerPage(db,usage,now,input) {
+  const {reader=true,countsOnly=false,limit=30,cursor,watchId,savedIds,excludeIds,...requested}=input;
+  const size=Number(limit);
+  if (![true,"true"].includes(reader)||!Number.isInteger(size)||size<1||size>100 ||
+      (watchId!==undefined && (typeof watchId!=="string" || !watchId))) fail();
+  if (typeof countsOnly!=="boolean" || (countsOnly && (watchId!=="all" || cursor!==undefined || savedIds!==undefined))) fail();
+  const f=filters(requested), saved=selection(savedIds), excluded=selection(excludeIds);
+  const watches=watchId==="all" ? db.prepare("SELECT * FROM personal_watches ORDER BY id").all().map(watch)
+    : watchId ? [findWatch(db,watchId)] : [];
+  const index=projectionStatus(db), version=index.activeVersion;
+  if (version!==TOPIC_VERSION) {
+    if(cursor) changed();
+    throw new CapabilityError(503,"reader_rebuilding","Reader projection is rebuilding");
+  }
+  const scope=digest([usage,watchId,f,saved,excluded]);
+  // Appends cannot enter this sequence. Only non-append mutations invalidate a
+  // continuation. A pending edit must not leak through live document fields.
+  const dirty=db.prepare(`SELECT DISTINCT c.document_id FROM topic_changes c JOIN reader_rows r
+    ON r.version=c.version AND r.document_id=c.document_id WHERE c.prior IS NULL AND c.version=? ORDER BY c.document_id`).all(version);
+  const stamp=digest([version,index.activatedAt,watches]);
+  const epoch=digest([db.prepare("SELECT epoch FROM reader_state").get().epoch,dirty]);
+  let boundary=index.cursor, at=now, last;
+  if (cursor!==undefined) {
+    if(typeof cursor!=="string"||!cursor||cursor.length>4096) fail();
+    try {last=JSON.parse(Buffer.from(cursor,"base64url"));} catch {fail();}
+    if(last?.scope!==scope || !Number.isSafeInteger(last.boundary) || last.boundary>boundary ||
+       !Number.isSafeInteger(last.total)||!Number.isSafeInteger(last.read)||last.read<1||last.read>=last.total||
+       typeof last.sort!=="string"||typeof last.id!=="string"||!Number.isFinite(Date.parse(last.at))) fail();
+    if(last.stamp!==stamp) changed();
+    boundary=last.boundary; at=last.at;
+  }
+  const args=[version,boundary,usage,at];
+  const where=["p.version=?","p.revision<=?",visible,"+p.sort_at<=?","p.eligible=1",
+    "p.source_id IN (SELECT id FROM sources WHERE enabled=1)"];
+  if(dirty.length) where.push("p.document_id NOT IN (SELECT document_id FROM topic_changes WHERE prior IS NULL)");
+  const gate=readerEventGate(at);
+  where.push(gate.sql); args.push(...gate.values);
+  function expression(rule) {
+    const parts=[];
+    const add=(sql,...values)=>{parts.push(sql);args.push(...values);};
+    if(rule.category) add("instr(p.categories,?)>0",","+rule.category+",");
+    if(rule.regions) {
+      const geo=[];
+      for (const code of rule.regions) {
+        geo.push("instr(p.direct,?)>0"); args.push(","+code+",");
+        if(rule.includeRelated) {geo.push("instr(p.related,?)>0");args.push(","+code+",");}
+      }
+      const countries=[...regionCodes].filter(code=>code.length===2 && readerGeo({locationJson:{country_code:code}}).directRegions.some(r=>rule.regions.includes(r)));
+      if(countries.length) {
+        geo.push("(p.event_id IS NOT NULL AND p.event_id IN (SELECT event_id FROM event_locations WHERE country_code IN (SELECT value FROM json_each(?))))");
+        args.push(JSON.stringify(countries));
+      }
+      parts.push("("+geo.join(" OR ")+")");
+    }
+    conditions(rule,version,at,index,(sql,...values)=>{
+      const clause=sql.replaceAll("m.event_id","p.event_id");
+      if (/p\.(?:title|url|language|claims_json)\b/.test(clause)) {
+        add(`EXISTS(SELECT 1 FROM topic_projection article JOIN documents d ON d.id=article.document_id
+          WHERE article.version=p.version AND article.document_id=p.document_id AND (${clause.replace(/p\.(title|url|language|claims_json)\b/g,"article.$1")}))`,...values);
+      } else add(clause,...values);
+    },true);
+    return "("+ (parts.join(" AND ")||"1") +")";
+  }
+  where.push(expression(f));
+
+  for(const [ids,op] of [[saved,"IN"],[excluded,"NOT IN"]]) if(ids) {
+    where.push(`coalesce(p.event_id,p.document_id) ${op} (SELECT value FROM json_each(?))`);
+    args.push(JSON.stringify(ids));
+  }
+  if(countsOnly) {
+    // One aggregate scan per batch, independent of the paginated feed.
+    const watchCounts=[];
+    const common=args.length;
+    for(let i=0;i<watches.length;i+=64) {
+      args.length=common;
+      const batch=watches.slice(i,i+64);
+      if (batch.every(w=>w.muted)) {
+        watchCounts.push(...batch.map(({id})=>({id,muted:true,total:0})));
+        continue;
+      }
+      const counts=batch.map(w=>w.muted?"0":`count(DISTINCT CASE WHEN ${expression(filters(w.filters))}
+        THEN coalesce(p.event_id,p.document_id) END)`);
+      const stmt=db.prepare(`WITH matches AS NOT MATERIALIZED (SELECT p.* FROM reader_rows p WHERE ${where.join(" AND ")})
+        SELECT ${counts.join(",")} FROM matches p`);
+      stmt.setReturnArrays(true);
+      const totals=stmt.get(...args);
+      batch.forEach(({id,muted},j)=>watchCounts.push({id,muted,total:totals[j]}));
+    }
+    return {watchCounts,snapshot:at,index};
+  }
+  const rules=unionFilters(watches);
+  if ((watchId && !rules.length) || saved?.length===0) {
+    return {items:[],total:0,remaining:0,nextCursor:null,snapshot:at,index,focus:null};
+  }
+  if(watchId) where.push("("+rules.map(expression).join(" OR ")+")");
+  const cte=`WITH eligible AS NOT MATERIALIZED (SELECT p.* FROM reader_rows p WHERE ${where.join(" AND ")})`;
+  // Writers may replace evidence with identical rows. Only revalidate this
+  // query when the change marker moves, not for every page or new append.
+  let total=last?.total, fingerprint=last?.fingerprint;
+  if (!last || last.epoch!==epoch) {
+    const check=db.prepare(cte+` SELECT count(*)-count(event_id)+count(DISTINCT event_id) n,
+      group_concat(json_array(revision,event_id)) members FROM (
+        SELECT revision,event_id FROM eligible ORDER BY sort_at DESC,document_id DESC
+      )`).get(...args);
+    const hash=createHash("sha256").update(check.members??"").digest("base64url");
+    if(last && (fingerprint!==hash || total!==check.n)) changed();
+    fingerprint=hash;
+    total=check.n;
+  }
+  if (!total) return {items:[],total,remaining:0,nextCursor:null,snapshot:at,index,focus:null};
+  // Event representatives are chosen after all predicates, before the seek.
+  const winner=`(r.event_id IS NULL OR NOT EXISTS (SELECT 1 FROM reader_rows p INDEXED BY reader_event
+    WHERE p.event_id IS NOT NULL AND p.event_id=r.event_id AND (p.sort_at,p.document_id)>(r.sort_at,r.document_id)
+      AND ${where.join(" AND ")}))`;
+  const ordered="r.sort_at DESC,r.document_id DESC";
+  const rows=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.sort_at FROM eligible r
+    WHERE ${last?"(r.sort_at,r.document_id)<(?,?) AND ":""}${winner} ORDER BY ${ordered} LIMIT ?`)
+    .all(...args,...(last?[last.sort,last.id]:[]),...args,size);
+  const hydrate=r=>entry(db,version,usage,r.document_id,at,r.event_id);
+  const items=rows.map(hydrate), read=(last?.read??0)+items.length;
+  const remaining=total-read,end=rows.at(-1);
+  if(remaining<0 || (remaining && rows.length<size)) changed();
+  const nextCursor=remaining?Buffer.from(JSON.stringify({scope,stamp,epoch,fingerprint,boundary,at,total,read,sort:end.sort_at,id:end.document_id})).toString("base64url"):null;
+  let focus=null;
+  if (!last&&!watchId&&!saved&&!excluded&&!Object.keys(f).some(k=>k!=="includeRelated")) {
+    const top=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.focus FROM eligible r
+      WHERE r.sort_at>=? AND r.focus>0 AND ${winner} ORDER BY r.focus DESC,${ordered} LIMIT 1`)
+      .get(...args,new Date(Date.parse(at)-72*3600000).toISOString(),...args);
+    if (top) focus={...(items.find(i=>i.documentId===top.document_id)??hydrate(top)),
+      reason:[null,"近期發布的最新消息","近期涵蓋多個主題的報導","近期科技發布或技術進展","近期 AI 版本發布或技術進展","近期 AI 產品或工具功能更新","近期 AI 版本或官方功能更新"][top.focus]};
+  }
+  return {items,total,remaining,nextCursor,snapshot:at,index,focus};
 }

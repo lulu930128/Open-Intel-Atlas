@@ -195,6 +195,15 @@ test("offline V1 A→B, V2, rollback V1 preserves evidence, pending edits and si
     assert.equal(history().length, size+1);
     assert.equal(history().find(row=>row.content_hash==="C").version, v2);
     assert.equal(db.prepare("SELECT count(*) n FROM topic_build WHERE active=1 AND target=1").get().n, 1);
+    for(let i=0;i<2;i++) {
+      db.exec(`INSERT INTO topic_history SELECT * FROM topic_projection WHERE version IN (SELECT version FROM topic_build WHERE active=0 AND target=0);
+        DELETE FROM topic_projection WHERE version IN (SELECT version FROM topic_build WHERE active=0 AND target=0)`);
+      installProjection(db,v2);
+      rebuildBatch(db,10,v2);
+      installProjection(db);
+      rebuildBatch(db);
+      assert.equal(db.prepare("SELECT count(*) n FROM topic_projection WHERE version=?").get(v2).n,2);
+    }
     edit("F");
     assert.equal(projectionStatus(db).remaining, 1);
     assert.equal(rebuildBatch(db).processed, 2);

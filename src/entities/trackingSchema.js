@@ -77,7 +77,7 @@ export function migrateTracking(db,now) {
         SELECT id,source_id,finished_at FROM source_runs WHERE source_id IN ('twse-material-info','tpex-material-info')
         AND status='success' AND not_modified=0 AND finished_at IS NOT NULL;
       CREATE TRIGGER IF NOT EXISTS ct_run_window AFTER UPDATE OF status ON source_runs
-        WHEN NEW.source_id IN ('twse-material-info','tpex-material-info') AND NEW.status='success'
+        WHEN NEW.trigger_kind<>'issuer_history' AND NEW.source_id IN ('twse-material-info','tpex-material-info') AND NEW.status='success'
           AND NEW.not_modified=0 AND NEW.finished_at IS NOT NULL BEGIN
           INSERT OR IGNORE INTO ct_window(run_id,source_id,finished_at) VALUES(NEW.id,NEW.source_id,NEW.finished_at);
         END;

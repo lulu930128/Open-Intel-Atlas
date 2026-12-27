@@ -300,3 +300,9 @@ scheduled_at、source_published_at/timestamp_semantics、provider_published_at�
 schema 11 加入 `effective_date`、`scheduled_semantics` 與 append-only `macro_policy_decisions`。FOMC 只有生效日期時保留 date-only，`effective_at` 不填入假定午夜；決議上下限必須符合本次 Observation，statement 與 implementation note 保留各自 raw lineage。一般會議的 14:00 Eastern 預期時間標記為排程政策，不能冒充官方日曆明示時間。
 
 正式 provider 包含 CPI/PPI/PCE、BLS Employment、BEA GDP、DOL Claims 與 Fed FOMC。詳見 [來源實作與正式驗證](../agent-runs/macro-sources/Progress.md) 與[泛化施工紀錄](../agent-runs/macro-generalization/Progress.md)。
+
+### Schema 16 的研究儲存 layout 2
+
+研究資料的結構由 src/entities/researchStorage.sql 唯一管理，空庫初始化與停寫副本遷移共用。既有非空 layout 1 不在啟動時同步搬移。research_storage.layout=2 時 entity_resolution_runs 是 resolution_record 與 resolution_scope 的相容 view，兩個 mention FK 指向實體記錄。ct_check_record 以合法 JSON 不會出現的控制碼儲存重複鍵，ct_check view 回復逐字內容，原 seq、索引與不可變限制保留。ct_due 控制目前排程，as_of 與續頁仍使用觀測當時的 next_at。ct_resolution_key 索引最新輸入，主檔鍵、撤銷、證據變更和規則版本驅動 pending。正常重啟只續 pending，全量重算明確指定 resumeEvidence 的 "all" 模式。
+
+離線重整才將非 active 且非 target 的舊投影整列移至 topic_history，保留 revision、來源、時間、證據與 claims，釋放其可重建索引。topic_changes 以 AUTOINCREMENT 保持跨版本修訂順序，timeline 只合併相鄰且相同的來源觀測。

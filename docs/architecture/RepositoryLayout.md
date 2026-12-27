@@ -60,3 +60,9 @@ flowchart LR
 | `node_modules/` | 依鎖檔安裝。發行驗證會以新目錄重建 |
 
 接續閱讀[開發與驗證](../guides/development.md)、[資料模型](DataModel.md)與[對外介面](ExternalInterfaces.md)。
+
+容量維護入口按責任分工
+
+* scripts/capacity-inventory.py 僅盤點檔案、引用及占用線索。scripts/backup-p16.py 產生和還原不可變 checkpoint。scripts/verify-legacy-capacity.py 只處理本次已列名的舊工程副本，以共同 seed 和變動頁面逐位元組重建，--restore MANIFEST NEW_FILE 可還原到空白目的地。移除原副本前須核對還原 SHA-256。
+* scripts/switch-capacity.ps1 沿用原 Tray，scripts/stage-capacity.py 執行停寫、隔離及正式路徑檢查，scripts/compact-atlas.py 僅接受 ProjectTestTemp 的 trial.db。src/entities/researchStorage.sql 是空庫和遷移共用的實體配置。
+* scripts/audit-capacity.py 比對新舊副本。scripts/verify-capacity.mjs、scripts/verify-capacity-backup.py、scripts/profile-capacity.mjs 驗證資料、還原反例與隔離 SQL 耗時。scripts/verify-p16-live.mjs 的 capacity 模式比對 REST 與 MCP。scripts/capacity-progress.py RECEIPTS OUTPUT 唯讀核對原缺口母體與收斂結果。

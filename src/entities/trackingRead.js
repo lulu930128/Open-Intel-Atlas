@@ -97,6 +97,8 @@ export function trackingRead(db,input,profile,now) {
     WHERE r.id=?`);
   const check=db.prepare(`SELECT seq,attempt,due_at,revision,finished_at,result,coverage,next_at FROM ct_check
     WHERE item_id=? AND revision=? AND seq<=? AND finished_at<=? ORDER BY seq DESC LIMIT 1`);
+  const liveDue=!input.as_of&&!input.cursor&&!changes && db.prepare(`SELECT next_at FROM ct_due WHERE item_id=? AND expected_revision=?
+    AND (? IS NULL OR ?=(SELECT max(seq) FROM ct_check WHERE item_id=ct_due.item_id))`);
   const data=rows.slice(0,p.limit).map(row=>{
     const r=revision.get(row.rid);
     const k=detail&&!row.check_id||changes?null:check.get(r.item_id,r.revision,row.check_id??p.c,p.at);
@@ -105,7 +107,7 @@ export function trackingRead(db,input,profile,now) {
       revision:r.revision,baseline:r.baseline,previous:r.previous,sequence:r.sequence,recorded_at:r.recorded_at,
       state:r.state,review:r.review,reason:r.reason,rule:r.rule,original_due:r.original_due,current_due:r.target,
       old_state:r.old_state,old_target:r.old_target,actual:r.actual,on_time:null,...JSON.parse(r.details),
-      next_check_at:k?.next_at??r.next_check_at,last_check:k?{...k,coverage:JSON.parse(k.coverage)}:null,
+      next_check_at:(liveDue?liveDue.get(r.item_id,r.revision,row.check_id??null,row.check_id??null)?.next_at:null)??k?.next_at??r.next_check_at,last_check:k?{...k,coverage:JSON.parse(k.coverage)}:null,
       evidence:[{id:r.evidence_id,source_id:r.source_id,document_id:r.document_id,role:r.role,source_run_id:r.source_run_id,
         published_at:r.published_at,observed_at:r.observed_at,content_version:r.content_version,locator:r.locator,
         provenance:r.provenance,reconstruction:r.reconstruction,rights:JSON.parse(r.rights_json),

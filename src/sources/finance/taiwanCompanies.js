@@ -160,6 +160,10 @@ export async function fetchTpexMaterialInfo({ source, http, now }) {
   const fetch = await http.getJson("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O", { timeoutMs: source.timeoutMs });
   const fetchedAt = now();
   if (Number(fetch.status) === 304) return notModifiedResult(source, fetch, startedAt, fetchedAt, "disclosure");
+  return tpexDisclosureResult(source,fetch,startedAt,fetchedAt);
+}
+
+export function tpexDisclosureResult(source,fetch,startedAt,fetchedAt) {
   const rows = requireArrayPayload(fetch, source.id);
   const candidates = rows.map((row) => materialDocument(source, row, "TPEx", fetchedAt)).filter(Boolean);
   const failed = rows.length - candidates.length;

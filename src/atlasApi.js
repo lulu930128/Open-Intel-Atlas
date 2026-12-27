@@ -25,11 +25,27 @@ export async function handleV1Api(request, response, requestUrl, context) {
 
   const watch = /^\/api\/v1\/watches(?:\/([a-f0-9-]{36}))?$/.exec(pathname);
   const detail = /^\/api\/v1\/timeline\/([^/]+)$/.exec(pathname);
-  if (watch || requestUrl.searchParams.has("watchId")) {
+  const readerPost=request.method==="POST" && pathname==="/api/v1/timeline";
+  if (watch || readerPost || ["watchId","savedIds","excludeIds"].some(key=>requestUrl.searchParams.has(key))) {
+    response.setHeader("Cache-Control","private, no-store");
     if (!isLoopbackRequest(request) || request.headers.origin || request.headers["x-atlas-personal"] !== "1"
         || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host || "")) {
       throw new ApiError(403,"personal_only","Private server access required");
     }
+  }
+  if (readerPost) {
+    if (requestUrl.searchParams.size) throw new ApiError(400,"duplicate_filter","Use JSON only");
+    const chunks=[];
+    let size=0;
+    for await (const chunk of request) {
+      if ((size+=chunk.length)>2097152) throw new ApiError(413,"too_large","Reader selection is too large");
+      chunks.push(chunk);
+    }
+    let input;
+    try { input=JSON.parse(Buffer.concat(chunks).toString()); }
+    catch { throw new ApiError(400,"invalid_json","Expected JSON"); }
+    if (input?.reader!==true) throw new ApiError(400,"invalid_filter","Reader required");
+    return sendCollection(response,context,"timeline",input);
   }
   if (watch) {
     const method = request.method, id = watch[1];

@@ -178,7 +178,7 @@ test("G1-A: stale or tampered repair plan is rejected before any derived writes"
   assert.equal(store.listStories({ limit: 1 }).items[0].last_seen_at, fact);
 });
 
-test("G1-B: real adapter duplicate issuer hints no longer collide; refetch replaces unresolved rows", async (t) => {
+test("G1-B: real adapter duplicate issuer hints no longer collide; identical refetch preserves unresolved evidence without another run", async (t) => {
   const store = withStore(t);
   const originalRow = JSON.parse(readFileSync(new URL("./fixtures/tpex-material-g1.json", import.meta.url), "utf8"));
   const result = await material([originalRow]);
@@ -191,7 +191,7 @@ test("G1-B: real adapter duplicate issuer hints no longer collide; refetch repla
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM documents").get().n, 1);
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM unresolved_entity_mentions").get().n, 1);
   assert.deepEqual(store.db.prepare("SELECT unresolved_count, ambiguous_count, error_count FROM entity_resolution_runs").all()
-    .map(r => ({ ...r })), [1, 1].map(() => ({ unresolved_count: 1, ambiguous_count: 0, error_count: 0 })));
+    .map(r => ({ ...r })), [{ unresolved_count: 1, ambiguous_count: 0, error_count: 0 }]);
   assert.deepEqual(store.db.prepare("SELECT DISTINCT version FROM entity_resolution_runs").all().map(r => r.version), ["1.0.1"]);
   assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
 });

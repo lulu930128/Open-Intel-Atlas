@@ -267,3 +267,26 @@ export function personalNewsroom(store, macroCalendar, now, summaries) {
     }
   };
 }
+
+// R4 ranks all dated reader candidates within the snapshot window. This
+// score never changes an Event, topic, usage right, or the order of the feed.
+export function readerFocusScore(doc, categories) {
+  const title=doc.title.normalize("NFKC");
+  if (doc.unchanged || doc.withdrawn || doc.providerStatus==="withdrawn" ||
+      doc.claims?.some(c=>["quota_reset","limit_change","promotion"].includes(c.type) || c.status==="withdrawn") ||
+      (!doc.publishedAt && !doc.day) ||
+      /額度|配額|重置|用量|訂閱|quota|rate limits?|reset|usage limits?|weekly refresh|pricing|maintenance|outage|incident|deprecat|撤回|withdrawn/i.test(title)) return 0;
+  const ordinary=categories.length>1 && !categories.includes("ai") ? 2 : 1;
+  if (!categories.includes("technology") && !categories.includes("ai")) return ordinary;
+  if (/反對開源|洽談|傳聞|據傳|傳升級|開源模型跑分|疑似|rumou?r|費率|調漲|戰略|報告|禁令|限制|封殺|遭濫用|政策|股價|投資|攻擊|駭侵|淪陷|漏洞|breach|attack|vulnerabilit/i.test(title)) return ordinary;
+  const version=/(?:gpt|claude|opus|sonnet|gemini|codex|llama|qwen)[- ]?v?\d+\.\d|\bv?\d+\.\d+\.\d+\b/i.test(title);
+  const official=doc.documentType==="official_statement" || /-changelog$/.test(doc.sourceId);
+  const shipped=/推出|發布|發表|開放|新增|上線|升級|現已|released?|introducing|launch|now available|can now|is here|rollout|adds? support/i.test(title);
+  const feature=/升級.{0,20}AI\s*代理.{0,12}納入|(?:推出|發布|發表|開源|新增|納入|開放).{0,16}(?:模型|AI\s*工具|推論引擎|代理|SDK|API)|(?:模型|AI\s*工具|SDK|API).{0,10}(?:發布|推出|升級)|(?:new|release[ds]?|introducing) .{0,30}(?:model|agent|sdk|api|tool)/i.test(title);
+  if (categories.includes("ai")) {
+    if ((version && (official || shipped)) || (official && shipped && doc.product)) return 6;
+    if (feature && /[a-z]{3,}|[a-z]+[-.][a-z]+/i.test(title)) return 5;
+    if (feature || /(?:效能提升|推論成本降低|推論成本減半|inference speed).{0,8}(?:\d|倍|半)/i.test(title)) return 4;
+  }
+  return feature && shipped ? 3 : ordinary;
+}

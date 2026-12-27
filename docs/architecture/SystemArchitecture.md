@@ -256,3 +256,9 @@ Legacy API 在 deprecation window 內可保留 mapping，但 canonical store 不
 ## 15. 待決策
 
 優先需要使用者確認：部署範圍、多語策略、通知時效、保存期限、LLM 角色，以及是否把資安／能源／醫療升為第一級 domain。這些決策不阻擋 M1 canonical ingestion foundation，但會影響 UI、公開 API 與容量設計。
+
+## 16. 研究儲存、容量與歷史回補
+
+* `AtlasStore` 仍管理正式主庫。解析以 ct_input 與 ct_resolution_key 保存依賴，輸入證據、主檔或規則改變才喚醒相應工作。撤銷會經過原關聯與追蹤流程。ct_due 保存現行排程，只有觀測改變才新增不可變的檢查紀錄。歷史查詢從檢查當時的排程讀取。詳見[研究儲存](DataModel.md#schema-16-的研究儲存-layout-2)。
+* 正常 scheduler 先分配即時採集。atlasRecovery 從缺日、上市櫃身分與交易所有效批次規劃同一公司的月窗。原 collector 取得可恢復的租約，透過 issuerHistory 對應 MOPS 清單、申報鍵、公開時間、明細與本機舊證據，再走原 pipeline、raw archive、tracking。月窗只影響相同公司的缺日。整個來源的即時水位、健康、退避及其他公司不得套用單一公司結果。
+* 主庫保留當前與重建中版本的可查索引。退役的觀測以完整欄位和原 revision 存入歷史。相同分類版本重新啟用仍經過 topic_changes，回復後可繼續追查。個人關注不嵌入衍生投影。維護在最新還原點的隔離副本完成轉換與驗證，通過後由原 Tray 切回已核對 C/E 路徑的主庫。故障情境與回退步驟見[維運指南](../guides/operations.md#ola-容量維護與中斷復原)。

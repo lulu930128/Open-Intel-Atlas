@@ -169,6 +169,10 @@ export async function fetchTwseMaterialInfo({ source, http, now }) {
   if (!Array.isArray(fetch.data)) {
     throw new TypeError(`${source.id} returned unsupported_shape: expected an array payload`);
   }
+  return twseDisclosureResult(source,fetch,startedAt,fetchedAt);
+}
+
+export function twseDisclosureResult(source,fetch,startedAt,fetchedAt) {
   const rows = fetch.data;
   const candidates = rows.map((row) => {
     const title = row["主旨 "] ?? row["主旨"];

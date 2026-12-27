@@ -1,4 +1,5 @@
-import { buildCatchupWindow, completionState, saveRecovery } from "./atlasRecovery.js";
+import { issuerHistory } from "./sources/finance/issuerHistory.js";
+import { claimIssuerHistory,finishIssuerHistory,buildCatchupWindow, completionState, saveRecovery } from "./atlasRecovery.js";
 import { trackingSlice } from "./entities/tracking.js";
 import { performance } from "node:perf_hooks";
 import { macroNextDue, pendingWatchReleases, wakeMacroSchedules } from "./macro/scheduler.js";
@@ -30,7 +31,7 @@ export function createCollector({ store, registry, http, config, logger = consol
     const runId = store.beginSourceRun(source, startedAt, options);
     if (!source.enabled) {
       const result = { source_id: sourceId, run_id: runId, status: "disabled", reason: source.disabledReason };
-      lastResults.set(sourceId, result);
+      if (!options.history) lastResults.set(sourceId, result);
       return result;
     }
 
@@ -77,7 +78,8 @@ export function createCollector({ store, registry, http, config, logger = consol
       targetExecution = typeof source.runTarget === "function"
         ? await runTargetedSource({ store, runId, source, context: sourceContext, now: nowIso })
         : null;
-      const sourceResult = targetExecution?.result || await source.run(sourceContext);
+      const sourceResult = options.history ? await issuerHistory(sourceContext,options.history,store.db)
+        : targetExecution?.result || await source.run(sourceContext);
       if (sourceResult.source_id !== source.id) {
         throw new Error(`Source result mismatch: expected ${source.id}, got ${sourceResult.source_id}`);
       }
@@ -156,7 +158,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         truncated: result.truncated,
         warnings: result.warnings
       });
-      lastResults.set(sourceId, result);
+      if (!options.history) lastResults.set(sourceId, result);
       return result;
     } catch (error) {
       const finishedAt = nowIso();
@@ -186,7 +188,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         warnings: error?.retryAfterAt ? ["provider_retry_at:" + error.retryAfterAt] : [],
         durationMs: result.duration_ms
       });
-      lastResults.set(sourceId, result);
+      if (!options.history) lastResults.set(sourceId, result);
       logger.warn?.(`[atlas] source ${sourceId} ${status}: ${result.error_message}`);
       return result;
     } finally {
@@ -531,6 +533,19 @@ export function startCollectorScheduler({
       }).catch(error => logger.error?.(`[atlas] scheduler source ${id} failed`, error))
         .finally(() => activeRuns.delete(id));
       activeRuns.set(id, run);
+    }
+    if(store.db && activeRuns.size < config.collector.concurrency &&
+        ![...activeRuns.keys()].some(id=>id.endsWith("-material-info"))) {
+      const job=claimIssuerHistory(store,tickAt,activeRuns);
+      if(job) {
+        const id=job.source_id;
+        const task=collector.runSource(id,{triggerKind:"issuer_history",history:job,
+          catchupFrom:job.start_at,catchupTo:job.end_at,catchupMode:"window"})
+          .then(result=>finishIssuerHistory(store,job,result,nowIso()))
+          .catch(error=>logger.warn?.("[atlas] issuer window pending: "+error.message))
+          .finally(()=>{activeRuns.delete(id);arm(0);});
+        activeRuns.set(id,task);
+      }
     }
   }
 

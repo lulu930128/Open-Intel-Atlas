@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { migrateMacroV9 } from "./macro/schema.js";
 import { migrateMacroV10 } from "./macro/migrationV10.js";
 import { migrateMacroV11 } from "./macro/migrationV11.js";
@@ -9,7 +10,8 @@ import { migrateChangeJournal } from "./macro/changeJournal.js";
 import { migrateEvidence } from "./entities/evidence.js";
 import { migrateTracking } from "./entities/trackingSchema.js";
 import { initializeMacroDeadlines } from "./macro/store.js";
-import { initializeRecovery } from "./atlasRecovery.js";
+import { initializeResolution } from "./entities/resolve.js";
+import { initializeRecovery, initializeIssuerRecovery } from "./atlasRecovery.js";
 import { installProjection } from "./documents/projection.js";
 export const SCHEMA_VERSION = 16;
 
@@ -700,7 +702,17 @@ export function initializeAtlasSchema(db) {
   migrateTracking(db, now);
   db.exec("BEGIN IMMEDIATE");
   try {
+    // The v16 public schema remains readable by the previous build.
+    // Occupied databases must be staged and verified offline; never rewrite
+    // millions of audit rows on application startup.
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='resolution_record'").get() &&
+        !db.prepare("SELECT 1 FROM entity_resolution_runs LIMIT 1").get() &&
+        !db.prepare("SELECT 1 FROM ct_check LIMIT 1").get()) {
+      db.exec(readFileSync(new URL("./entities/researchStorage.sql",import.meta.url),"utf8"));
+    }
     initializeRecovery(db);
+    initializeResolution(db);
+    initializeIssuerRecovery(db);
     initializeMacroDeadlines(db);
     installProjection(db);
     db.exec("CREATE INDEX IF NOT EXISTS timeline_order ON topic_projection(version,sort_at DESC,document_id DESC,revision,usage_context)");

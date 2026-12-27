@@ -1,3 +1,4 @@
+import { installReaderIndex, readerWriter } from "./readerIndex.js";
 import { classifyTopics, TOPIC_VERSION } from "../atlasClassification.js";
 
 // The legacy domain/promotion projection remains authoritative for its consumers.
@@ -27,7 +28,9 @@ function inputs(alias) {
     claimsJson: meta("claims"), product: meta("product"),
     evidenceKind: meta("evidence_kind"), originalUrl: meta("original_url"),
     usageContext: meta("rights.usage_context"),
-    reportedAnnouncementAt: meta("reported_announcement_at"), timePrecision: meta("time_precision")
+    reportedAnnouncementAt: meta("reported_announcement_at"), timePrecision: meta("time_precision"),
+    publicationDay: meta("publication_day"), affectedCountriesJson: meta("affected_countries"),
+    rightsJson: meta("rights"), unchanged: meta("weekly_refresh_unchanged")
   };
 }
 
@@ -110,6 +113,7 @@ export function installProjection(db, version = TOPIC_VERSION) {
         INSERT INTO topic_changes(version,document_id) SELECT version,NEW.id FROM topic_build WHERE target=1;
       END;
     `);
+    installReaderIndex(db);
     if (!db.prepare("SELECT 1 FROM topic_build WHERE target=1 AND version=?").get(version)) {
       db.exec("UPDATE topic_build SET target=0 WHERE target=1");
       // Hand off pending snapshots in sequence, including multiple edits that
@@ -177,6 +181,7 @@ export function catalogObjects(db, version, usage) {
 
 function statements(db) {
   return {
+    reader: readerWriter(db),
     previous: db.prepare("SELECT * FROM topic_projection WHERE version=? AND document_id=?"),
     archive: db.prepare(`INSERT INTO topic_history SELECT * FROM topic_projection WHERE version=? AND document_id=?`),
     remove: db.prepare("DELETE FROM topic_projection WHERE version=? AND document_id=?"),
@@ -199,6 +204,12 @@ export function reportedAnnouncementInstant(value, precision) {
   const ms = Date.parse(value);
   if (!Number.isFinite(ms) || !new Date(match[1]).toISOString().startsWith(match[1])) return null;
   return new Date(ms).toISOString();
+}
+
+export function publicationDay(value, precision) {
+  if (precision !== "day" || typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value) ? value : null;
 }
 
 // Read-only audit and rebuild share inputs. Never fill a pending old snapshot
@@ -227,12 +238,16 @@ export function classifyProjectionInput(doc) {
 
 function project(sql, row, at, version) {
   const doc = row.prior ? JSON.parse(row.prior) : row;
+  // Pre-1.2 builds sorted undated records by intake. A day boundary is
+  // only an ordering key. Keep published_at null for date-only records.
+  const day = !/^1\.[01]\./.test(version) && publicationDay(doc.publicationDay, doc.timePrecision);
   const { topics, objects, claims, unknownReason } = classifyProjectionInput(doc);
   const key = [version, row.document_id];
   const previous = sql.previous.get(...key);
   const evidence = {
     sort_at: doc.publishedAt || (version !== "1.0.0" &&
-      reportedAnnouncementInstant(doc.reportedAnnouncementAt, doc.timePrecision)) || doc.firstSeenAt,
+      reportedAnnouncementInstant(doc.reportedAnnouncementAt, doc.timePrecision)) ||
+      (day && day + "T00:00:00.000Z") || doc.firstSeenAt,
     topics_json: JSON.stringify(topics),
     objects_json: JSON.stringify(objects), claims_json: JSON.stringify(claims), unknown_reason: unknownReason ?? null,
     title: doc.title, url: doc.url, source_id: doc.sourceId, published_at: doc.publishedAt,
@@ -240,7 +255,10 @@ function project(sql, row, at, version) {
   };
   if (previous) {
     // Revisiting a version does not turn an unchanged poll into a revision.
-    if (Object.keys(evidence).every(k => evidence[k] === previous[k])) return 0;
+    if (Object.keys(evidence).every(k => evidence[k] === previous[k])) {
+      if (version===TOPIC_VERSION) sql.reader?.(...key,previous.revision,evidence.sort_at,doc,topics,day,true,claims);
+      return 0;
+    }
     sql.archive.run(...key);
     sql.remove.run(...key); // cascading removal of prior search links
   }
@@ -248,6 +266,7 @@ function project(sql, row, at, version) {
     evidence.objects_json, evidence.claims_json, evidence.unknown_reason, doc.rawFetchId, doc.sourceRunId,
     doc.title, doc.url, doc.sourceId, doc.publishedAt, doc.observedAt, doc.contentHash,
     doc.revisionHash, doc.usageContext, doc.language);
+  if (version===TOPIC_VERSION) sql.reader?.(...key,row.seq,evidence.sort_at,doc,topics,day,false,claims);
   for (const id of new Set(topics.map((t) => t.id))) sql.topic.run(...key, id);
   for (const id of new Set(objects.map((o) => o.id))) sql.object.run(...key, id);
   claims.forEach((claim, index) => sql.claim.run(...key, index, claim.type, claim.status,

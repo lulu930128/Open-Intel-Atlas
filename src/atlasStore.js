@@ -8,6 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { boundedJson, parseJson, redactUrl, stableId } from "./core/utils.js";
+import { resolutionSignature } from "./entities/resolve.js";
 import { capture, preserveBaseline, recordLinks } from "./entities/evidence.js";
 import { macroChangeRow, macroProducers } from "./macro/changeJournal.js";
 import { initializeAtlasSchema } from "./atlasSchema.js";
@@ -497,7 +498,7 @@ class AtlasStore {
       SELECT
         MAX(finished_at) AS last_attempt_at,
         MAX(CASE WHEN status IN ('success', 'partial') THEN finished_at END) AS last_success_at
-      FROM source_runs WHERE source_id = ?
+      FROM source_runs WHERE source_id = ? AND trigger_kind<>'issuer_history'
     `);
     const insertState = this.db.prepare(`
       INSERT INTO source_schedule_state (
@@ -686,7 +687,7 @@ class AtlasStore {
       .prepare(`
         SELECT rf.etag, rf.last_modified FROM raw_fetches rf
         CROSS JOIN source_runs sr ON sr.id = rf.source_run_id
-        WHERE rf.source_id = ? AND rf.request_url = ?
+        WHERE rf.source_id = ? AND rf.request_url = ? AND sr.trigger_kind<>'issuer_history'
           AND ${successfulOnly ? "sr.status = 'success'" : "sr.status IN ('success', 'partial')"}
           AND (rf.etag IS NOT NULL OR rf.last_modified IS NOT NULL)
         ORDER BY rf.fetched_at DESC LIMIT 1
@@ -1082,9 +1083,10 @@ class AtlasStore {
   upsertDocument(document, runId, rawFetchId, now = new Date().toISOString()) {
     return this.transaction(() => {
       const saved = this._upsertDocument(document, runId, rawFetchId, now);
-      if (!saved.observationOnly) capture(this.db,saved.document.id,
+      if (!saved.observationOnly) saved.resolutionUnchanged = capture(this.db,saved.document.id,
         document.raw_metadata?.macro_release_id ? "macro" : "pending",
-        {sourceId: document.source_id,sourceRunId: runId ?? null,rawFetchId: rawFetchId ?? null});
+        {sourceId: document.source_id,sourceRunId: runId ?? null,rawFetchId: rawFetchId ?? null},
+        resolutionSignature(saved.document));
       return saved;
     });
   }
@@ -1789,11 +1791,12 @@ class AtlasStore {
     const rows = this.db.prepare(`
       SELECT s.id, s.domains_json, s.enabled, s.cadence_ms, ss.last_gap_status,
         r.status AS last_status, r.started_at AS last_checked_at, r.error_message AS last_error,
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.status IN ('success', 'partial')
+        ${completedRunHealth},
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('success', 'partial')
          ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at
       FROM sources s LEFT JOIN source_schedule_state ss ON ss.source_id = s.id
       LEFT JOIN source_runs r ON r.rowid = (
-        SELECT sr.rowid FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1
+        SELECT sr.rowid FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1
       )
       ORDER BY s.enabled DESC, s.name
     `).all();
@@ -1806,15 +1809,15 @@ class AtlasStore {
 
   listSources() {
     const rows = this.db.prepare(`
-      SELECT s.*,
-        (SELECT sr.status FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS last_status,
-        (SELECT sr.started_at FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS last_checked_at,
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.status IN ('success', 'partial') ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at,
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.status IN ('failed', 'rate_limited') ORDER BY sr.started_at DESC LIMIT 1) AS last_failure_at,
-        (SELECT sr.error_message FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS last_error,
-        (SELECT sr.item_count FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS last_item_count,
-        (SELECT sr.duration_ms FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS latency_ms,
-        (SELECT sr.not_modified FROM source_runs sr WHERE sr.source_id = s.id ORDER BY sr.started_at DESC LIMIT 1) AS last_not_modified,
+      SELECT s.*, ${completedRunHealth},
+        (SELECT sr.status FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_status,
+        (SELECT sr.started_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_checked_at,
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('success', 'partial') ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at,
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('failed', 'rate_limited') ORDER BY sr.started_at DESC LIMIT 1) AS last_failure_at,
+        (SELECT sr.error_message FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_error,
+        (SELECT sr.item_count FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_item_count,
+        (SELECT sr.duration_ms FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS latency_ms,
+        (SELECT sr.not_modified FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_not_modified,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id) AS target_count,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id AND target.enabled = 1) AS enabled_target_count,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id AND target.last_outcome IN ('failed', 'rate_limited')) AS failed_target_count,
@@ -2860,7 +2863,14 @@ class AtlasStore {
   }
 
   getStats() {
-    const counts = { raw_archive: this.externalRaw?.status() || { mode: "local", available: true } };
+    const pages=this.db.prepare("PRAGMA page_count").get().page_count;
+    const pageSize=this.db.prepare("PRAGMA page_size").get().page_size;
+    const free=this.db.prepare("PRAGMA freelist_count").get().freelist_count;
+    const layout=this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='research_storage'").get()?2:1;
+    const counts = { capacity:{page_bytes:pageSize,allocated_bytes:pages*pageSize,reusable_bytes:free*pageSize,
+      research_layout:layout,latest_check:this.db.prepare("SELECT max(seq) n FROM ct_check").get().n,
+      latest_association:this.db.prepare("SELECT max(seq) n FROM ct_association").get().n},
+      raw_archive: this.externalRaw?.status() || { mode: "local", available: true } };
     for (const table of ["sources", "source_runs", "source_schedule_state", "source_targets", "source_target_runs", "raw_fetches", "documents", "document_observations", "document_promotion_decisions", "document_media", "stories", "story_updates", "events", "event_regional_relevance", "entities"]) {
       counts[table] = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table === "raw_fetches" ? this.rawFetchTable : table}`).get().count || 0);
     }
@@ -3120,7 +3130,14 @@ class AtlasStore {
   }
 }
 
+const completedRunHealth = `(SELECT f.status FROM source_runs f WHERE f.source_id=s.id
+  AND f.status<>'running' AND f.finished_at IS NOT NULL AND f.trigger_kind<>'issuer_history'
+  ORDER BY f.started_at DESC LIMIT 1) AS completed_status,
+  (SELECT f.error_message FROM source_runs f WHERE f.source_id=s.id AND f.status<>'running'
+    AND f.finished_at IS NOT NULL AND f.trigger_kind<>'issuer_history' ORDER BY f.started_at DESC LIMIT 1) AS completed_error`;
+
 function sourceHealth(row, recovery) {
+  const effective = row.last_status==="running" ? row.completed_status : row.last_status;
   const lastSuccess = Date.parse(row.last_success_at || "");
   const ageMs = Number.isFinite(lastSuccess) ? Math.max(0, Date.now() - lastSuccess) : null;
   const freshnessStatus = !Number.isFinite(lastSuccess)
@@ -3130,11 +3147,11 @@ function sourceHealth(row, recovery) {
       : "current";
   const status = !row.enabled
     ? "disabled"
-    : row.last_status === "success"
+    : effective === "success"
       ? "healthy"
-      : row.last_status === "partial"
+      : effective === "partial"
         ? "degraded"
-        : ["failed", "rate_limited"].includes(row.last_status)
+        : ["failed", "rate_limited"].includes(effective)
           ? "failed"
           : "unknown";
   return {
@@ -3144,7 +3161,7 @@ function sourceHealth(row, recovery) {
     last_fetch_status: row.last_status || null,
     last_checked_at: row.last_checked_at || null,
     last_success_at: row.last_success_at || null,
-    last_error: row.last_error || null,
+    last_error: (row.last_status==="running" ? row.completed_error : row.last_error) || null,
     last_gap_status: recovery?.gap_status === "unknown" ? "unknown" : row.last_gap_status || "none"
   };
 }

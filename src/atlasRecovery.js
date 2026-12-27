@@ -100,6 +100,12 @@ export function recoveryRows(db) {
       row.due_releases.scheduled_through = row.last_parse_at;
     }
   }
+  if(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ct_history_window'").get()) {
+    for(const row of rows) if(exchangeIds.includes(row.source_id)) {
+      row.issuer_history=db.prepare(`SELECT reason,count(*) windows,sum(json_array_length(days)) requested_days,
+        min(next_at) next_at,max(finished_at) last_at FROM ct_history_window WHERE source_id=? GROUP BY reason ORDER BY reason`).all(row.source_id);
+    }
+  }
   return new Map(rows.map(row => [row.source_id, { ...row,
     anchor_overlap: row.anchor_overlap === null ? null : Boolean(row.anchor_overlap) }]));
 }
@@ -285,4 +291,141 @@ export function windowResult(result, catchup, { next = null, invalid = false, sp
     completeness:{ ...result.completeness, status:"partial", truncated:true },
     warnings:[...result.warnings, invalid ? "window_page_inconsistent" : next ? "window_page_pending" : "window_limit_reached"]
   };
+}
+
+// A history lease belongs to the same collector as a live poll. A month is
+// requested once per issuer, not once per monitored event or retrying check.
+const exchangeIds=["twse-material-info","tpex-material-info"];
+const civilDay = iso => new Date(Date.parse(iso)+28800000).toISOString().slice(0,10);
+const dayStart = day => new Date(day+"T00:00:00+08:00").toISOString();
+
+export function initializeIssuerRecovery(db) {
+  db.exec(`CREATE INDEX IF NOT EXISTS issuer_day ON documents(source_id,json_extract(raw_metadata_json,'$.company_code'),published_at)
+      WHERE json_extract(raw_metadata_json,'$.company_code') IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS ct_history_window(
+    source_id TEXT NOT NULL,company_id TEXT NOT NULL,symbol TEXT NOT NULL,start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,days TEXT NOT NULL,next_at TEXT,lease_until TEXT,attempt INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT REFERENCES source_runs(id),reason TEXT NOT NULL,finished_at TEXT,
+    PRIMARY KEY(source_id,company_id,start_at,end_at));
+    CREATE TRIGGER IF NOT EXISTS history_is_not_exchange_batch BEFORE INSERT ON ct_window
+      WHEN (SELECT trigger_kind FROM source_runs WHERE id=NEW.run_id)='issuer_history'
+      BEGIN SELECT RAISE(IGNORE); END;
+    CREATE INDEX IF NOT EXISTS recovery_due ON ct_history_window(next_at);
+    CREATE INDEX IF NOT EXISTS recovery_scope ON ct_history_window(source_id,company_id,end_at);
+    CREATE TABLE IF NOT EXISTS ct_history_clock(id INTEGER PRIMARY KEY CHECK(id=1),next_at TEXT,plan_at TEXT);
+    INSERT OR IGNORE INTO ct_history_clock(id) VALUES(1);
+    CREATE TRIGGER IF NOT EXISTS history_due_changed AFTER UPDATE OF requested_from,requested_to ON ct_due
+      WHEN NEW.requested_from IS NOT NULL AND NEW.source_id IN ('twse-material-info','tpex-material-info')
+        AND (NEW.requested_from IS NOT OLD.requested_from OR NEW.requested_to IS NOT OLD.requested_to)
+      BEGIN UPDATE ct_history_clock SET plan_at=NULL; END;
+    CREATE TRIGGER IF NOT EXISTS wake_checked_window AFTER UPDATE OF reason ON ct_window
+      WHEN NEW.reason='DATED_DISCLOSURE_BATCH' AND OLD.reason IS NULL BEGIN
+      UPDATE ct_due SET next_at=min(next_at,NEW.finished_at)
+      WHERE owner IS NULL AND source_id=NEW.source_id AND requested_to>=NEW.start_at AND requested_from<=NEW.end_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS wake_assessed_company AFTER UPDATE OF disposition ON ct_work
+      WHEN NEW.disposition IS NOT OLD.disposition AND NEW.disposition IS NOT NULL BEGIN
+      UPDATE ct_due SET next_at=min(next_at,NEW.recorded_at)
+        WHERE NEW.recorded_at IS NOT NULL AND owner IS NULL AND requested_from IS NOT NULL
+          AND source_id=(SELECT source_id FROM ct_association WHERE seq=NEW.association)
+          AND item_id IN (SELECT id FROM ct_item WHERE company_id IN
+            (SELECT json_extract(j.value,'$.entity_id') FROM ct_association a,json_each(a.links_json) j WHERE a.seq=NEW.association));
+    END;
+    CREATE TRIGGER IF NOT EXISTS wake_checked_company AFTER INSERT ON ct_association
+    WHEN NEW.links_json<>'[]' BEGIN
+      UPDATE ct_due SET next_at=min(next_at,NEW.recorded_at)
+      WHERE owner IS NULL AND requested_from IS NOT NULL AND source_id=NEW.source_id AND item_id IN
+        (SELECT id FROM ct_item WHERE company_id IN (SELECT json_extract(value,'$.entity_id') FROM json_each(NEW.links_json)));
+    END;`);
+  if(!db.prepare("PRAGMA table_info(ct_history_clock)").all().some(c=>c.name==="filing_rule"))
+    db.exec("ALTER TABLE ct_history_clock ADD COLUMN filing_rule INTEGER NOT NULL DEFAULT 1");
+  if(db.prepare("SELECT filing_rule FROM ct_history_clock").get().filing_rule<3)
+    db.exec(`UPDATE ct_history_window SET reason='recheck_filing_proof',next_at=start_at
+      WHERE reason='unverified_response' AND next_at IS NULL AND lease_until IS NULL;
+      UPDATE ct_history_clock SET filing_rule=3`);
+}
+
+export function planIssuerDays(db,at) {
+  const today=civilDay(at),days=new Map();
+  for(const w of db.prepare("SELECT source_id,start_at FROM ct_window WHERE reason='DATED_DISCLOSURE_BATCH'").all())
+    days.set(w.source_id+"|"+civilDay(w.start_at),true);
+  const backlog=db.prepare(`SELECT DISTINCT d.source_id,i.company_id,l.symbol,d.requested_from,d.requested_to
+    FROM ct_due d JOIN ct_item i ON i.id=d.item_id JOIN ct_listing l ON l.company_id=i.company_id
+    WHERE d.requested_from IS NOT NULL AND d.source_id IN ('twse-material-info','tpex-material-info')
+    AND l.exchange=CASE WHEN d.source_id='twse-material-info' THEN 'TWSE' ELSE 'TPEX' END
+    AND l.active=1 AND l.seq=(SELECT max(seq) FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id)
+    ORDER BY d.requested_from`).all();
+  const months=new Map();
+  for(const item of backlog) {
+    const last=civilDay(item.requested_to);
+    for(let date=civilDay(item.requested_from);date<=last&&date<today;date=iso(Date.parse(date)+86400000).slice(0,10)){
+      if(days.has(item.source_id+"|"+date)) continue;
+      const month=date.slice(0,7),key=JSON.stringify([item.source_id,item.company_id,month]);
+      if(!months.has(key)) months.set(key,{...item,month,days:new Set()});
+      months.get(key).days.add(date);
+    }
+  }
+  const insert=db.prepare(`INSERT OR IGNORE INTO ct_history_window
+    (source_id,company_id,symbol,start_at,end_at,days,next_at,reason) VALUES(?,?,?,?,?,?,?,'planned')`);
+  let added=0;
+  for(const m of months.values()) {
+    const start=dayStart(m.month+"-01"), end=iso(Math.min(Date.parse(dayStart(today)),
+      Date.parse(dayStart(new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(-2),1)).toISOString().slice(0,10))))-1);
+    const prior=db.prepare("SELECT max(end_at) last FROM ct_history_window WHERE source_id=? AND company_id=? AND start_at=?")
+      .get(m.source_id,m.company_id,start);
+    if(prior.last && [...m.days].every(d=>dayStart(d)<=prior.last)) continue;
+    added+=insert.run(m.source_id,m.company_id,m.symbol,start,end,JSON.stringify([...m.days].sort()),at).changes;
+  }
+  db.prepare("UPDATE ct_history_clock SET plan_at=?").run(iso(Date.parse(dayStart(today))+86400000));
+  return added;
+}
+
+export function claimIssuerHistory(store,at,busy) {
+  const db=store.db;
+  const clock=db.prepare("SELECT * FROM ct_history_clock WHERE (SELECT enabled FROM ct_control)=1").get();
+  if(!clock || clock.next_at>at) return;
+  return store.transaction(()=>{
+    if(!clock.plan_at||clock.plan_at<=at) planIssuerDays(db,at);
+    const job=db.prepare(`SELECT w.rowid,w.*,a.next_due_at AS deadline FROM ct_history_window w JOIN sources s ON s.id=w.source_id
+      JOIN source_schedule_state a ON a.source_id=w.source_id
+      WHERE s.enabled=1 AND w.next_at<=? AND (w.lease_until IS NULL OR w.lease_until<=?)
+        AND a.next_due_at>? AND a.lease_owner IS NULL AND (a.backoff_until IS NULL OR a.backoff_until<=?)
+        AND w.source_id NOT IN (?,?) AND EXISTS (SELECT 1 FROM ct_listing l
+          WHERE l.company_id=w.company_id AND l.symbol=w.symbol AND l.active=1 AND l.exchange=CASE
+          WHEN w.source_id='twse-material-info' THEN 'TWSE' ELSE 'TPEX' END AND l.seq=(SELECT max(seq)
+          FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id))
+      ORDER BY w.next_at,w.rowid LIMIT 1`).get(at,at,iso(Date.parse(at)+15000),at,
+        ...exchangeIds.map(id=>busy.has(id)?id:""));
+    if(!job) return;
+    const lease=iso(Date.parse(at)+120000);
+    if(job.deadline>lease) job.deadline=lease;
+    if(job.lease_until) db.prepare(`UPDATE source_runs SET status='failed',finished_at=?,error_type='ProcessInterrupted',
+        error_message='Issuer history lease expired' WHERE status='running' AND trigger_kind='issuer_history'
+        AND source_id=? AND started_at<=?`).run(at,job.source_id,job.lease_until);
+    db.prepare("UPDATE ct_history_window SET attempt=attempt+1,lease_until=? WHERE rowid=?").run(iso(Date.parse(at)+120000),job.rowid);
+    // Only one public MOPS query chain in flight across both exchanges.
+    db.prepare("UPDATE ct_history_clock SET next_at=?").run(iso(Date.parse(at)+120000));
+    return job;
+  });
+}
+
+export function finishIssuerHistory(store,job,result,at) {
+  store.transaction(()=>{
+    const ok=result.status==="success" && !result.failed_count && !result.truncated && result.upstream_item_count>0;
+    const limited=result.http_status===429;
+    const retry=iso(Date.parse(at)+(result.status==="partial"?60000:Math.min(86400000,3600000*2**Math.min(job.attempt,5))));
+    const next=result.retry_after_at>retry?result.retry_after_at:retry;
+    const reason=ok?"verified":limited?"rate_limited":result.warnings?.includes("MOPS_DETAIL_PENDING")?"detail_pending":
+      result.warnings?.includes("MOPS_NO_MATCH_WITHOUT_ISSUER_PROOF")?"no_identity_proof":
+      (result.warnings?.includes("MOPS_IDENTITY_OR_RANGE_UNVERIFIED")||result.error_message==="MOPS_IDENTITY_OR_RANGE_UNVERIFIED")?"unverified_response":"temporary_failure";
+    const db=store.db;
+    if(!db.prepare(`UPDATE ct_history_window SET run_id=?,reason=?,finished_at=?,next_at=?,lease_until=NULL
+      WHERE rowid=? AND attempt=?`).run(result.run_id??null,reason,at,ok||reason==="no_identity_proof"||reason==="unverified_response"?null:next,job.rowid,job.attempt+1).changes)return;
+    db.prepare("UPDATE ct_history_clock SET next_at=?").run(limited || result.retry_after_at?next:
+      reason==="temporary_failure"?iso(Date.parse(at)+60000):at);
+
+    if(ok) db.prepare(`UPDATE ct_due SET next_at=min(next_at,?) WHERE source_id=? AND owner IS NULL
+        AND item_id IN (SELECT id FROM ct_item WHERE company_id=?) AND requested_from<=? AND requested_to>=?`)
+      .run(at,job.source_id,job.company_id,job.end_at,job.start_at);
+  });
 }

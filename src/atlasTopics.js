@@ -1,5 +1,5 @@
 // Stable catalogue v1. Keep labels and match terms together. No file I/O on read or replay.
-export const TOPIC_VERSION = "1.1.2";
+export const TOPIC_VERSION = "1.2.0";
 const rules = [
   ["ai.model", "人工智慧", "模型與能力", "大型語言模型|大語言模型|大模型|生成式AI|人工智慧模型|人工知能モデル|AI模型|ChatGPT|Claude|Gemini|AI model|AI models|LLM|large language model|foundation model|GPT-5|Claude Opus|Gemini Flash|인공지능 모델"],
   ["ai.agent", "人工智慧", "代理與自動化", "AI代理|智能體|智慧代理|自動代理|エージェント|AI agent|AI agents|agentic|AI 에이전트"],

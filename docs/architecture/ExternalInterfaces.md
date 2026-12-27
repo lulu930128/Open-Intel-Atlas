@@ -348,3 +348,11 @@ coverage.progress 區分 traversed、drained、deferred 和 archive_pending。�
 來源 recovery 區別嘗試、回應、解析、掃描及已證實完整區間。飽和窗口另存，後續即使恢復採集，完整水位仍不能越過缺口。來源狀態 unknown 對應 SOURCE_GAP_UNKNOWN。
 
 r3 的 [採集與讀取契約](../agent-runs/OLA-P16-contract.md#r3-採集與讀取) 分列來源重試時間、快照和已到期公報證據。公司公告與公司新聞經既有唯讀工作程序查詢，health 的 api_reads_since_start 提供路徑與耗時統計，不含個人條件。
+
+MOPS 歷史重大訊息透過既有採集器、HTTP worker 與 raw 管線，只允許固定 t05st01 及 t05st01_detail POST。依交易所、發行人、完整日期範圍和序號核對。單一歷史鏈使用正常排程剩餘容量，最遲在租約或正常採集期限前預留一次 15 秒 HTTP 預算。無身分的空月不證完整。回應失敗依 Retry-After 及本機退避，歷史查詢不改寫即時來源健康。REST/MCP 的 recovery.issuer_history 分列月份工作數、請求缺日、下次嘗試與上次完成時間。此範圍僅涵蓋可識別上市櫃發行人，不延伸至 Yahoo 或整體歷史完整性。健康容量讀取使用快取 worker 的頁數、可再用空間、layout、check 及 association 高水位，請求不掃 dbstat。
+
+### OLA Reader R4
+
+[R4 對接契約](../agent-runs/OLA-Reader-R4-Contract.md) 補充 reader=true 的 GET timeline 與私有 POST timeline，後者只讀。公開 atlas_timeline 可用 reader、category、regions、includeRelated，無 watchId 或個人清單。沿用單一能力層與唯讀程序。未傳 R4 條件的 P16 使用原模式，舊版單筆靜音仍可檢視。R4 的單筆與聯集均排除靜音，啟用關注與全域條件分別求值後取交集。
+
+投影 1.2.0 的 reader_rows 隨 topic_projection 在同一交易更新。顯示資格、時效與內容用途先於事件去重。時間序以 sortAt、documentId 由新到舊，僅第一頁計算精確總數，後續按複合鍵續讀。新增資料由 revision 上界排除，投影修訂、事件重組、地區或來源變更可能令其他篩選的游標也失效，409 時整批重讀。titleRegions 僅說明標題中的直接線索，directRegions 另含結構化地點與有證據的直接對象。relatedRegions 要求明確間接證據。無證據不按來源或語言推定。日期精度只保留日期，不能用 sortAt 宣稱發稿時刻。新聞焦點分數不參與 Event 發布、領域分類或 OMI。

@@ -368,3 +368,23 @@ test("cold company queries share the bounded reader, personal reads stay indepen
   assert.ok(stats.recent.some(x=>x.resource==="watches" && x.status===200 && !x.aborted));
   assert.ok(!JSON.stringify(stats).includes("limit"));
 });
+
+test("R4 personal selections stay behind loopback and share the REST read worker", async t=>{
+  const {get,mcp}=await fixture(t);
+  const headers={"x-atlas-personal":"1","Content-Type":"application/json"};
+  const post=(input,h=headers)=>get("timeline",{method:"POST",headers:h,body:JSON.stringify({reader:true,...input})});
+  for(const query of ["watchId=all","savedIds=a","excludeIds=a"]) {
+    assert.equal((await get("timeline?reader=true&"+query)).status,403);
+  }
+  assert.equal((await post({savedIds:[]},{})).status,403);
+  assert.equal((await post({savedIds:[]},{...headers,origin:"https://example.org"})).status,403);
+  const saved=await post({savedIds:[]});
+  assert.equal(saved.status,200);
+  assert.equal(saved.headers.get("cache-control"),"no-store");
+  assert.equal((await saved.json()).total,0);
+  const counts=await post({watchId:"all",countsOnly:true,excludeIds:["e"]});
+  assert.deepEqual((await counts.json()).watchCounts,[]);
+  assert.equal((await get("timeline?reader=true&regions=NOT_A_PLACE")).status,400);
+  const publicPage=await mcp("atlas_timeline",{reader:true,regions:["EUROPE"]});
+  assert.equal(publicPage.structuredContent.total,0);
+});

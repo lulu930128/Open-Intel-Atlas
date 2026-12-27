@@ -232,7 +232,7 @@ export function exchangeWindow(rows,run) {
 
 function scanWindow(db,at) {
   const run=sql(db,`SELECT r.* FROM ct_window w JOIN source_runs r ON r.id=w.run_id
-    WHERE w.reason IS NULL AND (w.retry_at IS NULL OR w.retry_at<=?) LIMIT 1`).get(at);
+    WHERE w.reason IS NULL AND r.trigger_kind<>'issuer_history' AND (w.retry_at IS NULL OR w.retry_at<=?) LIMIT 1`).get(at);
   if(!run) return false;
   let value=null,reason="BATCH_DATES_UNPROVEN",retry=null;
   try {
@@ -288,11 +288,11 @@ export function finishDue(store,job,started,at) {
     const targetRun=target && sql(db,`SELECT * FROM source_target_runs WHERE source_target_id=? AND finished_at<=?
       ORDER BY finished_at DESC LIMIT 1`).get(target.id,at);
     const run=targetRun ? sql(db,"SELECT * FROM source_runs WHERE id=? AND source_id=?").get(targetRun.source_run_id,job.source_id)
-      : sql(db,"SELECT * FROM source_runs WHERE source_id=? AND finished_at<=? ORDER BY finished_at DESC LIMIT 1").get(job.source_id,at);
+      : sql(db,"SELECT * FROM source_runs WHERE source_id=? AND trigger_kind<>'issuer_history' AND finished_at<=? ORDER BY finished_at DESC LIMIT 1").get(job.source_id,at);
     const attempt=target?targetRun:run;
     // HTTP 304 revalidates only the preceding complete response, never a missing window.
     const payload=run?.not_modified && !target
-      ? sql(db,`SELECT * FROM source_runs WHERE source_id=? AND finished_at<=? AND not_modified=0
+      ? sql(db,`SELECT * FROM source_runs WHERE source_id=? AND trigger_kind<>'issuer_history' AND finished_at<=? AND not_modified=0
         ORDER BY finished_at DESC LIMIT 1`).get(job.source_id,run.finished_at) : run;
     const evidence=sql(db,`SELECT e.* FROM ct_evidence e JOIN ct_support s ON s.evidence_id=e.id
       WHERE s.item_id=? AND s.association=?`).get(item.id,prev.association);
@@ -315,16 +315,29 @@ export function finishDue(store,job,started,at) {
       complete&&run ? [{run_id:run.id,start_at:checkFrom,end_at:run.started_at}] :
       sql(db,`SELECT * FROM ct_window WHERE source_id=? AND finished_at<=? AND end_at>=? AND start_at<=?
         AND reason='DATED_DISCLOSURE_BATCH' ORDER BY start_at,end_at DESC`).all(job.source_id,at,checkFrom,checkTo);
+    const exchange=["twse-material-info","tpex-material-info"].includes(job.source_id);
+    if(exchange) {
+      const history=sql(db,`SELECT run_id,start_at,end_at FROM ct_history_window
+        WHERE source_id=? AND company_id=? AND finished_at<=? AND end_at>=? AND start_at<=? AND reason='verified'`)
+        .all(job.source_id,item.company_id,at,checkFrom,checkTo);
+      windows.push(...history);
+      windows.sort((a,b)=>a.start_at.localeCompare(b.start_at)||b.end_at.localeCompare(a.end_at));
+    }
     const {from,to,ids,covered}=coveredInterval(windows,checkFrom,checkTo);
     const gap=!source.enabled?"SOURCE_DISABLED":targeted&&!target?"NOT_TARGETED":target&&!target.enabled?"TARGET_DISABLED":
       backoff?"SOURCE_BACKOFF":!evidence?"MISSING_EVIDENCE":follow.pending?"UNASSESSED_DOCUMENTS":
+      exchange && covered ? null :
       !attempt || !run || !payload || attempt.status!=="success" || run.status!=="success" || payload.status!=="success" ||
       payload.truncated || payload.failed_count || (payload.gap_status && !["none","bounded"].includes(payload.gap_status)) ||
       /shorter_than|truncat|incomplete/i.test(attempt.warnings_json)?"SOURCE_INCOMPLETE":
       last<checkTo?"AWAITING_FRESH_RUN":
       !covered?"WINDOW_NOT_COVERED":null;
+    // A newer latest-only response cannot prove the same historical day.
+    // Calendar evidence, changed issuer links or an actual deadline wake the job.
+    const suspended=gap==="WINDOW_NOT_COVERED" && !sec && !complete;
     const nextRun=[scope?.next_due_at,source.next_due_at].filter(x=>x>at).sort().at(-1);
     let next=backoff || (gap && nextRun) || plus(at,gap?Math.max(60000,scope?.cadence_ms||86400000):86400000);
+    if(suspended) next=plus(at,86400000);
     if(!due && deadline && Date.parse(next)>deadline && !backoff) next=new Date(deadline).toISOString();
     const result=gap?"partial":"no_change";
     const coverage={source_id:job.source_id,target_id:target?.id??null,run_id:run?.id??null,
@@ -339,7 +352,13 @@ export function finishDue(store,job,started,at) {
     if((due && prev.reason!==reason)||prev.review!==review && prev.review!=="unmatched") {
       revision=append(db,item,prev,{...prev,reason,review,details:JSON.parse(prev.details)},at,prev,next);
     }
-    sql(db,`INSERT INTO ct_check(item_id,attempt,revision,due_at,started_at,finished_at,result,coverage,next_at)
+    const prior=gap && revision===prev.revision && job.requested_from ?
+      sql(db,"SELECT revision,coverage FROM ct_check WHERE item_id=? ORDER BY seq DESC LIMIT 1").get(item.id):null;
+    const before=prior && JSON.parse(prior.coverage);
+    const duplicate=before && prior.revision===revision && ["source_id","target_id","requested_from","requested_to",
+      "observed_from","observed_to","examined","pending","evidence_id","reason","effective_runs","backoff_until"]
+      .every(key=>JSON.stringify(before[key])===JSON.stringify(coverage[key]));
+    if(!duplicate) sql(db,`INSERT INTO ct_check(item_id,attempt,revision,due_at,started_at,finished_at,result,coverage,next_at)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(item.id,job.generation,revision,job.next_at,started,at,result,JSON.stringify(coverage),next);
     sql(db,`UPDATE ct_due SET owner=NULL,lease_until=NULL,expected_revision=?,next_at=?,
       last_complete_at=coalesce(?,last_complete_at),requested_from=?,requested_to=? WHERE item_id=?`)

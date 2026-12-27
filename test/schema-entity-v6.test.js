@@ -14,7 +14,7 @@ test("schema v7 保留完整 Entity Foundation 與 snapshot ledger", () => {
     for (const table of [
       "entity_identifiers",
       "entity_relations",
-      "entity_resolution_runs",
+      "resolution_record",
       "unresolved_entity_mentions",
       "document_entity_mentions",
       "story_entity_links",
@@ -24,6 +24,8 @@ test("schema v7 保留完整 Entity Foundation 與 snapshot ledger", () => {
       assert.ok(tables.has(table), `${table} should exist`);
     }
 
+    assert.equal(store.db.prepare("select type from sqlite_schema where name='entity_resolution_runs'").get().type,"view");
+    assert.equal(store.db.prepare("select layout from research_storage").get().layout,2);
     const sourceRunColumns = columnNames(store, "source_runs");
     for (const column of [
       "upstream_item_count",

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -23,6 +24,18 @@ function reserveEmptyFile(destination) {
 export function newVerificationDatabase(label, requestedPath) {
   const path = requestedPath ? resolve(requestedPath) : join(createVerificationDirectory(label), "atlas.sqlite");
   return reserveEmptyFile(path);
+}
+
+// Raw-bound fixtures must use the same manifest, digest and rebinding checks
+// as an offline recovery, without ever inheriting a writable production path.
+export function restoreVerificationPair(checkpoint, seed) {
+  const root = createVerificationDirectory("recovery");
+  const pair = join(root,"pair");
+  const args = ["-B",resolve(import.meta.dirname,"../backup-p16.py"),resolve(checkpoint),"--restore-pair",pair];
+  if (seed) args.push("--seed",resolve(seed));
+  const receipt = JSON.parse(execFileSync("python",args,{encoding:"utf8"}));
+  if (!receipt.verified || !receipt.pair) throw new Error("unverified recovery");
+  return {main:join(pair,"original.db"),raw:join(pair,"raw.db"),receipt};
 }
 
 // Only for writable, disposable verification copies. Production backups have

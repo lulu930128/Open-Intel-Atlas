@@ -142,10 +142,10 @@ function* processSourceResultSteps(store, runId, result, now) {
     }
   }
 
-  if (structured.entityIds.length) {
+  if (structured.entityIds.length || structured.relationCount) {
     if (store.db.prepare("SELECT started_at FROM ct_control").get()?.started_at)
       store.transaction(()=>syncListings(store.db,new Date().toISOString()));
-    yield* resumeEvidence(store,now,true);
+    yield* resumeEvidence(store,now);
   }
   for (const document of result.documents || []) {
     const rawFetchIndex = Number(document.raw_metadata?.raw_fetch_index);
@@ -171,7 +171,7 @@ function* processSourceResultSteps(store, runId, result, now) {
 
     if (saved.observationOnly) { yield; continue; }
 
-    resolveDocumentEntities(store, saved.document, {
+    if (!saved.resolutionUnchanged) resolveDocumentEntities(store, saved.document, {
       sourceId: result.source_id,
       sourceRunId: runId,
       rawFetchId: rawFetchId || null
@@ -207,7 +207,7 @@ function* processSourceResultSteps(store, runId, result, now) {
 
 // Restart and master reconciliation use the normal resolver, never a new fetch.
 export function* resumeEvidence(store,now,includeUnresolved = false) {
-  const states = includeUnresolved ? "('pending','unresolved')" : "('pending')";
+  const states = includeUnresolved === "all" ? "('pending','resolved','unresolved','baseline')" : includeUnresolved ? "('pending','unresolved')" : "('pending')";
   const rows = store.db.prepare(`SELECT seq,document_id FROM ct_input i WHERE state IN ${states}
     AND NOT EXISTS (SELECT 1 FROM ct_input WHERE document_id=i.document_id AND seq>i.seq)
     ORDER BY seq`).all();
