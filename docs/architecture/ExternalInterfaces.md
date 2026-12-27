@@ -19,6 +19,14 @@ node --env-file-if-exists=.env scripts/compute-topics.mjs @options --hub --expec
 - 使用 `openAtlasStore` 唯讀交易，離開交易並關閉資料庫後才發送。僅傳文件識別、序號、prior 標記與規則所需的文字、標記及中繼資料。限獲准在 Hub 兩端處理和留存的資料。Hub 管理輸入、輸出和收據。OLA 只顯示摘要、數量及收據識別，不採集、不改投影、不推游標。輸出須逐片、逐筆按序符合主題、物件、聲明、未分類原因，並重新讀取來源核對，異動時不可採用。
 - 規則出自 [atlasTopics.js](../../src/atlasTopics.js) 與 [classifyProjectionInput](../../src/documents/projection.js)。`node scripts/compute-topics.mjs --bundle` 以 UTF-8、LF 輸出單檔模組。兩端限載入已審核、SHA-256 相符的部署版本。來源、規則、分片或目標改變會換鍵。提交前保留原鍵，未確認先以 `GET /api/jobs/by-key?key=原鍵` 查回，勿重送。已確認存在時可用原參數和原 `--expect-key` 重新讀回驗算，來源改變時停止。
 
+### 固定快照效能比對
+
+從 OLA 根目錄執行 `node --env-file-if-exists=.env scripts/measure-topics.mjs --size 512 --targets 'direct,direct'`，只使用原分類器。歷史截止時間預設 `2026-12-26T15:00:00.000Z`，可用 `--before` 改變。必填單次總筆數 `--size`，32、512、4096、10000 筆預設分別每片 8、128、256、256 筆，可用 `--batch-size` 調整。
+
+獲准測試兩端時可用 `--targets 'direct,local,f17,auto,direct,auto' --hub --prefix ch1227-run1`。每個目標按指定順序獨立計時，一次呼叫共用同一快照。每組新實測指定新前綴（1 至 31 個英數或 `. _ : -`），可用 `--expect-source` 固定 `source_sha256`。前綴、目標序位、目標、分片、來源及程式決定 Hub 鍵。重用舊參數可能讀回既有工作，不能當新運算。提交前將鍵寫至 stderr，失敗停止，未確認須依原鍵查回。
+
+stdout 每個通過完整對帳的目標一行 JSON。`wall_ms` 包含 direct 的原分類計算，或 Hub 的 Python client 啟動、上傳、派工、執行、結果讀回及 client 驗證。`read_ms`、`plan_ms` 為整批共用成本，`verify_ms` 為逐筆核對原投影與輸出摘要成本，Hub 回來另計來源重讀 `recheck_ms`。輸入摘要按 OLA 分片清單的 UTF-8 JSON 計算，輸出摘要按合併後的完整紀錄陣列計算，只排序物件鍵。陣列順序與各欄位均須相符。`local`、`f17` 是已核對的片數，`perf` 沿用 Hub 可用的計時資料。直算沒有 Hub 收據。
+
 ## 台美公司情報
 
 個股查詢以 `exchange` 和 `symbol` 成對識別證券。支援 `TWSE`、`TPEX`、`NASDAQ`、`NYSE`。找不到證券回傳 404，身分不唯一回傳 409。市場彙總的公告和公司新聞預設涵蓋 TWSE 與 TPEX，查美股時明確提供市場。
