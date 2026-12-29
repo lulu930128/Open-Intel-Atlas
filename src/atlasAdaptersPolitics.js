@@ -274,27 +274,31 @@ async function fetchGdelt({ source, http, catchup, now }) {
   url.searchParams.set("query", "(conflict OR sanctions OR diplomacy OR military OR election OR protest OR regulation)");
   url.searchParams.set("mode", "ArtList");
   url.searchParams.set("format", "json");
-  const limit = catchup ? 250 : 40;
+  const limit = 250; // DOC ArtList provider ceiling
   url.searchParams.set("maxrecords", String(limit));
   url.searchParams.set("sort", "HybridRel");
   const first = Date.parse(catchup?.from), last = Date.parse(catchup?.to);
+  // DOC's explicit date pair can reject spans below 30 minutes. Extend
+  // only the wire request backwards, never the logical checkpoint.
+  const lower = Math.floor(first/1000)*1000, upper = Math.ceil(last/1000)*1000;
+  const requestFrom = Math.min(lower, upper - 1800000);
   if (catchup) {
     if (!Number.isFinite(first) || !Number.isFinite(last) || first >= last || last > Date.parse(startedAt)
       || ![catchup.from,catchup.to].every(stamp => /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp))) {
       throw new Error("Invalid GDELT date window");
     }
-    url.searchParams.set("startdatetime", gdeltDate(catchup.from));
-    url.searchParams.set("enddatetime", gdeltDate(Math.ceil(last/1000)*1000));
+    url.searchParams.set("startdatetime", gdeltDate(requestFrom));
+    url.searchParams.set("enddatetime", gdeltDate(upper));
   }
   // All retries, including a throttled history request, belong to the
   // persisted scheduler. A 200 rate-limit page is not an empty result set.
-  const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs, retries: 0 });
+  const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs, retries: 0, conditional:false });
   if (fetch.status !== 200 || /text\/html/i.test(fetch.contentType || "") ||
       !Array.isArray(fetch.data?.articles) || fetch.data.error || fetch.data.errors?.length ||
       fetch.data.articles.length > limit) throw new Error("Invalid GDELT window structure");
   const articles = fetch.data.articles;
   const fetchedAt = now();
-  let failed = 0;
+  let failed = 0, overlap = 0;
   const documents = [];
   for (const article of articles) {
     const timestamp = parseGdeltTimestamp(article?.seendate);
@@ -302,12 +306,13 @@ async function fetchGdelt({ source, http, catchup, now }) {
     if (!timestamp || !/^\d{8}T\d{6}Z$/.test(article.seendate)
       || gdeltDate(timestamp) !== article.seendate.replace(/[TZ]/g,"")
       || time > Date.parse(fetchedAt)
-      || (catchup && (time < Math.floor(first/1000)*1000 || time >= Math.ceil(last/1000)*1000))
+      || (catchup && (time < requestFrom || time >= upper))
       || typeof article.title !== "string" || !article.title.trim()
       || typeof article.url !== "string" || !/^https?:\/\//i.test(article.url) || !URL.canParse(article.url)) {
       failed++;
       continue;
     }
+    if (catchup && time < lower) { overlap++; continue; }
     const doc = createIntelDocument(
       source,
       {
@@ -337,15 +342,18 @@ async function fetchGdelt({ source, http, catchup, now }) {
     else failed++;
   }
   const unique = dedupeDocuments(documents);
-  const empty = articles.length === 0;
+  const empty = articles.length === overlap;
   const result = createSourceResult({
     source, fetches:fetch, documents:unique, startedAt, finishedAt:fetchedAt,
     counts:{ upstream_item_count:articles.length, failed_count:failed,
-      intentionally_skipped_count:documents.length-unique.length },
+      intentionally_skipped_count:overlap+documents.length-unique.length },
     ...(empty ? {status:"partial", completeness:{status:"unknown"}} : {}),
-    warnings:empty ? ["gdelt_empty_unverified"] : failed ? ["gdelt_invalid_or_outside_window"] : []
+    warnings:[...(empty ? ["gdelt_empty_unverified"] : failed ? ["gdelt_invalid_or_outside_window"] : []),
+      ...(overlap ? ["gdelt_overlap_skipped:"+overlap] : []),
+      ...(empty && articles.length >= limit ? ["window_limit_reached"] : [])]
   });
-  if (empty && catchup) return {...result,window_page:{empty:true}};
+  if (empty && catchup) return {...result,window_page:{empty:true},
+    completeness:{...result.completeness,truncated:articles.length>=limit}};
   return windowResult(result, catchup, { invalid:failed>0, split: articles.length >= limit });
 }
 

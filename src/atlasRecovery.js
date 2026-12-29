@@ -147,7 +147,7 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
     && end - Date.parse(state.last_refresh_at) >= cadence;
   if (state?.refresh_due || refreshLive) {
     // A persistently malformed historical page must not starve live collection.
-    return { mode, missedIntervals, from: iso(end - Math.min(span, cadence * 2)), to: now,
+    return { mode, missedIntervals, from: iso(end - (gdelt ? span : Math.min(span, cadence * 2))), to: now,
       refresh: true, gapStatus: "recoverable_partial" };
   }
   if (state?.pending_from && state.pending_to) {

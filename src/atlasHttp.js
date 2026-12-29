@@ -21,6 +21,8 @@ export class SourceHttpError extends Error {
     this.url = details.url ?? null;
     this.retryable = details.retryable ?? false;
     this.retryAfterAt = details.retryAfterAt || null;
+    if (["gdelt_rate_limit","gdelt_short_window"].includes(details.providerReason))
+      this.providerReason = details.providerReason;
   }
 }
 
@@ -103,12 +105,16 @@ async function request(url, options, config) {
         };
       }
 
-      if (!response.ok) {
-        const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+      const doc = parsed?.origin === "https://api.gdeltproject.org" && parsed.pathname === "/api/v2/doc/doc";
+      function retryDeadline() {
         const header = response.headers.get("retry-after");
         const next = header && (/^\d+$/.test(header) ? Date.now()+Number(header)*1000 : Date.parse(header));
-        const retryAfterAt = next && Number.isFinite(new Date(next).getTime()) ? new Date(next).toISOString() : null;
-        if (articleHead) response.body?.cancel().catch(()=>{});
+        return next && Number.isFinite(new Date(next).getTime()) ? new Date(next).toISOString() : null;
+      }
+      if (!response.ok) {
+        const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        const retryAfterAt = retryDeadline();
+        if (doc || articleHead) response.body?.cancel().catch(()=>{});
         throw new SourceHttpError(`HTTP ${response.status} from ${safeUrl}`, {
           status: response.status,
           url: safeUrl,
@@ -141,6 +147,14 @@ async function request(url, options, config) {
         try {
           data = JSON.parse(text.replace(/^\uFEFF/, ""));
         } catch {
+          // DOC can return a plain-text refusal with HTTP 200. Keep the
+          // transport status and never send the body across the worker.
+          const providerReason = doc && response.status === 200 && (
+            /^\s*Please limit requests to one every \d+ seconds\b/i.test(text) ? "gdelt_rate_limit" :
+            /^\s*Timespan is too short\b/i.test(text) ? "gdelt_short_window" : null);
+          if (providerReason) throw new SourceHttpError(providerReason + " from " + safeUrl, {
+            status:response.status, url:safeUrl, providerReason, retryAfterAt:retryDeadline()
+          });
           throw new SourceHttpError(`Invalid JSON from ${safeUrl}`, {
             status: response.status,
             url: safeUrl,

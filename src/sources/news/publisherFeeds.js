@@ -53,6 +53,11 @@ const sources = [
     ...cna, id: "cna-" + slug, name: "中央通訊社" + label + "新聞", section, general: true,
     feed: "https://feeds.feedburner.com/rsscna/" + slug, minutes: 15
   })),
+  { id: "ttv-latest", name: "台視新聞", publisher: "台視新聞", publisherKey: "ttv.com.tw",
+    country: "TW", language: "zh-TW", section: "latest", general: true, rights: "headline",
+    homepage: "https://news.ttv.com.tw/", docsUrl: "https://ttv.com.tw/group/15/rss/default.asp",
+    feed: "https://www.ttv.com.tw/rss/RSSHandler.ashx?d=news", minutes: 60, // channel ttl
+    policy: "Personal non-commercial RSS reader only. Original headline, attribution and source link. No redistribution." },
   { ...ltn, id: "ltn-latest", name: "自由時報即時新聞", section: "latest", general: true,
     linkedHosts: ["talk", "sports", "health", "ent", "estate", "art", "auto", "3c", "features", "playing", "food", "istyle", "ec", "stock"].map(h => h + ".ltn.com.tw"),
     feed: "https://news.ltn.com.tw/rss/all.xml", minutes: 5 },
@@ -182,6 +187,7 @@ export function publisherDisposition(facts) {
   if (facts.unapproved_query) return reject("url_query");
   if (facts.fragment) return reject("url_fragment");
   if (facts.root) return reject("url_root");
+  if (facts.invalid_article_path) return reject("url_article_path");
   if (facts.other_edition) return skip("other_edition");
   if (facts.restricted) return skip("rights_policy");
   return null;
@@ -203,6 +209,7 @@ function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
     credentials: Boolean(url?.username || url?.password), https: url?.protocol === "https:",
     allowed_origin: Boolean(linked || url?.origin === new URL(def.homepage).origin),
     unapproved_query: Boolean(url?.search && !tradeLink), fragment: Boolean(url?.hash), root: url?.pathname === "/",
+    ...(def.id === "ttv-latest" && { invalid_article_path: !/^https:\/\/news\.ttv\.com\.tw\/news\/\d{14}[A-Z0-9]$/.test(item.link) }),
     other_edition: Boolean(url && (
       (def.id === "ltn-latest" && (url.hostname === "ec.ltn.com.tw" || /^\/news\/(world|def)\//.test(url.pathname))) ||
       (def.rights === "cna" && !/^\/news\/(?!afe\/)[a-z]+\/\d+\.aspx$/i.test(url.pathname)) ||
@@ -321,7 +328,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   if (page && def.history === "linked") def = {...def, feed:def.feed+"?p="+page};
   const startedAt = now();
   const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0,
-    ...(def.readerFeed && { redirect:"error" }),
+    ...((def.id === "ttv-latest" || def.readerFeed) && { redirect:"error" }),
     ...(def.readerFeed && {requireValidator:true}),
     conditional: pendingVideos.length || page || catchup?.readerBootstrap || refreshSnapshot ? false : "successful_only" });
   const finishedAt = now();
@@ -335,6 +342,8 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
     throw new Error("Incomplete reader feed");
   const {items,next} = readerPage(def,page,response.data,all);
   if (!items.length) throw new Error("No parseable newsroom entries");
+  if (def.id === "ttv-latest" && (!/<\/rss>\s*$/i.test(response.data) ||
+      items.length !== (response.data.match(/<item\b/gi) || []).length)) throw new Error("Incomplete TTV RSS");
   const international = def.id === "yahoo-tw-international";
   const videoKey = item => JSON.stringify([item.link,toIsoTimestamp(item.publishedAt)]);
   const current = international && new Set(items.map(videoKey));
@@ -413,6 +422,47 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   return result;
 }
 
+// Offline, explicitly pinned personal-reader capture. A recovered rejection
+// must match the original RSS tuple exactly, including GUID and source time.
+// Re-project every row with today's rules. Never deserialize documents.
+function replayTtv(def, { source, now, matchTitle }, { payload, sha256, recovered = [] }) {
+  const check = valid => { if (!valid) throw new Error("Invalid TTV publisher receipt"); };
+  check(typeof payload === "string" && contentHash(payload) === sha256);
+  const { url, capturedAt, receipt, ttl } = JSON.parse(payload);
+  check(/^https:\/\/www\.ttv\.com\.tw\/rss\/RSSHandler\.ashx\?d=news(?:&t=[ACP])?$/.test(url)
+    && ttl === String(def.minutes) && typeof capturedAt === "string" && toIsoTimestamp(capturedAt) === capturedAt && capturedAt <= now()
+    && receipt.representation === "publisher_feed_metadata" && receipt.validation_version === 1
+    && receipt.evaluated_at === capturedAt && /^[a-f0-9]{64}$/.test(receipt.decoded_feed_sha256)
+    && receipt.replay_count === 0 && receipt.rss_item_count === receipt.items.length + receipt.exceptions.length
+    && receipt.exceptions.length === recovered.length && receipt.items.length === receipt.counts.accepted);
+  const rows = receipt.items.map(({title,link,publishedAt}) => ({title,link,publishedAt}));
+  for (const [i,entry] of receipt.exceptions.entries()) {
+    const {id,link,publishedAt,title} = recovered[i];
+    check(entry.outcome === "rejected" && entry.reason === "url_article_path" &&
+      publisherDisposition(entry.facts)?.reason === entry.reason &&
+      contentHash(JSON.stringify([id,link,publishedAt,title])) === entry.item_sha256 &&
+      entry.ordinal >= 1 && entry.ordinal <= rows.length+1);
+    rows.splice(entry.ordinal-1,0,{link,title,publishedAt});
+  }
+  const documents = rows.map(item => {
+    check(typeof item.title === "string" && item.title === cleanText(item.title,1000)
+      && typeof item.link === "string" && typeof item.publishedAt === "string");
+    const doc = projectItem({...def,feed:url},source,item,capturedAt,matchTitle,{});
+    check(doc && doc.canonical_url === item.link && doc.title === item.title);
+    return doc;
+  });
+  check(documents.length && dedupeDocuments(documents).length === documents.length);
+  const metadata = { representation:"publisher_feed_metadata", decoded_feed_sha256:receipt.decoded_feed_sha256,
+    captured_at:capturedAt, receipt_sha256:sha256, replay_count:documents.length,
+    recovered_sha256:receipt.exceptions.map(item=>item.item_sha256),
+    items:documents.map(d=>({title:d.title,link:d.canonical_url,publishedAt:d.published_at})) };
+  // The pipeline keys raw records by the underlying capture. The collector
+  // independently times and labels the offline run, with no HTTP exchange.
+  return createSourceResult({ source, documents, startedAt:capturedAt, finishedAt:capturedAt,
+    fetches:{url,status:null,contentType:"application/json",rawPayload:JSON.stringify(metadata)},
+    completeness:{status:"unknown"}, warnings:["publisher_archive_replay","history_unverified"] });
+}
+
 const publisherDefinition = def => ({
   id: def.id, name: def.name, providerType: def.atom ? "atom" : "rss",
   sourceClass: def.discovery ? "news_aggregator" : def.agency ? "official_feed" : def.firstParty ? "issuer_newsroom" : "publisher",
@@ -425,6 +475,8 @@ const publisherDefinition = def => ({
   allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: def.defaultEnabled ?? true, requiredConfig: [],
   cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: def.history ? "provider_history" : "latest_only",
   ...(def.history && {readerHistory:true}),
+  ...(def.id === "ttv-latest" && { minimumPollMs:def.minutes*60000,
+    replayPublisher: (context, input) => replayTtv(def,context,input) }),
   newsSection: def.section || def.domain,
   matchPublisherTitle: def.language === "zh-TW" && !def.agency,
   coverage: { guarantee: "best_effort", notes: def.readerFeed

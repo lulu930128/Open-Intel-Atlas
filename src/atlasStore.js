@@ -501,6 +501,31 @@ class AtlasStore {
     `).run().changes;
   }
 
+  // Replay is not a poll. Only the original feed observation starts its
+  // TTL. Seek recent runs by source/time and fetch metadata by run ID,
+  // without decoding payloads or scanning the archive.
+  publisherNextPollAt(sourceId, now) {
+    if (sourceId !== "ttv-latest") return null;
+    const ttl = this.db.prepare("SELECT cadence_ms FROM sources WHERE id=?").get(sourceId)?.cadence_ms;
+    if (!ttl) return null;
+    const minute = 60000;
+    const since = new Date(Date.parse(now) - ttl - minute).toISOString();
+    const captured = this.db.prepare(`
+      SELECT max(f.fetched_at) at FROM source_runs r CROSS JOIN raw_fetch_records f
+      WHERE r.source_id=? AND r.started_at>=? AND r.trigger_kind='publisher_replay'
+        AND f.source_run_id=r.id AND f.source_id=r.source_id
+    `).get(sourceId,since).at;
+    const last = this.db.prepare(`
+      SELECT coalesce(finished_at,started_at) at FROM source_runs
+      WHERE source_id=? AND trigger_kind NOT IN ('issuer_history','publisher_replay')
+        AND status<>'disabled' ORDER BY started_at DESC LIMIT 1
+    `).get(sourceId)?.at;
+    const observed = [captured,last].filter(Boolean).sort().at(-1);
+    if (!observed) return null;
+    const due = new Date(Math.ceil((Date.parse(observed)+ttl)/minute)*minute).toISOString();
+    return due > now ? due : null;
+  }
+
   initializeScheduleState(sources, options = {}) {
     this.settleInterruptedTargetRuns();
     const now = options.now || new Date().toISOString();
@@ -510,7 +535,7 @@ class AtlasStore {
       SELECT
         MAX(finished_at) AS last_attempt_at,
         MAX(CASE WHEN status IN ('success', 'partial') THEN finished_at END) AS last_success_at
-      FROM source_runs WHERE source_id = ? AND trigger_kind<>'issuer_history'
+      FROM source_runs WHERE source_id = ? AND trigger_kind NOT IN ('issuer_history','publisher_replay')
     `);
     const insertState = this.db.prepare(`
       INSERT INTO source_schedule_state (
@@ -559,6 +584,11 @@ class AtlasStore {
             enableState.run(nextDueAt, now, source.id);
           }
         }
+        if (source.enabled && source.minimumPollMs) {
+          const due = this.publisherNextPollAt(source.id,now);
+          if (due) this.db.prepare(`UPDATE source_schedule_state SET next_due_at=?
+            WHERE source_id=? AND next_due_at<? AND lease_owner IS NULL`).run(due,source.id,due);
+        }
         if (source.enabled && source.id === "gdelt-doc") seedLegacyDocWindows(this.db, source, now);
       }
     });
@@ -598,6 +628,7 @@ class AtlasStore {
   }
 
   claimSchedule(sourceId, owner, now, leaseExpiresAt) {
+    if (this.publisherNextPollAt(sourceId,now)) return null;
     const result = this.db
       .prepare(`
         UPDATE source_schedule_state SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
@@ -619,7 +650,9 @@ class AtlasStore {
     `);
     let changes = 0;
     this.transaction(() => {
-      for (const sourceId of ids) changes += statement.run(now, now, sourceId, now, now).changes;
+      for (const sourceId of ids) {
+        if (!this.publisherNextPollAt(sourceId,now)) changes += statement.run(now, now, sourceId, now, now).changes;
+      }
     });
     return changes;
   }
@@ -699,7 +732,7 @@ class AtlasStore {
       .prepare(`
         SELECT rf.etag, rf.last_modified FROM raw_fetches rf
         CROSS JOIN source_runs sr ON sr.id = rf.source_run_id
-        WHERE rf.source_id = ? AND rf.request_url = ? AND sr.trigger_kind<>'issuer_history'
+        WHERE rf.source_id = ? AND rf.request_url = ? AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay')
           AND ${successfulOnly ? "sr.status = 'success'" : "sr.status IN ('success', 'partial')"}
           AND (rf.etag IS NOT NULL OR rf.last_modified IS NOT NULL)
         ORDER BY rf.fetched_at DESC LIMIT 1
@@ -1908,11 +1941,11 @@ class AtlasStore {
       SELECT s.id, s.domains_json, s.enabled, s.cadence_ms, ss.last_gap_status,
         r.status AS last_status, r.started_at AS last_checked_at, r.error_message AS last_error,
         ${completedRunHealth},
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('success', 'partial')
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') AND sr.status IN ('success', 'partial')
          ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at
       FROM sources s LEFT JOIN source_schedule_state ss ON ss.source_id = s.id
       LEFT JOIN source_runs r ON r.rowid = (
-        SELECT sr.rowid FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1
+        SELECT sr.rowid FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1
       )
       ORDER BY s.enabled DESC, s.name
     `).all();
@@ -1927,14 +1960,14 @@ class AtlasStore {
   listSources() {
     const rows = this.db.prepare(`
       SELECT s.*, ${completedRunHealth},
-        (SELECT sr.status FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_status,
-        (SELECT sr.started_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_checked_at,
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('success', 'partial') ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at,
-        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' AND sr.status IN ('failed', 'rate_limited') ORDER BY sr.started_at DESC LIMIT 1) AS last_failure_at,
-        (SELECT sr.error_message FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_error,
-        (SELECT sr.item_count FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_item_count,
-        (SELECT sr.duration_ms FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS latency_ms,
-        (SELECT sr.not_modified FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind<>'issuer_history' ORDER BY sr.started_at DESC LIMIT 1) AS last_not_modified,
+        (SELECT sr.status FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS last_status,
+        (SELECT sr.started_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS last_checked_at,
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') AND sr.status IN ('success', 'partial') ORDER BY sr.started_at DESC LIMIT 1) AS last_success_at,
+        (SELECT sr.finished_at FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') AND sr.status IN ('failed', 'rate_limited') ORDER BY sr.started_at DESC LIMIT 1) AS last_failure_at,
+        (SELECT sr.error_message FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS last_error,
+        (SELECT sr.item_count FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS last_item_count,
+        (SELECT sr.duration_ms FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS latency_ms,
+        (SELECT sr.not_modified FROM source_runs sr WHERE sr.source_id = s.id AND sr.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY sr.started_at DESC LIMIT 1) AS last_not_modified,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id) AS target_count,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id AND target.enabled = 1) AS enabled_target_count,
         (SELECT COUNT(*) FROM source_targets target WHERE target.source_id = s.id AND target.last_outcome IN ('failed', 'rate_limited')) AS failed_target_count,
@@ -2992,7 +3025,7 @@ class AtlasStore {
     for (const table of ["sources", "source_runs", "source_schedule_state", "source_targets", "source_target_runs", "raw_fetches", "documents", "document_observations", "document_promotion_decisions", "document_media", "stories", "story_updates", "events", "event_regional_relevance", "entities"]) {
       counts[table] = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table === "raw_fetches" ? this.rawFetchTable : table}`).get().count || 0);
     }
-    const lastRun = this.db.prepare("SELECT MAX(finished_at) AS value FROM source_runs").get().value || null;
+    const lastRun = this.db.prepare("SELECT MAX(finished_at) AS value FROM source_runs WHERE trigger_kind<>'publisher_replay'").get().value || null;
     const latestDocument = this.db.prepare("SELECT MAX(last_seen_at) AS value FROM documents").get().value || null;
     return { db_file: this.dbPath, schema_version: this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get().version, ...counts, last_source_run_at: lastRun, latest_document_at: latestDocument };
   }
@@ -3251,10 +3284,10 @@ class AtlasStore {
 }
 
 const completedRunHealth = `(SELECT f.status FROM source_runs f WHERE f.source_id=s.id
-  AND f.status<>'running' AND f.finished_at IS NOT NULL AND f.trigger_kind<>'issuer_history'
+  AND f.status<>'running' AND f.finished_at IS NOT NULL AND f.trigger_kind NOT IN ('issuer_history','publisher_replay')
   ORDER BY f.started_at DESC LIMIT 1) AS completed_status,
   (SELECT f.error_message FROM source_runs f WHERE f.source_id=s.id AND f.status<>'running'
-    AND f.finished_at IS NOT NULL AND f.trigger_kind<>'issuer_history' ORDER BY f.started_at DESC LIMIT 1) AS completed_error`;
+    AND f.finished_at IS NOT NULL AND f.trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY f.started_at DESC LIMIT 1) AS completed_error`;
 
 function sourceHealth(row, recovery, observedAt = Date.now()) {
   const effective = row.last_status==="running" ? row.completed_status : row.last_status;

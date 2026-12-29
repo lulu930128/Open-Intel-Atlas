@@ -203,7 +203,12 @@ test("a saturated one-minute gap survives a restart while the scheduler complete
   assert.equal(tick.state.gap_status,"unknown");
   assert.equal(tick.state.unresolved_windows,1);
   assert.equal(urls[0].searchParams.get("maxrecords"),"250");
-  assert.ok(urls[0].searchParams.get("startdatetime") > "20261224000000");
+  // The provider needs 30 minutes on the wire. Historical replay must
+  // still begin beyond the unresolved hole, even with this overlap.
+  assert.equal(urls[0].searchParams.get("startdatetime"),"20261223234000");
+  assert.equal(urls[0].searchParams.get("enddatetime"),"20261224001000");
+  assert.equal(tick.state.pending_from,"2026-12-24T00:00:45.000Z");
+  assert.ok(tick.state.pending_from > before);
   const read = openAtlasStore(path,{readOnly:true});
   try {
     const gap = read.db.prepare("SELECT * FROM source_recovery_gaps").get();

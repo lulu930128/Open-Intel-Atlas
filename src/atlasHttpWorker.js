@@ -5,7 +5,7 @@ import { createHttpClient, SourceHttpError } from "./atlasHttp.js";
 // URLs containing credentials. Only transfer the collector's error contract.
 function publicFailure(error) {
   if (!(error instanceof SourceHttpError)) return {message:"HTTP worker failed"};
-  const { status, retryable, retryAfterAt, code } = error;
+  const { status, retryable, retryAfterAt, code, providerReason } = error;
   let url = null;
   try {
     const parsed = new URL(error.url);
@@ -17,7 +17,8 @@ function publicFailure(error) {
   if (error.message.startsWith("Request timed out:")) message = "Request timed out: " + target;
   if (error.message.startsWith("Invalid JSON from ")) message = "Invalid JSON from " + target;
   if (error.message.startsWith("Response from ")) message = "Response from " + target + " exceeds the byte limit";
-  return { message, status, url, retryable, retryAfterAt, code };
+  if (providerReason) message = providerReason + " from " + target;
+  return { message, status, url, retryable, retryAfterAt, code, providerReason };
 }
 
 if (parentPort && workerData?.role === "atlas-http") {

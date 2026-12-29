@@ -28,12 +28,41 @@ export function createCollector({ store, registry, http, config, logger = consol
       return { source_id: sourceId, status: "skipped", reason: "already_running" };
     }
 
+    const current = nowIso();
     let replay;
-    const startedAt = nowIso();
-    const runId = store.beginSourceRun(source, startedAt, options);
+    if (source.enabled && !options.schedulerOwner && options.publisherReplay === undefined &&
+        (source.minimumPollMs || sourceId === "gdelt-doc")) {
+      // Direct collection when scheduling is disabled still observes the
+      // last durable lease and provider/local cooldowns.
+      const state = store.getScheduleState(sourceId);
+      const recovery = store.db.prepare("SELECT provider_retry_at,local_retry_at FROM source_recovery WHERE source_id=?").get(sourceId);
+      const until = [state?.backoff_until,state?.lease_expires_at,recovery?.provider_retry_at,recovery?.local_retry_at]
+        .filter(Boolean).sort().at(-1);
+      if (until > current) return {source_id:sourceId,status:"skipped",reason:"source_cooldown",retry_after_at:until};
+    }
+    if (options.publisherReplay !== undefined) {
+      // Internal offline bootstrap only. Neither API nor scheduler accepts a
+      // payload. Retain captured_at separately from the local replay clock.
+      if (!source.enabled || !source.replayPublisher || options.schedulerOwner || options.history ||
+          config.contentUsageContext !== "personal_noncommercial" || config.collector.schedulerEnabled)
+        throw new Error("Publisher replay unavailable");
+      replay = source.replayPublisher({source,now:nowIso,matchTitle:buildPublisherMatcher(store,sourceId)},options.publisherReplay);
+      const prior = store.db.prepare("SELECT 1 FROM documents WHERE id=?");
+      const missing = replay.documents.filter(d => !prior.get(d.id));
+      if (!missing.length && store.db.prepare("SELECT 1 FROM raw_fetch_records WHERE id=?").get(replay.fetches[0].id))
+        return {source_id:sourceId,status:"skipped",reason:"already_present"};
+      replay.counts.intentionally_skipped_count = replay.documents.length - missing.length;
+      replay.counts.processed_item_count = replay.counts.document_count = missing.length;
+      replay.documents = missing;
+    } else if (source.enabled && source.minimumPollMs) {
+      const due = store.publisherNextPollAt(sourceId,current);
+      if (due) return {source_id:sourceId,status:"skipped",reason:"publisher_ttl",retry_after_at:due};
+    }
+    const startedAt = current;
+    const runId = store.beginSourceRun(source, startedAt, replay ? {triggerKind:"publisher_replay",gapStatus:"bounded"} : options);
     if (!source.enabled) {
       const result = { source_id: sourceId, run_id: runId, status: "disabled", reason: source.disabledReason };
-      if (!options.history) lastResults.set(sourceId, result);
+      if (!options.history && !replay) lastResults.set(sourceId, result);
       return result;
     }
 
@@ -85,7 +114,7 @@ export function createCollector({ store, registry, http, config, logger = consol
           FROM macro_releases WHERE release_group='gdp' AND scheduled_at<=?
           AND source_published_at IS NULL ORDER BY scheduled_at`).all(startedAt);
       }
-      if (source.matchPublisherTitle) sourceContext.matchTitle = buildPublisherMatcher(store, source.id);
+      if (source.matchPublisherTitle && !replay) sourceContext.matchTitle = buildPublisherMatcher(store, source.id);
       if (source.issuerListing) {
         const { exchange, symbol, companyId } = source.issuerListing;
         if (store.resolveStockNewsIdentity(exchange, symbol).stock?.company_id !== companyId) {
@@ -99,7 +128,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         ? await runTargetedSource({ store, runId, source, context: sourceContext, now: nowIso })
         : null;
       const sourceResult = options.history ? await issuerHistory(sourceContext,options.history,store.db)
-        : targetExecution?.result || await source.run(sourceContext);
+        : replay || targetExecution?.result || await source.run(sourceContext);
       if (sourceResult.source_id !== source.id) {
         throw new Error(`Source result mismatch: expected ${source.id}, got ${sourceResult.source_id}`);
       }
@@ -178,7 +207,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         truncated: result.truncated,
         warnings: result.warnings
       });
-      if (!options.history) lastResults.set(sourceId, result);
+      if (!options.history && !replay) lastResults.set(sourceId, result);
       return result;
     } catch (error) {
       const finishedAt = nowIso();
@@ -198,7 +227,8 @@ export function createCollector({ store, registry, http, config, logger = consol
           evidence.warnings.push("rejected_feed_archive_failed");
         }
       }
-      const status = error?.status === 429 ? "rate_limited" : "failed";
+      const status = error?.status === 429 || (sourceId === "gdelt-doc" && error?.providerReason === "gdelt_rate_limit")
+        ? "rate_limited" : "failed";
       const result = {
         source_id: sourceId,
         run_id: runId,
@@ -224,7 +254,7 @@ export function createCollector({ store, registry, http, config, logger = consol
         warnings: result.warnings ?? (error?.retryAfterAt ? ["provider_retry_at:" + error.retryAfterAt] : []),
         durationMs: result.duration_ms
       });
-      if (!options.history) lastResults.set(sourceId, result);
+      if (!options.history && !replay) lastResults.set(sourceId, result);
       logger.warn?.(`[atlas] source ${sourceId} ${status}: ${result.error_message}`);
       return result;
     } finally {
@@ -662,6 +692,7 @@ export function startCollectorScheduler({
       if (next && next < outcome.nextDueAt) outcome.nextDueAt = next;
     }
     if (["skipped","not_claimed"].includes(result.status)) {
+      if (result.reason === "publisher_ttl") outcome.nextDueAt = result.retry_after_at;
       outcome.gapStatus = claimed.last_gap_status;
       outcome.catchupFrom = claimed.last_catchup_from;
       outcome.catchupTo = claimed.last_catchup_to;
