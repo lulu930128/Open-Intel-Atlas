@@ -29,12 +29,15 @@ function issuerFeed(issuer) {
   coverage: {capabilities:["company.news"], markets:[exchange], guarantee:"best_effort", recoverability:"latest_only"},
   async run({source,http,now}) {
     const startedAt = now();
-    const fetch = await http.getText(issuer.feed, {timeoutMs: source.timeoutMs,conditional:"successful_only"});
+    const fetch = await http.getText(issuer.feed, {timeoutMs: source.timeoutMs,conditional:"successful_only",
+      ...(issuer.id === "nvidia-newsroom" && {requireValidator:true})});
     const finishedAt = now();
     if (fetch.status === 304) return createSourceResult({source,fetches:fetch,startedAt,finishedAt,
       counts:{upstream_item_count:null},completeness:{status:"unknown"},warnings:["not_modified_reuses_prior_feed"]});
     if (!/<(?:rss|feed)\b/i.test(fetch.data)) throw new Error("Expected issuer RSS or Atom");
     const items = parseFeedItems(fetch.data);
+    if (issuer.id === "nvidia-newsroom" && (!items.length || !/<\/rss>\s*$/i.test(fetch.data)))
+      throw new Error("Empty or incomplete NVIDIA Newsroom feed");
     const valid = items.filter(item => {
       if (!item.title || !URL.canParse(item.link)) return false;
       const url = new URL(item.link);

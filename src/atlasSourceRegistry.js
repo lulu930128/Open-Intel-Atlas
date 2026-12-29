@@ -2,7 +2,7 @@ import { financeSources } from "./atlasAdaptersFinance.js";
 import { taiwanIssuerNews, usIssuerNews } from "./sources/finance/usIssuerNews.js";
 import { stockSources } from "./sources/finance/usStockTargets.js";
 import { marketFeeds } from "./sources/finance/marketFeeds.js";
-import { newsroomFeeds } from "./sources/news/publisherFeeds.js";
+import { newsroomFeeds, aiReaderFeeds } from "./sources/news/publisherFeeds.js";
 import { pressIndexes } from "./sources/news/pressIndexes.js";
 import { nasdaqHalts } from "./sources/finance/nasdaqHalts.js";
 import { macroSources } from "./macro/sources/usBls.js";
@@ -23,7 +23,7 @@ import { expandedSources } from "./sources/expanded/index.js";
 
 export { publicSourceDefinition } from "./sources/definition.js";
 
-const DEFINITIONS = [...expandedSources, ...politicsSources, ...technologySources, ...financeSources, nasdaqHalts, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars, ...newsroomFeeds, ...pressIndexes];
+const DEFINITIONS = [...expandedSources, ...politicsSources, ...technologySources, ...financeSources, nasdaqHalts, ...marketFeeds, ...usIssuerNews, ...taiwanCompanySources, ...taiwanCompanyNewsSources, ...hazardSources, ...macroSources, ...beaSources, ...expandedMacroSources, ...taiwanMacroSources, ...taiwanCalendars, ...newsroomFeeds, ...aiReaderFeeds, ...pressIndexes];
 const CATCHUP_MODES = new Set(["latest_only", "window", "provider_history"]);
 
 export function buildSourceRegistry(config) {

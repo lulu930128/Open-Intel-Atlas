@@ -86,7 +86,7 @@ if (!isMainThread && workerData?.role === "atlas-collection") {
         const start=performance.now();
         const state = rebuildBatch(store.db,160);
         restoreBudget(state);
-        if (state.remaining) {
+        if (state.remaining || state.readerRepairPending) {
           projection.batch_ms=Math.round(performance.now()-start);
           projection.max_batch_ms=Math.max(projection.max_batch_ms,projection.batch_ms);
           delay=15;

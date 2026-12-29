@@ -121,7 +121,10 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
   const missedIntervals = Number.isFinite(last) ? Math.max(0, Math.floor((end-last)/cadence)-1) : 0;
   if (mode !== "window") {
     // Provider snapshots do not implement a date traversal contract.
-    return { mode, missedIntervals, from: overdue ? iso(last) : null, to: overdue ? now : null,
+    return { mode, missedIntervals,
+      ...(source.readerHistory && {readerPage: state?.refresh_due ? 0 : (state?.next_page || 0),
+        readerBootstrap:!state?.next_page && (!state?.anchors_json || state.anchors_json === "[]")}),
+      from: overdue ? iso(last) : null, to: overdue ? now : null,
       gapStatus: overdue ? "bounded" : "none" };
   }
   // DOC returns at most 250 articles. Avoid repeatedly filling a full-day
@@ -191,6 +194,17 @@ export function completionState(previous, plan, result, finishedAt) {
     page_keys_json: previous?.page_keys_json ?? "{}", refresh_due: 0
   };
   if (plan.mode !== "window") {
+    if (plan.readerPage !== undefined) {
+      // Alternate history with live reads, even on failure. A 304 or
+      // partial response cannot advance a non-time-based page checkpoint.
+      const history = plan.readerPage > 0;
+      if (history) state.refresh_due = 1;
+      if (complete && page && (history || plan.readerBootstrap)) state.next_page = page.next;
+      if (history) {
+        if (!complete) { state.reason = "publisher_page_incomplete"; state.gap_status = "unknown"; }
+        return state;
+      }
+    }
     const prior = JSON.parse(state.anchors_json);
     const keys = result.anchor_keys || [];
     if (parsed && keys.length) {

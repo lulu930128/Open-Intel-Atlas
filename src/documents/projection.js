@@ -1,4 +1,4 @@
-import { installReaderIndex, readerWriter } from "./readerIndex.js";
+import { installReaderIndex, readerWriter, readerRepairPending, repairReaderRange } from "./readerIndex.js";
 import { classifyTopics, TOPIC_VERSION } from "../atlasClassification.js";
 
 // The legacy domain/promotion projection remains authoritative for its consumers.
@@ -291,12 +291,39 @@ export function projectionBudget(db) {
   };
 }
 
+// Same-version repair never changes document revisions or canonical topics.
+// Rollback uses the previously approved writer under an exclusive offline owner.
+export function repairAiReaderBatch(db,limit=160,previousWriter=null) {
+  if (!Number.isInteger(limit) || limit<1 || limit>2000) throw new RangeError("Invalid reader batch size");
+  return transaction(db,()=>{
+    if (db.prepare("SELECT 1 FROM topic_changes LIMIT 1").get() ||
+        !db.prepare("SELECT 1 FROM topic_build WHERE target=1 AND active=1 AND version=?").get(TOPIC_VERSION))
+      throw new Error("Drain primary projection before reader repair");
+    const read=projectionInputReader(db);
+    const row=db.prepare("SELECT revision,sort_at,topics_json,claims_json FROM topic_projection WHERE version=? AND document_id=?");
+    const write=(previousWriter || readerWriter)(db);
+    const clear=previousWriter && db.prepare("UPDATE reader_reports SET reader_evidence=NULL WHERE version=? AND document_id=? AND reader_evidence IS NOT NULL");
+    return repairReaderRange(db,limit,id=>{
+      const doc=read(id),p=row.get(TOPIC_VERSION,id);
+      write(TOPIC_VERSION,id,p.revision,p.sort_at,doc,JSON.parse(p.topics_json),
+        publicationDay(doc.publicationDay,doc.timePrecision),true,JSON.parse(p.claims_json));
+      clear?.run(TOPIC_VERSION,id);
+    },{rollback:!!previousWriter});
+  });
+}
+
 export function rebuildBatch(db, limit = 200, version = TOPIC_VERSION) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 2000) throw new RangeError("Invalid topic batch size");
   const status = db.prepare(`SELECT version,active,EXISTS(SELECT 1 FROM topic_changes) AS pending
     FROM topic_build WHERE target=1`).get();
   if (status.version !== version) throw new Error("Topic rule version does not match migration");
-  if (!status.pending && status.active) return projectionStatus(db);
+  if (!status.pending && status.active) {
+    if (version===TOPIC_VERSION && readerRepairPending(db)) {
+      const progress=repairAiReaderBatch(db,limit);
+      return {...projectionStatus(db),readerRepairPending:!progress.done};
+    }
+    return projectionStatus(db);
+  }
   let seq;
   try {
     return transaction(db, () => {
@@ -320,6 +347,7 @@ export function rebuildBatch(db, limit = 200, version = TOPIC_VERSION) {
         activate(db);
         return projectionStatus(db);
       }
+      if (!result.remaining && version===TOPIC_VERSION && readerRepairPending(db)) result.readerRepairPending=true;
       return result;
     });
   } catch (error) {

@@ -21,6 +21,30 @@ const yahoo = {
   minutes: 5, discovery: true, linkedHosts: ["tw.news.yahoo.com"],
   policy: "Personal non-commercial RSS. Unmodified headline and link, credit Yahoo股市. Discovery only, original publisher unknown."
 };
+// Only the publisher-advertised RSS/Atom URL. No article HTML, third-party
+// mirrors, linked media or body text. Historical slices are best-effort.
+const readerFeeds = [
+  ["openai-news", "OpenAI", "https://openai.com/news/", "https://openai.com/news/rss.xml", 60,
+    {firstParty:true, history:"snapshot"}],
+  ["google-research", "Google Research", "https://research.google/blog/", "https://research.google/blog/rss/", 120,
+    {firstParty:true}],
+  ["google-deepmind", "Google DeepMind", "https://deepmind.google/blog/", "https://deepmind.google/blog/rss.xml", 120,
+    {firstParty:true, country:"GB"}],
+  ["huggingface-blog", "Hugging Face", "https://huggingface.co/blog", "https://huggingface.co/blog/feed.xml", 60,
+    {history:"linked"}],
+  ["techcrunch-ai", "TechCrunch", "https://techcrunch.com/category/artificial-intelligence/",
+    "https://techcrunch.com/category/artificial-intelligence/feed/", 30, {docsUrl:"https://techcrunch.com/rss-terms-of-use/"}],
+  ["verge-ai", "The Verge", "https://www.theverge.com/ai-artificial-intelligence",
+    "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", 30, {atom:true}],
+  ["ars-technology", "Ars Technica", "https://arstechnica.com/rss-feeds/",
+    "https://feeds.arstechnica.com/arstechnica/technology-lab", 60],
+  ["wired-ai", "WIRED", "https://www.wired.com/about/rss-feeds/", "https://www.wired.com/feed/tag/ai/latest/rss", 60]
+].map(([id,publisher,homepage,feed,minutes,options]) => ({
+  id, name: publisher + (id.endsWith("-ai") ? " AI" : id === "ars-technology" ? " Technology Lab" : id==="openai-news" ? " News" : " Blog"),
+  publisher, homepage, docsUrl:homepage, feed, minutes, country:"US", domain:"technology", rights:"headline",
+  readerFeed:true, policy:"Personal non-commercial subscription only. Original feed headline, publisher credit and article link. No redistribution.",
+  ...options
+}));
 const sources = [
   ...[
     ["lifehealth", "生活", "life"], ["social", "社會", "life"], ["local", "地方", "life"],
@@ -95,7 +119,7 @@ const sources = [
   { id: "nvidia-developer", name: "NVIDIA 開發者技術", domain: "technology", country: "US", firstParty: true,
     publisher: "NVIDIA", publisherKey: "nvidianews.nvidia.com", homepage: "https://developer.nvidia.com/",
     docsUrl: "https://www.nvidia.com/en-us/about-nvidia/rss/", feed: "https://developer.nvidia.com/blog/feed/",
-    atom: true, minutes: 60, rights: "headline",
+    atom: true, minutes: 60, rights: "headline", readerFeed: true,
     policy: "Personal, non-commercial developer RSS. Original headline, credit and link only. Same publisher as NVIDIA Newsroom." },
   { id: "voa-world", name: "美國之音國際新聞", domain: "politics", country: "US",
     publisher: "Voice of America", homepage: "https://www.voanews.com/", docsUrl: "https://www.voanews.com/p/5338.html",
@@ -146,7 +170,7 @@ export function publisherDisposition(facts) {
   if (facts.age_ms === null) return reject("time_invalid");
   if (!facts.zoned) return reject("time_zone_missing");
   if (facts.age_ms < 0) return reject("time_future");
-  if (facts.age_ms > 7 * 86400000) return skip("outside_window");
+  if (!facts.reader_feed && facts.age_ms > 7 * 86400000) return skip("outside_window");
   if (!facts.title_length) return reject("title_missing");
   if (facts.title_length >= 1000) return reject("title_limit");
   if (!facts.has_link) return reject("url_missing");
@@ -171,6 +195,7 @@ function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
   const tradeLink = def.id === "tw-trade-press" && url && /^\/Pages\/Detail\.aspx\?nodeid=40&pid=\d+$/i.test(url.pathname + url.search);
   const linked = url?.protocol === "https:" && !url.port && def.linkedHosts?.includes(url.hostname);
   const facts = {
+    ...(def.readerFeed && {reader_feed:true}),
     has_date: Boolean(item.publishedAt), age_ms: time ? Date.parse(fetchedAt)-Date.parse(time) : null,
     zoned: /(?:Z|GMT|UTC|[+-]\d\d:?\d\d)$/i.test(item.publishedAt),
     title_length: item.title?.length || 0, has_link: Boolean(item.link), link_length:item.link?.length || 0,
@@ -202,6 +227,7 @@ function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
     publisherKey: def.publisherKey || url.hostname.replace(/^www\./, ""),
     language: def.language || "en", domains: def.general ? [] : [{ domain: def.domain, confidence: 0.85 }],
     rawMetadata: {
+      ...(def.readerFeed && {publisher_snapshot:1}),
       source_feed: def.feed, publisher_country: def.country, timestamp_semantics: updatedOnly ? "updated" : "published",
       ...(def.general && { domain_hints: [], event_eligible: false, evidence_support: false }),
       ...(def.discovery && { discovery_provider: "Yahoo Taiwan Stock", discovery_source_id: source.id,
@@ -269,16 +295,45 @@ async function resolveVideoTitles(rows, http, at) {
   return {evidence};
 }
 
-async function readFeed(def, { source, http, now, matchTitle, pendingVideos = [] }) {
+function readerPage(def, page, xml, items) {
+  if (!def.history) return {items};
+  if (def.history === "snapshot") {
+    // Rolling newest-first snapshot. Replay a small overlap as rows shift.
+    const start = page * 90;
+    return { items:items.slice(start,start+100), next:start+100 < items.length ? page+1 : null };
+  }
+  // Do not follow arbitrary provider URLs. Check self and a strictly
+  // contiguous successor against the same official endpoint.
+  const links = xml.match(/<atom:link\b[^>]*>/gi) || [];
+  const rel = key => links.filter(link=>link.includes('rel="'+key+'"'))
+    .map(link=>link.match(/href="([^"]+)"/)?.[1]);
+  const self = rel("self"), next = rel("next");
+  if (self.length !== 1 || self[0] !== def.feed || next.length > 1 ||
+      (next.length && next[0] !== def.feed.split("?")[0]+"?p="+(page+1))) {
+    throw new Error("Invalid publisher history link");
+  }
+  return {items,next:next.length ? page+1 : null};
+}
+
+async function readFeed(def, { source, http, now, matchTitle, pendingVideos = [], catchup, refreshSnapshot }) {
+  const page = def.history ? catchup?.readerPage ?? 0 : 0;
+  if (!Number.isSafeInteger(page) || page<0) throw new Error("Invalid publisher history page");
+  if (page && def.history === "linked") def = {...def, feed:def.feed+"?p="+page};
   const startedAt = now();
-  const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0, conditional: pendingVideos.length ? false : "successful_only" });
+  const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0,
+    ...(def.readerFeed && { redirect:"error" }),
+    ...(def.readerFeed && {requireValidator:true}),
+    conditional: pendingVideos.length || page || catchup?.readerBootstrap || refreshSnapshot ? false : "successful_only" });
   const finishedAt = now();
   if (response.status === 304) return createSourceResult({
     source, fetches: response, startedAt, finishedAt, counts: { upstream_item_count: null },
     completeness: { status: "unknown" }, warnings: ["not_modified_reuses_prior_feed"]
   });
   if (!/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
-  const items = parseFeedItems(response.data);
+  const all = parseFeedItems(response.data);
+  if (def.readerFeed && (def.atom ? !/<\/feed>\s*$/i.test(response.data) : !/<\/rss>\s*$/i.test(response.data)))
+    throw new Error("Incomplete reader feed");
+  const {items,next} = readerPage(def,page,response.data,all);
   if (!items.length) throw new Error("No parseable newsroom entries");
   const international = def.id === "yahoo-tw-international";
   const videoKey = item => JSON.stringify([item.link,toIsoTimestamp(item.publishedAt)]);
@@ -322,6 +377,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
     rss_item_count:items.length, replay_count:replay.length, evaluated_at:finishedAt,
     validation_version:1, counts, exceptions, reason_counts:Object.fromEntries(reasons),
     ...(international && {unresolved}),
+    ...(def.history && {page,next,feed_item_count:all.length}),
     items: documents.map(d => ({
       ...archivedFeedMedia(d),
       ...(d.raw_metadata?.title_evidence && {titleEvidence:d.raw_metadata.title_evidence}),
@@ -332,7 +388,9 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   const result = createSourceResult({
     source, startedAt, finishedAt:now(), documents,
     fetches: {
-      ...response, contentType: "application/json", rawPayload: JSON.stringify(archive), payloadTruncated: false
+      ...response, contentType: "application/json", rawPayload: JSON.stringify(archive), payloadTruncated: false,
+      // Historical slices of the same URL must not validate unseen live data.
+      ...(page && def.history === "snapshot" && {etag:null,lastModified:null})
     },
     counts: {
       upstream_item_count: rows.length, processed_item_count: counts.accepted,
@@ -346,6 +404,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
       ...[...reasons].map(([reason,count]) => "newsroom_"+reason+":"+count)
     ]
   });
+  if (def.history) result.window_page = {next};
   if (limited) result.retry_after_at = retryAfterAt || new Date(Date.parse(now())+source.cadenceMs).toISOString();
   if (counts.rejected === rows.length && !unresolved.length) {
     throw Object.assign(new Error("Newsroom feed has no valid dated publisher links"), { rejectedFeed:result });
@@ -353,7 +412,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   return result;
 }
 
-export const newsroomFeeds = sources.map(def => ({
+const publisherDefinition = def => ({
   id: def.id, name: def.name, providerType: def.atom ? "atom" : "rss",
   sourceClass: def.discovery ? "news_aggregator" : def.agency ? "official_feed" : def.firstParty ? "issuer_newsroom" : "publisher",
   authorityClass: def.discovery ? "aggregator" : def.agency ? "official" : def.firstParty ? "primary_statement" : "professional_media",
@@ -363,10 +422,15 @@ export const newsroomFeeds = sources.map(def => ({
   homepage: def.homepage, docsUrl: def.docsUrl, attribution: def.publisher, policyNote: def.policy,
   mediaPolicy: publisherMediaPolicy(def.id),
   allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: def.defaultEnabled ?? true, requiredConfig: [],
-  cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: "latest_only",
+  cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: def.history ? "provider_history" : "latest_only",
+  ...(def.history && {readerHistory:true}),
   newsSection: def.section || def.domain,
   matchPublisherTitle: def.language === "zh-TW" && !def.agency,
-  coverage: { guarantee: "best_effort", notes: "Latest feed only. Last seven days, subject to rights.",
+  coverage: { guarantee: "best_effort", notes: def.readerFeed
+    ? def.history ? "Rolling feed with incremental historical slices. No completeness guarantee." : "Available publisher feed only."
+    : "Latest feed only. Last seven days, subject to rights.",
     ...(def.language === "zh-TW" && !def.agency && { capabilities: ["company.news"], markets: ["TWSE", "TPEX"] }) },
   run: context => readFeed(def, context)
-}));
+});
+export const newsroomFeeds = sources.map(publisherDefinition);
+export const aiReaderFeeds = readerFeeds.map(publisherDefinition);

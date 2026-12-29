@@ -48,6 +48,12 @@ export function createCollector({ store, registry, http, config, logger = consol
       const sourceHttp = conditionalHttpForSource(store, http, source.id,
         () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
+      // The seven-day Developer feed validator predates snapshot ingestion.
+      // Refresh it once, without deleting any validators or old receipts.
+      if (source.id === "nvidia-developer" && store.db) {
+        sourceContext.refreshSnapshot = !store.db.prepare(`SELECT 1 FROM documents
+          WHERE source_id=? AND json_extract(raw_metadata_json,'$.publisher_snapshot')=1 LIMIT 1`).get(source.id);
+      }
       if (source.id === "yahoo-tw-international" && store.db) {
         // Persist only allowlisted links and times, never the XML or teaser.
         // Revisit them even if the next RSS page has already rolled over.
@@ -416,7 +422,11 @@ function finalizeTargetRuns(store, outcomes, config, finishedAt, persistenceErro
 
 function conditionalHttpForSource(store, http, sourceId, onResponse, requireBody) {
   async function request(method, url, options) {
-    const fetch = await http[method](url, requireBody ? options : withConditionalHeaders(url, options));
+    const requestOptions = requireBody ? options : withConditionalHeaders(url, options);
+    const fetch = await http[method](url, requestOptions);
+    if (options?.requireValidator && fetch.status === 304 &&
+        !requestOptions.headers?.["If-None-Match"] && !requestOptions.headers?.["If-Modified-Since"])
+      throw new Error("Unsolicited feed 304");
     if ((fetch.status >= 200 && fetch.status < 300) || fetch.status === 304) onResponse();
     return fetch;
   }

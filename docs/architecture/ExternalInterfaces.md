@@ -383,3 +383,13 @@ R4 timeline Page 的 `coverage.scope=reader_page`。category 為請求指定值�
 [地區投影](../../src/documents/readerGeo.js) 的 directRegions 含標題直接線索、結構化地點及有證據的直接受影響對象。relatedRegions 僅收明示間接影響，重疊時直接優先，篩選預設只用直接，includeRelated=true 才納入間接。事件層須核對支持文件與來源。來源國、語言、標籤和相關分數本身不能證明受影響地區。
 
 [事件地理證據](../../src/atlasPromotion.js) 區分主地點與受影響國。GDACS 的 properties.affectedcountries 依有效 ISO 二碼或三碼識別，兩碼系統互相矛盾或僅有國名時不採用，重複國家保留首個有效陣列位置。通用結構須具有效 country_code、direct 或 indirect 的 impact 與非空 evidence_ref。僅直接證據進入 geography.affected_countries，無證據時狀態為 unknown。間接證據不改寫事件地點或 country 篩選。
+
+### AI Reader（2026-12-29）
+
+沿用 GET、私站 POST /api/v1/timeline 及 atlas_timeline。reader=true 時 category=ai 為全集，ai_models、ai_agents、ai_research、ai_business、ai_infra、ai_governance、ai_society 可重疊，另可按 ai_core、ai_general、ai_unknown 選層。其他來源、時間、主題、地域與個人條件保持交集。includeRelated 預設 false，true 加入實質關聯，出版國本身不構成事件國。項目可見 aiLevel、aiCategories、aiEvidence、publisherCountry、companyEvidence 與原有 directRegions、relatedRegions。未知不代表負面證據。
+
+明選 AI 分類時 sort 預設 recommended，也可用 latest 嚴格按時間與文件 ID 逆序。其他分類維持最新。推薦先選既有事件代表，再依台北日、核心／一般／未知、上下午及出版者分散排序，最後才切頁。未標出版者的 Yahoo 台灣頻道共用入口，韓聯社四頻道合併。同出版者內保持新到舊。recommendationReason 來自後端。游標不跨排序使用，插稿留待新快照，重分類影響排序時可能回 409。排序不是 watch 篩選條件。閱讀細類不重寫 canonical topic，也不改事件升級條件。
+
+[訂閱及授權](../agent-runs/AI-sources.md) · [分類、地域與增量回復](../agent-runs/AI-reader.md)
+
+推薦續頁按台北日定位，以當日排序依據摘要及末筆作為錨點。只在首次或 epoch 變更時核對完整匹配集合與總數。每頁僅展開需要的完整日期，跨日仍用全域事件代表。舊推薦游標需重新整理，最新模式沿用原游標。收藏傳 items[].id（事件或文件身分），documentId 用於文件詳情。

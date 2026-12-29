@@ -72,3 +72,7 @@ flowchart LR
 採集 adapter 從本篇 feed 或官方原件提出 metadata，[媒體政策](../../src/documents/media.js)與原 AtlasStore 決定是否可存、能否展示。讀取只查 document_media。私人回報透過原 collection worker 寫入。原排程的 [mediaRecovery](../../src/sources/news/mediaRecovery.js) 分批讀取綁定封存，在同一交易記錄進度與證據。符合逐來源審查的官方文章才透過原 HTTP worker 讀有限頁首。媒體工作不寫入新聞成功、健康與採集水位。沒有獨立服務、圖片代理或儲圖目錄。
 
 唯讀執行 `node scripts/audit-media.mjs <主庫路徑>` 取得各來源及固定窗統計。歷史回補沿 media_progress、media_recovery、media_original、media_throttle 及 media_failure 追蹤。回切程式保留目前資料與上述相容附表。
+
+### AI Reader
+
+[閱讀排序](../../src/documents/readerRanking.js) 由 timeline 在完成資格與分組後呼叫。readerIndex 沿用 reader_rows 並在 reader_reports 保存判斷依據。projection 與既有採集 worker 在處理正常待辦後，按 reader_repair 水位分批修正。讀取、私站與 Gateway 均不寫索引。來源清單及歷史能力見 [P1/P2](../agent-runs/AI-sources.md)。

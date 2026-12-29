@@ -5,6 +5,31 @@ import { documentNewsTime } from "./documents/time.js";
 export const CLUSTER_METHOD = "deterministic-title-event-key";
 export const CLUSTER_VERSION = "1.0.0";
 
+// These feeds also emit notices without an official key. An unidentified
+// notice belongs only to its own document, never to a similar headline.
+const officialSources = new Set([
+  "tw-ncdr-active-cap-alerts", "jp-jma-eqvol", "jp-fdma-disaster-info",
+  "usgs-earthquake", "nasa-eonet", "gdacs-events", "reliefweb-disasters",
+  "cwa-weather-warnings", "nws-alerts"
+]);
+
+export function requiresEventKey(sourceId) {
+  return officialSources.has(sourceId);
+}
+
+export function documentEventKey(document) {
+  // MOPS can distinguish same-second reports with a serial suffix on the
+  // document. Keep the original metadata key for non-hazard Story grouping.
+  if (!requiresEventKey(document.source_id)) return document.raw_metadata?.event_key || null;
+  const column = document.event_key?.trim(), metadata = document.raw_metadata?.event_key?.trim();
+  if (column && metadata && column !== metadata) throw new Error("Document event key conflict: "+document.id);
+  return column || metadata || null;
+}
+
+export function storyIdentity(document) {
+  return requiresEventKey(document.source_id) ? documentEventKey(document) || document.id : null;
+}
+
 export function attachDocumentToStory(store, document, now = new Date().toISOString()) {
   const eventKey = document.raw_metadata?.event_key || null;
   const exact = store.findStoryForEventKey(eventKey) || store.findStoryForDedupeKey(document.dedupe_key);
