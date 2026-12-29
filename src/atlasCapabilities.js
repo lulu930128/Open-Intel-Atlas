@@ -267,7 +267,7 @@ export function createAtlasCapabilities(context) {
     storyGet(input = {}) {
       const storyId = String(input.story_id || "").trim();
       if (!storyId) throw new CapabilityError(400, "invalid_story_id", "story_id is required");
-      const story = context.store.getStory(storyId);
+      const story = capabilities.storyWithRelations(storyId);
       if (!story) throw new CapabilityError(404, "story_not_found", "story not found");
       const event = context.store.getStoryEvent(storyId);
       const profileId = input.profile || "story_detail_v1";
@@ -857,6 +857,7 @@ function projectStory(story) {
     representative_document_id: story.representative_document_id,
     merged_into_story_id: story.merged_into_story_id,
     representative_media: projectMedia(story.representative_media || representative?.representative_media),
+    ...(story.related_stories ? {related_stories:story.related_stories} : {}),
     documents: (story.documents || []).map(projectDocument)
   };
 }

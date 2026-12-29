@@ -192,7 +192,7 @@ test("G1-B: real adapter duplicate issuer hints no longer collide; identical ref
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM unresolved_entity_mentions").get().n, 1);
   assert.deepEqual(store.db.prepare("SELECT unresolved_count, ambiguous_count, error_count FROM entity_resolution_runs").all()
     .map(r => ({ ...r })), [{ unresolved_count: 1, ambiguous_count: 0, error_count: 0 }]);
-  assert.deepEqual(store.db.prepare("SELECT DISTINCT version FROM entity_resolution_runs").all().map(r => r.version), ["1.0.1"]);
+  assert.deepEqual(store.db.prepare("SELECT DISTINCT version FROM entity_resolution_runs").all().map(r => r.version), ["1.0.3"]);
   assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 

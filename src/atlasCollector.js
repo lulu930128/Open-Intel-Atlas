@@ -15,7 +15,7 @@ const recoveryEvidence = Symbol("recoveryEvidence");
 
 export function createCollector({ store, registry, http, config, logger = console, clock = () => new Date(), beforeCollect, afterPersist }) {
   const active = new Set();
-  const reviewedPublishers = new Set();
+  const reviewedPublishers = new Map();
   const lastResults = new Map();
   const nowIso = () => clock().toISOString();
 
@@ -31,7 +31,7 @@ export function createCollector({ store, registry, http, config, logger = consol
     const current = nowIso();
     let replay;
     if (source.enabled && !options.schedulerOwner && options.publisherReplay === undefined &&
-        (source.minimumPollMs || sourceId === "gdelt-doc")) {
+        (source.minimumPollMs || source.readerHistory || sourceId === "gdelt-doc")) {
       // Direct collection when scheduling is disabled still observes the
       // last durable lease and provider/local cooldowns.
       const state = store.getScheduleState(sourceId);
@@ -90,6 +90,12 @@ export function createCollector({ store, registry, http, config, logger = consol
       const sourceHttp = conditionalHttpForSource(store, http, source.id,
         () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial || mediaRefresh);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
+      const snapshot=sourceContext.catchup?.readerSnapshot;
+      if (snapshot && source.readerSnapshot && options.schedulerOwner) {
+        sourceContext.readerPayload=store.db.prepare(`SELECT payload_text FROM raw_fetches
+          WHERE source_id=? AND source_run_id=? AND content_hash=? AND http_status=200 AND payload_truncated=0`)
+          .get(source.id,snapshot.run,snapshot.digest)?.payload_text;
+      }
       // The seven-day Developer feed validator predates snapshot ingestion.
       // Refresh it once, without deleting any validators or old receipts.
       if (source.id === "nvidia-developer" && store.db) {
@@ -132,12 +138,24 @@ export function createCollector({ store, registry, http, config, logger = consol
       if (sourceResult.source_id !== source.id) {
         throw new Error(`Source result mismatch: expected ${source.id}, got ${sourceResult.source_id}`);
       }
+      // A later live poll may already have corrected a headline. The
+      // frozen receipt may fill holes, never replace a newer observation.
+      if (snapshot && sourceResult.window_page?.offline) {
+        const seen=store.db.prepare("SELECT fetched_at FROM documents WHERE id=?");
+        const count=sourceResult.documents.length;
+        sourceResult.documents=sourceResult.documents.filter(d=>!(seen.get(d.id)?.fetched_at>=d.fetched_at));
+        const skipped=count-sourceResult.documents.length;
+        sourceResult.counts.intentionally_skipped_count+=skipped;
+        sourceResult.counts.processed_item_count-=skipped;
+        sourceResult.counts.document_count-=skipped;
+        if (skipped) sourceResult.warnings.push("publisher_snapshot_present:"+skipped);
+      }
       const persisted = await processSourceResultCooperatively(store, runId, sourceResult, nowIso());
       const derivedWarnings = [];
-      if (sourceContext.matchTitle && !reviewedPublishers.has(source.id)) {
+      if (sourceContext.matchTitle && reviewedPublishers.get(source.id) !== (sourceContext.matchTitle.revision ?? null)) {
         try {
           await refreshPublisherLinks(store, source.id, sourceContext.matchTitle, nowIso());
-          reviewedPublishers.add(source.id);
+          reviewedPublishers.set(source.id, sourceContext.matchTitle.revision ?? null);
         } catch (error) {
           derivedWarnings.push("publisher_relink_failed:" + String(error.message).slice(0, 240));
         }
@@ -655,6 +673,17 @@ export function startCollectorScheduler({
 
     const previous = store.db?.prepare("SELECT * FROM source_recovery WHERE source_id=?").get(source.id);
     const catchup = buildCatchupWindow(source, claimed, tickAt, config.collector.maxCatchupMs, previous);
+    // A crash can leave the first durable receipt without a committed
+    // scheduler cursor. Reuse only this source's interrupted lease receipt.
+    if (source.readerSnapshot && catchup.readerBootstrap && claimed.last_outcome==="interrupted") {
+      const raw=store.db.prepare(`SELECT source_run_id run,content_hash digest,payload_text FROM raw_fetches
+        WHERE source_run_id=(SELECT id FROM source_runs WHERE source_id=? AND scheduler_owner IS NOT NULL
+          ORDER BY started_at DESC LIMIT 1) AND source_id=? AND http_status=200 AND payload_truncated=0`).get(source.id,source.id);
+      if (raw) {
+        const total=JSON.parse(raw.payload_text)?.snapshot_items?.length;
+        if (total) catchup.readerSnapshot={run:raw.run,digest:raw.digest,total};
+      }
+    }
     let result;
     try {
       result = await collector.runSource(source.id, {
@@ -700,6 +729,21 @@ export function startCollectorScheduler({
       return { ...result, next_due_at: outcome.nextDueAt, gap_status: previous?.gap_status || outcome.gapStatus };
     }
     const state = completionState(previous, catchup, { ...result, local_retry_at: outcome.backoffUntil, ...result[recoveryEvidence] }, finishedAt);
+    // One normal lease per slice, never an unbounded loop. Local reads
+    // give way to other due sources. Linked requests wait at least one
+    // poll and the observed cost of the preceding page, capped by live
+    // refresh. Neither mode can bypass scheduler/provider backoff.
+    const disposed=result.status==="partial" && result[recoveryEvidence]?.window_page?.rejected>0 &&
+      result.failed_count===result[recoveryEvidence].window_page.rejected && !result.truncated;
+    if (source.readerHistory && (result.status==="success" || disposed) && !result.retry_after_at && !outcome.backoffUntil) {
+      if (catchup.readerSnapshot) outcome.successAt=null;
+      const refresh=Date.parse(state.last_refresh_at);
+      const live=Number.isFinite(refresh) ? refresh+source.cadenceMs : Date.parse(finishedAt);
+      if (state.next_page) {
+        const delay=source.readerSnapshot ? 0 : Math.max(config.collector.pollMs,result.duration_ms || 0);
+        outcome.nextDueAt=new Date(Math.min(live,Date.parse(finishedAt)+delay)).toISOString();
+      } else if (catchup.readerPage) outcome.nextDueAt=new Date(live).toISOString();
+    }
     delete result[recoveryEvidence];
     // Legacy CHECK supports bounded and recoverable_partial, not unknown.
     outcome.gapStatus = state.gap_status === "unknown" ? "bounded" :
@@ -768,7 +812,9 @@ export function computeScheduleOutcome({ result, schedule, source, catchup, fini
   } else if (skipped) {
     delayMs = Math.max(1000, Number(config.pollMs || 5000));
   } else {
-    const base = Math.max(60_000, Number(source.cadenceMs || schedule.cadence_ms));
+    const base = source.readerHistory && catchup?.readerPage
+      ? Math.max(60_000,config.pollMs || 0,result.duration_ms || 0)
+      : Math.max(60_000, Number(source.cadenceMs || schedule.cadence_ms));
     // A day-long local delay starves DOC's half-hour traversal. Provider
     // Retry-After is separately recorded and is always a lower bound.
     const cap = source.id === "gdelt-doc" ? (result.status === "rate_limited" ? 3600000 : 1800000) : Infinity;

@@ -1,7 +1,8 @@
 import {createHash} from "node:crypto";
 import {preserveBaseline} from "./evidence.js";
 import {issuerPeriods,taipeiDay,midnight} from "./issuerPeriods.js";
-import {classify,RULE,venue,movedMeeting,meetingDescription,conditionalDelay} from "./trackingRules.js";
+import {validAtPublication} from "./resolve.js";
+import {classify,RULE,delegatedSubject,venue,movedMeeting,meetingDescription,conditionalDelay} from "./trackingRules.js";
 
 const hash = s => createHash("sha256").update(s).digest("hex");
 const plus=(at,ms)=>new Date(Date.parse(at)+ms).toISOString();
@@ -112,9 +113,11 @@ function accept(db,company,proof,candidate,at) {
   if(original && prior.length!==1) return null;
   const project=prior?.length===1?prior[0].project_key:doc;
   const id="ct-"+hash(JSON.stringify([company,project,candidate.milestone,candidate.kind]));
-  const securities=sql(db,`SELECT security_id,exchange,symbol FROM ct_listing l WHERE company_id=? AND active=1
+  const securities=sql(db,`SELECT security_id,exchange,symbol,valid_from,valid_to FROM ct_listing l WHERE company_id=? AND active=1
     AND seq=(SELECT max(seq) FROM ct_listing WHERE company_id=l.company_id AND security_id=l.security_id)
-    ORDER BY security_id`).all(company);
+    ORDER BY security_id`).all(company).filter(row=>validAtPublication({...row,
+      country_code:["TWSE","TPEX","ESB"].includes(row.exchange)?"TW":null},proof.published_at))
+    .map(({security_id,exchange,symbol})=>({security_id,exchange,symbol}));
   sql(db,"INSERT OR IGNORE INTO ct_item VALUES(?,?,?,?,?,?,?)").run(id,company,project,candidate.milestone,
     candidate.kind,JSON.stringify(securities),at);
   const prev=latest(db,id);
@@ -163,7 +166,10 @@ function processAssociation(db,seq,at) {
     const id=link.entity_id;
     if(id.startsWith("company:")) companies.set(id,companies.get(id)||link.role==="issuer");
     else if(id.startsWith("security:")) {
-      const owners=sql(db,"SELECT from_entity_id FROM entity_relations WHERE to_entity_id=? AND relation_type='listed_as' AND status='active'").all(id);
+      const owners=sql(db,`SELECT r.from_entity_id,r.valid_from,r.valid_to,e.country_code FROM entity_relations r
+        JOIN entities e ON e.id=r.from_entity_id AND e.entity_type='company'
+        WHERE r.to_entity_id=? AND r.relation_type='listed_as' AND r.status='active'`).all(id)
+        .filter(row=>validAtPublication(row,proof.published_at));
       if(owners.length===1&&!companies.has(owners[0].from_entity_id)) companies.set(owners[0].from_entity_id,false);
     }
   }
@@ -171,6 +177,7 @@ function processAssociation(db,seq,at) {
       doc.canonical_url!==proof.canonical_url) return ["gap","VERSION_BODY_UNAVAILABLE"];
   const meta=JSON.parse(doc.raw_metadata_json);
   proof.original=typeof meta.original_document_id==="string"?meta.original_document_id:null;
+  const delegated=delegatedSubject(doc.title);
   const keep=new Set();
   let unmatched=false;
   for(const [company,issuer] of companies) {
@@ -201,7 +208,7 @@ function processAssociation(db,seq,at) {
     const prev=latest(db,item.id);
     if(keep.has(item.id)||!prev||prev.state==="retracted") continue;
     if(sql(db,"SELECT document_id FROM ct_evidence WHERE id=?").get(prev.evidence_id).document_id!==proof.document_id) continue;
-    append(db,item,proof,{state:"retracted",review:"pending",reason:conditionalDelay(doc.title)?"CONDITIONAL_NOTICE":"EVIDENCE_REASSIGNED"},at,prev,null);
+    append(db,item,proof,{state:"retracted",review:"pending",reason:delegated?"DELEGATED_SUBJECT":conditionalDelay(doc.title)?"CONDITIONAL_NOTICE":"EVIDENCE_REASSIGNED"},at,prev,null);
     sql(db,"DELETE FROM ct_due WHERE item_id=?").run(item.id);
   }
   if(keep.size) {
@@ -210,6 +217,7 @@ function processAssociation(db,seq,at) {
     sql(db,"DELETE FROM ct_pending_reference WHERE original_id=?").run(proof.document_id);
     return ["accepted","DOCUMENT_EVIDENCE"];
   }
+  if(delegated) return ["excluded","DELEGATED_SUBJECT"];
   if(!keep.size && conditionalDelay(doc.title) && /法說會|法人說明會/.test(doc.title.replace(/\s+/g,"")))
     return ["excluded","CONDITIONAL_NOTICE"];
   if(unmatched) return ["unmatched","NO_UNIQUE_ORIGINAL"];
@@ -404,13 +412,26 @@ export function requeueConferenceReview(db) {
         AND a.seq=(SELECT max(seq) FROM ct_association WHERE document_id=d.id))`).run().changes;
 }
 
+// Revisit only current, previously accepted claims. The immutable support
+// stays intact and processAssociation appends a compensating revision.
+export function requeueDelegatedReview(db) {
+  const rows=sql(db,`SELECT a.seq,d.title FROM ct_work w JOIN ct_association a ON a.seq=w.association
+    JOIN documents d ON d.id=a.document_id WHERE w.rule IN ('company-v1','company-v2')
+    AND w.disposition='accepted' AND d.title LIKE '%代%公%司%'
+    AND a.seq=(SELECT max(seq) FROM ct_association WHERE document_id=d.id)`).all();
+  const retry=sql(db,"UPDATE ct_work SET disposition=NULL,retry_at=NULL WHERE association=?");
+  let changed=0;
+  for(const row of rows) if(delegatedSubject(row.title)) changed+=retry.run(row.seq).changes;
+  return changed;
+}
+
 // A wall-clock slice bounds write lock duration, never the size of the universe.
 export function trackingSlice(store,owner,at,budget=12) {
   const db=store.db;
   const control=sql(db,"SELECT * FROM ct_control WHERE id=1").get();
   if(!control.enabled) return false;
   if(!upgraded.has(db)) {
-    if(control.started_at) store.transaction(()=>requeueConferenceReview(db));
+    if(control.started_at) store.transaction(()=>{requeueConferenceReview(db); requeueDelegatedReview(db);});
     upgraded.add(db);
   }
   if(!control.started_at) store.transaction(()=>{

@@ -1,12 +1,12 @@
-import { requiresEventKey, storyIdentity } from "../atlasStories.js";
+import { reportPublisher } from "../newsroom/storyGroups.js";
 import { parseJson } from "../core/utils.js";
 import { applyEffectiveMediaPolicy, projectMedia } from "./media.js";
-import { bindReports, hasProgression, reportAliases, reportSet, taipeiDay } from "./readerStories.js";
+import { bindReports, hasProgression, reportRelation, reportAliases, reportSet, taipeiDay } from "./readerStories.js";
 import { readerHighlights } from "../atlasNewsroom.js";
 import { recommendedPage } from "./readerRanking.js";
 import { readerFilterCodes as categoryCodes } from "./readerCategories.js";
 import { readerGeo, regionCodes, titleRegions } from "./readerGeo.js";
-import { readerEvidence, readerEventGate, readerReportSchema, unpack } from "./readerIndex.js";
+import { followSchema, officialReaderSource, readerOrigin, semanticSchema, readerEvidence, readerEventGate, readerReportSchema, unpack } from "./readerIndex.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CapabilityError } from "../contracts/consumer.js";
 import { topicCatalog, TOPIC_VERSION } from "../atlasClassification.js";
@@ -127,6 +127,33 @@ export function timelineCapabilities(context,now) {
         warnings:result.index.ready ? ["QUERY_COVERAGE_UNKNOWN"] : ["INDEX_NOT_READY","QUERY_COVERAGE_UNKNOWN"]
       }};
     },
+    // Keep canonical membership unchanged. Both Story profiles and the raw
+    // Story resource follow these reversible edges through the same gate.
+    storyWithRelations(storyId) {
+      const story=context.store.getStory(storyId);
+      if (!story || !readerReportSchema(db)) return story;
+      const version=projectionStatus(db).activeVersion,at=now();
+      const candidates=db.prepare(`SELECT p.document_id,p.event_id FROM story_documents sd
+        JOIN reader_reports k ON k.document_id=sd.document_id AND k.version=?
+        JOIN reader_rows p USING(version,document_id) WHERE sd.story_id=? AND
+          ((k.paired=1${semanticSchema(db)?" OR k.cross_key IS NOT NULL":""}) AND k.origin IS NULL
+          ${followSchema(db)?`OR k.follow_id IS NOT NULL OR EXISTS(SELECT 1 FROM reader_reports f
+            WHERE f.version=k.version AND f.follow_id=k.document_id)`:""})`).all(version,storyId);
+      const links=new Map();
+      for (const {document_id:documentId,event_id:eventId} of candidates) {
+        const id=eventId && db.prepare(`SELECT 1 FROM reader_reports WHERE version=? AND document_id=? AND origin IS NOT NULL`)
+          .get(version,documentId) ? documentId : eventId??documentId;
+        for (const step of storyTimeline(db,version,usage,at,{documentId,eventId,id})) {
+          if (!step.storyId || step.storyId===storyId) continue;
+          const key=JSON.stringify([documentId,step.documentId]);
+          if (!links.has(key)) links.set(key,{document_id:documentId,related_story_id:step.storyId,
+            related_document_id:step.documentId,source_id:step.sourceId,url:step.url,raw_fetch_id:step.rawFetchId,
+            relation:step.relation,rule_version:step.ruleVersion,revision:step.revision});
+        }
+      }
+      if (links.size) story.related_stories=[...links.values()];
+      return story;
+    },
     timelineDetail:({documentId})=>{
       const index = projectionStatus(db);
       if (db.prepare("SELECT 1 FROM topic_changes WHERE version=? AND document_id=? AND prior IS NULL").get(index.activeVersion,documentId))
@@ -134,11 +161,7 @@ export function timelineCapabilities(context,now) {
       const item = entry(db,index.activeVersion,usage,documentId,now());
       attachMedia(db, [item]);
       const revisions = [];
-      const eventChanges = item.eventId && item.id===item.eventId ? db.prepare(`SELECT sequence,story_version AS version,
-        change_type AS changeType, verification_status AS verification, created_at AS recordedAt,
-        json_extract(current_state_json,'$.lifecycle') lifecycle, evidence_ids_json
-        FROM story_updates WHERE event_id=? ORDER BY sequence`).all(item.eventId)
-        .map(({evidence_ids_json,...row})=>({...row,evidenceIds:JSON.parse(evidence_ids_json)})) : [];
+      const eventChanges = item.eventId && item.id===item.eventId ? readerJournal(db,item.eventId) : [];
       const ids = new Set([...item.evidence.map(e=>e.documentId),...eventChanges.flatMap(c=>c.evidenceIds)]);
       for (const id of ids) {
         for (const table of ["topic_history","topic_projection"]) {
@@ -163,7 +186,7 @@ export function timelineCapabilities(context,now) {
           observations.set(row.revision,row);
         }
       }
-      return {item,eventChanges,revisions:[...observations.values()].sort((a,b)=>a.observedAt.localeCompare(b.observedAt)||a.revision-b.revision)};
+      return {item,eventChanges,storyTimeline:storyTimeline(db,index.activeVersion,usage,now(),item,eventChanges),revisions:[...observations.values()].sort((a,b)=>a.observedAt.localeCompare(b.observedAt)||a.revision-b.revision)};
     }
   };
 }
@@ -189,8 +212,8 @@ function entry(db,version,usage,id,at,eventId,split) {
   if (!p) missing();
   if (eventId===undefined) eventId = db.prepare(`SELECT ee.event_id FROM event_evidence ee JOIN events ev ON ev.id=ee.event_id
     WHERE ee.document_id=? AND ee.supports=1 AND ev.publication_status='published' ORDER BY ee.event_id LIMIT 1`).get(id)?.event_id??null;
-  const origin=storyIdentity({source_id:p.source_id,event_key:p.event_key,id});
-  if (split===undefined && eventId && requiresEventKey(p.source_id)) {
+  const origin=readerOrigin({source_id:p.source_id,event_key:p.event_key,id});
+  if (split===undefined && eventId && officialReaderSource(p.source_id)) {
     split=!!db.prepare(`SELECT 1 FROM event_evidence ee JOIN documents d ON d.id=ee.document_id
       WHERE ee.event_id=? AND ee.supports=1 AND coalesce(nullif(trim(d.event_key),''),d.id)<>? LIMIT 1`).get(eventId,origin);
   }
@@ -449,7 +472,7 @@ function searchPage(db,cte,args,last,size,recheck) {
 // A published Event is still the gate for every row. Only its reader
 // identity changes when the archive combined incompatible official keys.
 function officialGroups(db,version,indexed,where,args) {
-  const sources=db.prepare("SELECT id FROM sources").all().map(r=>r.id).filter(id=>requiresEventKey(id));
+  const sources=db.prepare("SELECT id FROM sources").all().map(r=>r.id).filter(id=>officialReaderSource(id));
   const split=new Set(), aliases=new Map();
   if (!sources.length) return {split,aliases};
   const origin=indexed?"k.origin":"coalesce(nullif(trim(k.event_key),''),p.document_id)";
@@ -495,13 +518,15 @@ function readerAliases(db,where,args,indexed,f,scope) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_reports'").get()) return new Map();
   const range=[], times=[];
   if (scope) {
-    if (!scope.signatures.size) return new Map();
+    if (!scope.signatures.size && !scope.cross?.size) return new Map();
     range.push("k.signature IN (SELECT value FROM json_each(?))");
     times.push(JSON.stringify([...scope.signatures]));
   }
-  if (f.from) {range.push("p.sort_at>=?");times.push(new Date(taipeiDay(f.from)+"T00:00:00+08:00").toISOString());}
-  if (f.to) {range.push("p.sort_at<?");times.push(new Date(Date.parse(taipeiDay(f.to)+"T00:00:00+08:00")+86400000).toISOString());}
-  const pairs=db.prepare(`SELECT k.signature,p.document_id,p.event_id,p.sort_at,${indexed?"k.hint":"NULL"} hint
+  if (f.from) {range.push("p.sort_at>=?");times.push(new Date(Date.parse(taipeiDay(f.from)+"T00:00:00+08:00")-2*86400000).toISOString());}
+  if (f.to) {range.push("p.sort_at<?");times.push(new Date(Date.parse(taipeiDay(f.to)+"T00:00:00+08:00")+3*86400000).toISOString());}
+  const pairs=db.prepare(`SELECT k.signature,p.document_id,p.event_id,p.sort_at,
+    CASE WHEN p.event_id IS NOT NULL THEN NOT EXISTS(SELECT 1 FROM reader_rows peer INDEXED BY reader_event
+      WHERE peer.event_id=p.event_id AND peer.version=p.version AND peer.document_id<>p.document_id) END event_single,${indexed?"k.hint":"NULL"} hint
     FROM reader_reports k INDEXED BY ${indexed?"reader_hint":"reader_pairs"}
     CROSS JOIN reader_rows p INDEXED BY ${indexed?"reader_link_check":"reader_document"} ON p.document_id=k.document_id AND p.version=k.version
     WHERE k.version=? AND k.paired=1 AND ${[...where,...range].join(" AND ")}
@@ -531,6 +556,24 @@ function readerAliases(db,where,args,indexed,f,scope) {
     }
   }
   for (const [id,anchor] of reportAliases(pending)) aliases.set(id,anchor);
+  if (indexed && (!scope || scope.cross?.size) && semanticSchema(db)) {
+    const extra=range.map(clause=>clause.replace("k.signature","k.cross_key"));
+    const params=scope?[JSON.stringify([...scope.cross]),...times.slice(1)]:times;
+    const edges=db.prepare(`SELECT k.cross_key,p.document_id,p.event_id,p.sort_at,
+      CASE WHEN p.event_id IS NOT NULL THEN NOT EXISTS(SELECT 1 FROM reader_rows peer INDEXED BY reader_event
+        WHERE peer.event_id=p.event_id AND peer.version=p.version AND peer.document_id<>p.document_id) END event_single
+      FROM reader_reports k INDEXED BY reader_cross CROSS JOIN reader_rows p INDEXED BY reader_link_check
+        ON p.document_id=k.document_id AND p.version=k.version
+      WHERE k.version=? AND k.cross_key IS NOT NULL AND k.paired=0 AND ${[...where,...extra].join(" AND ")}
+      ORDER BY k.cross_key,p.sort_at DESC,p.document_id DESC`);
+    let previous;
+    for (const row of edges.iterate(args[0],...args,...params)) {
+      if (previous?.cross_key===row.cross_key && [row,previous].every(r=>!r.event_id || r.event_single)) {
+        bindReports([previous,row],aliases);
+      }
+      previous=row;
+    }
+  }
   return aliases;
 }
 
@@ -556,25 +599,167 @@ function subjectScope(db,version,f,watches) {
   const subscriptions=watches.filter(w=>!w.muted).map(w=>subscriptionTopics(filters(w.filters)));
   const topics=f.topics??(subscriptions.length && subscriptions.every(Boolean)?subscriptions.flat():null);
   if (!topics) return null;
-  const signatures=new Set();
+  const signatures=new Set(),cross=new Set(), upgraded=semanticSchema(db);
   let official=false;
-  const matches=db.prepare(`SELECT k.signature,k.origin FROM json_each(?) t
+  const matches=db.prepare(`SELECT k.signature,k.origin${upgraded?",k.cross_key":""} FROM json_each(?) t
     CROSS JOIN topic_links l ON l.version=? AND l.topic_id=t.value
     CROSS JOIN reader_reports k ON k.version=l.version AND k.document_id=l.document_id
-    WHERE k.paired=1 OR k.origin IS NOT NULL`);
+    WHERE k.paired=1 OR k.origin IS NOT NULL${upgraded?" OR k.cross_key IS NOT NULL":""}`);
   for (const row of matches.iterate(JSON.stringify([...new Set(topics)]),version)) {
     if (row.signature) signatures.add(row.signature);
+    if (row.cross_key) cross.add(row.cross_key);
     if (row.origin) official=true;
   }
-  return {signatures,official};
+  return {signatures,official,cross};
+}
+
+// Reuse the Reader's authorized relationship set. Never persist a cross-story
+// alias as evidence, or attribute a shared event update to a split alert.
+// A legacy NWS evidence id can refer to successive unrelated alerts.
+// Never attach today's headline to old observations contradicted by both
+// the alert clock and the warning area. The durable feed stays lossless.
+export function readerJournal(db,eventId) {
+  const anchor=db.prepare(`SELECT story_id,evidence_ids_json,current_state_json
+    FROM story_updates WHERE event_id=? ORDER BY sequence DESC LIMIT 1`).get(eventId);
+  if (!anchor) return [];
+  const ids=JSON.parse(anchor.evidence_ids_json);
+  const latest=ids.some(id=>id.startsWith("doc:nws-alerts:")) && JSON.parse(anchor.current_state_json);
+  const rows=db.prepare(`SELECT sequence,story_version version,change_type changeType,
+    verification_status verification,created_at recordedAt,evidence_ids_json,story_id,
+    event_severity severity,reason_codes_json,
+    json_extract(current_state_json,'$.lifecycle') lifecycle,
+    CASE WHEN ? THEN current_state_json END state
+    FROM story_updates WHERE event_id=? ORDER BY sequence`);
+  const result=[];
+  let block;
+  for (const {state,story_id,severity,reason_codes_json,evidence_ids_json,...row} of rows.iterate(latest?1:0,eventId)) {
+    const evidenceIds=JSON.parse(evidence_ids_json);
+    const old=state && JSON.parse(state);
+    const displaced=old && story_id===anchor.story_id && evidenceIds.length===1 &&
+      evidenceIds[0].startsWith("doc:nws-alerts:") && ids.includes(evidenceIds[0]) &&
+      row.verification==="official_confirmed" &&
+      ["story_updated","event_escalated","severity_changed"].includes(row.changeType) &&
+      old.location?.id && latest.location?.id && old.location.id!==latest.location.id &&
+      old.occurred_at && latest.occurred_at && old.occurred_at!==latest.occurred_at &&
+      old.title && latest.title && old.title!==latest.title &&
+      !/correct|retract|withdraw|evidence|verification|publication/i.test(reason_codes_json) &&
+      !/\b(correct(ed|ion)?|retracted|withdrawn)\b/i.test(old.title);
+    if (!displaced) {
+      block=null;
+      result.push({...row,evidenceIds});
+      continue;
+    }
+    if (!block || block.evidenceIds[0]!==evidenceIds[0]) {
+      block={...row,evidenceIds,historySummary:{storyId:story_id,count:0,
+        firstSequence:row.sequence,firstVersion:row.version,firstRecordedAt:row.recordedAt,
+        changes:{},severities:{},lifecycles:{}}};
+      result.push(block);
+    }
+    const h=block.historySummary;
+    h.count++;
+    h.lastSequence=row.sequence;
+    h.lastVersion=row.version;
+    h.lastRecordedAt=row.recordedAt;
+    for (const [counts,key] of [[h.changes,row.changeType],[h.severities,severity],[h.lifecycles,row.lifecycle]])
+      counts[key]=(counts[key]??0)+1;
+  }
+  return result;
+}
+
+function storyTimeline(db,version,usage,at,item,journal) {
+  if (version!==TOPIC_VERSION || !readerReportSchema(db)) return [];
+  const gate=readerEventGate(at);
+  const where=["p.version=?",visible,"p.eligible=1","p.sort_at<=?",gate.sql,
+    "p.source_id IN (SELECT id FROM sources WHERE enabled=1)",
+    "NOT EXISTS (SELECT 1 FROM topic_changes WHERE version=p.version AND document_id=p.document_id AND prior IS NULL)"];
+  const args=[version,usage,at,...gate.values];
+  const split=item.eventId && item.id!==item.eventId;
+  const meta=db.prepare("SELECT * FROM reader_reports WHERE version=? AND document_id=?").get(version,item.documentId);
+  if (!meta) return [];
+  const aliases=(meta.paired || meta.cross_key) && !split ? readerAliases(db,where,args,true,{},{
+    signatures:new Set(meta.paired?[meta.signature]:[]),cross:new Set(meta.cross_key?[meta.cross_key]:[])
+  }) : new Map();
+  const identity=split?item.eventId:item.id, anchor=aliases.get(identity)??identity;
+  const ids=new Set([anchor]);
+  for (const [id,key] of aliases) if (key===anchor) ids.add(id);
+  const article=db.prepare(`SELECT a.title,a.url,s.name sourceName,s.authority_class,d.publisher_key,
+    d.summary,a.published_at,k.origin,a.url representative_url,a.raw_fetch_id,a.revision,
+    (SELECT story_id FROM story_documents WHERE document_id=a.document_id) story_id FROM topic_projection a
+    JOIN documents d ON d.id=a.document_id JOIN sources s ON s.id=a.source_id
+    JOIN reader_reports k USING(version,document_id) WHERE a.version=? AND a.document_id=?`);
+  const members=matchingReports(db,where,args,ids).map(r=>({...r,...article.get(version,r.document_id)}))
+    .filter(r=>!split || r.origin===meta.origin);
+  if (!members.some(r=>r.document_id===item.documentId)) return [];
+  const steps=[], seen=new Set(), events=new Map();
+  const ordered=[...members].sort((a,b)=>b.sort_at.localeCompare(a.sort_at)||b.document_id.localeCompare(a.document_id));
+  const semantic=meta.cross_key && aliases.size && members.length===2;
+  const relation=semantic ? meta.cross_kind : reportRelation(ordered)??(aliases.size?"event":"canonical");
+  // One-hop evidence only. These reports never participate in card counts,
+  // evidence aggregation or canonical event ownership. Apply both gates.
+  const adjacent=new Map();
+  if (followSchema(db)) {
+    const neighbors=db.prepare(`WITH neighbors(id,kind) AS (
+        SELECT follow_id,follow_kind FROM reader_reports WHERE version=? AND document_id=? AND follow_id IS NOT NULL
+        UNION ALL SELECT document_id,follow_kind FROM reader_reports INDEXED BY reader_follow
+          WHERE version=? AND follow_id=?)
+      SELECT p.document_id,p.event_id,p.source_id,p.sort_at,n.kind
+        FROM neighbors n CROSS JOIN reader_rows p INDEXED BY reader_document ON p.document_id=n.id
+        WHERE ${where.join(" AND ")}`);
+    for (const r of neighbors.iterate(version,item.documentId,version,item.documentId,...args)) {
+      if (members.some(m=>m.document_id===r.document_id)) continue;
+      adjacent.set(r.document_id,r.kind);
+      members.push({...r,...article.get(version,r.document_id)});
+    }
+  }
+  const roles=new Map();
+  function roleOf(r) {
+    if (roles.has(r)) return roles.get(r);
+    const publisher=reportPublisher(r);
+    const role=["official","primary_statement"].includes(r.authority_class) ? "official"
+      : ordered.some(other=>other!==r && other.sort_at<=r.sort_at && reportPublisher(other)!==publisher &&
+        reportRelation([r,other])==="dispatch") ? "reprint"
+      : r.authority_class==="professional_media" && publisher && r.summary &&
+        ordered.some(other=>reportPublisher(other) && reportPublisher(other)!==publisher && other.summary &&
+          other.summary!==r.summary && ["event","progression"].includes(reportRelation([r,other]))) ? "independent"
+      : "unconfirmed";
+    roles.set(r,role);
+    return role;
+  }
+  function emit(r,c) {
+    const role=c?.verification==="corrected" || /correct|retract/i.test(c?.changeType??"") ||
+      /^(?:\[(?:정정|更正|修正)\]|(?:CORRECTED|CORRECTION)\s*[-:])|\((?:정정|更正|修正)\)$/i.test(r.title.normalize("NFKC")) ? "correction"
+      : ["unverified","disputed"].includes(c?.verification) ? "unconfirmed" : roleOf(r);
+    steps.push({storyId:r.story_id,rawFetchId:r.raw_fetch_id,revision:r.revision,ruleVersion:adjacent.has(r.document_id) || relation==="dispatch" && ordered.some(o=>o.source_id.startsWith("yahoo-tw-")) ?
+        122906:semantic?122905:122904,
+      relation:adjacent.get(r.document_id)??relation,
+      documentId:r.document_id,sourceId:r.source_id,sourceName:r.sourceName,url:r.url,title:r.title,
+      sortAt:r.sort_at,eventId:split && !adjacent.has(r.document_id)?null:r.event_id,role,sequence:c?.sequence??null,version:c?.version??null,
+      changeType:c?.changeType??null,recordedAt:c?.recordedAt??null});
+    seen.add(r.document_id);
+  }
+  for (const r of members) if (r.event_id && (!split || adjacent.has(r.document_id))) {
+    if (!events.has(r.event_id)) events.set(r.event_id,new Map());
+    events.get(r.event_id).set(r.document_id,r);
+  }
+  for (const [event,byId] of events) for (const c of (journal && event===item.id ? journal : readerJournal(db,event))) {
+    if (c.historySummary) continue;
+    const evidence=c.evidenceIds.map(id=>byId.get(id)).filter(Boolean);
+    const added=evidence.filter(r=>!seen.has(r.document_id));
+    for (const r of added.length?added:evidence.slice(0,1)) emit(r,c);
+  }
+  for (const r of members) if (!seen.has(r.document_id)) emit(r,null);
+  return steps.sort((a,b)=>(a.recordedAt??a.sortAt).localeCompare(b.recordedAt??b.sortAt) ||
+    (a.sequence??0)-(b.sequence??0) || a.documentId.localeCompare(b.documentId));
 }
 
 function readerPage(db,usage,now,input) {
-  const {reader=true,countsOnly=false,sort,limit=30,cursor,watchId,savedIds,excludeIds,...requested}=input;
+  const {reader=true,countsOnly=false,grouping,sort,limit=30,cursor,watchId,savedIds,excludeIds,...requested}=input;
   const size=Number(limit);
   if (![true,"true"].includes(reader)||!Number.isInteger(size)||size<1||size>100 ||
       (watchId!==undefined && (typeof watchId!=="string" || !watchId))) fail();
   if (typeof countsOnly!=="boolean" || (countsOnly && (watchId!=="all" || cursor!==undefined || savedIds!==undefined))) fail();
+  const individual=grouping==="reports";
+  if (grouping!==undefined && (!individual || countsOnly)) fail();
   const f=filters(requested), saved=selection(savedIds), excluded=selection(excludeIds);
   const watches=watchId==="all" ? db.prepare("SELECT * FROM personal_watches ORDER BY id").all().map(watch)
     : watchId ? [findWatch(db,watchId)] : [];
@@ -586,7 +771,7 @@ function readerPage(db,usage,now,input) {
   const ai=f.category==="ai" || f.category?.startsWith("ai_");
   if (sort!==undefined && sort!=="latest" && !(ai && sort==="recommended")) fail();
   const recommended=ai && sort!=="latest";
-  const scope=digest([usage,watchId,f,saved,excluded,...(recommended?["ai-v1"]:[])]);
+  const scope=digest([usage,watchId,f,saved,excluded,...(individual?[grouping]:[]),...(recommended?["ai-v1"]:[])]);
   // Appends cannot enter this sequence. Only non-append mutations invalidate a
   // continuation. A pending edit must not leak through live document fields.
   const dirty=db.prepare(`SELECT DISTINCT c.document_id FROM topic_changes c JOIN reader_rows r
@@ -613,16 +798,30 @@ function readerPage(db,usage,now,input) {
   where.push(gate.sql); args.push(...gate.values);
   const indexed=readerReportSchema(db);
   const scopeHint=indexed && !excluded?.length ? subjectScope(db,version,f,watches) : null;
-  const {split,aliases}=scopeHint && !scopeHint.official ? {split:new Set(),aliases:new Map()}
+  const {split,aliases}=individual || scopeHint && !scopeHint.official ? {split:new Set(),aliases:new Map()}
     : officialGroups(db,version,indexed,where,args);
-  if (!f.sources?.every(requiresEventKey) || excluded?.length) {
+  if (!individual && (!f.sources?.every(officialReaderSource) || excluded?.length)) {
     for (const [id,anchor] of readerAliases(db,where,args,indexed,f,scopeHint)) aliases.set(id,anchor);
   }
+  // A bookmark created in individual mode stays addressable even if the
+  // original story has other members. Do not change its evidence gate.
+  const bookmarks=new Set();
+  if (saved?.length && !individual) {
+    const requestedIds=new Set(saved);
+    const matches=db.prepare(`SELECT DISTINCT p.event_id FROM json_each(?) i
+      CROSS JOIN reader_rows p INDEXED BY reader_document ON p.document_id=i.value
+      WHERE p.version=? AND p.event_id IS NOT NULL`);
+    for (const {event_id} of matches.iterate(JSON.stringify(saved),version)) {
+      if (!requestedIds.has(event_id) && !split.has(event_id)) bookmarks.add(event_id);
+    }
+  }
+  const separate=new Set([...split,...bookmarks]);
   // Only database IDs, quoted as one JSON literal. No user filter or
   // cursor data enters the expression, including its repeated uses.
   const mixed=split.size?`p.event_id IN (SELECT value FROM json_each('${JSON.stringify([...split]).replaceAll("'","''")}'))`:"0";
-  const event=split.size?`CASE WHEN p.event_id IS NOT NULL AND ${mixed} THEN NULL ELSE p.event_id END`:"p.event_id";
-  const identityOf=row=>split.has(row.event_id)?row.document_id:row.event_id??row.document_id;
+  const ungroup=bookmarks.size?`p.event_id IN (SELECT value FROM json_each('${JSON.stringify([...separate]).replaceAll("'","''")}'))`:mixed;
+  const event=individual?"NULL":separate.size?`CASE WHEN p.event_id IS NOT NULL AND ${ungroup} THEN NULL ELSE p.event_id END`:"p.event_id";
+  const identityOf=row=>individual || separate.has(row.event_id)?row.document_id:row.event_id??row.document_id;
   const key=id=>aliases.get(id)??id;
   const group=r=>key(identityOf(r));
   const recheck=!last || last.epoch!==epoch;
@@ -661,7 +860,8 @@ function readerPage(db,usage,now,input) {
   where.push(expression(f));
 
   for(const [ids,op] of [[saved,"IN"],[excluded,"NOT IN"]]) if(ids?.length) {
-    const clause=`(coalesce(p.event_id,p.document_id) ${op} (SELECT value FROM json_each(?))
+    const clause=`(p.document_id ${op} (SELECT value FROM json_each(?))
+      ${op==="IN"?"OR":"AND"} coalesce(p.event_id,p.document_id) ${op} (SELECT value FROM json_each(?))
       ${op==="IN"?"OR":"AND"} coalesce(${event},p.document_id) ${op} (SELECT value FROM json_each(?)))`;
     where.push(clause);
     siblingWhere.push(clause);
@@ -672,7 +872,8 @@ function readerPage(db,usage,now,input) {
     }
     args.push(JSON.stringify([...expanded]));
     args.push(args.at(-1));
-    relatedArgs.push(args.at(-1),args.at(-1));
+    args.push(args.at(-1));
+    relatedArgs.push(args.at(-1),args.at(-1),args.at(-1));
   }
   if(countsOnly) {
     // One aggregate scan per batch, independent of the paginated feed.
@@ -680,8 +881,9 @@ function readerPage(db,usage,now,input) {
     const common=args.length;
     const mapping=aliases.size?"WITH mapped AS MATERIALIZED (SELECT key id,value anchor FROM json_each(?)) ":"";
     const bindings=aliases.size?[JSON.stringify(Object.fromEntries(aliases))]:[];
-    const identity=aliases.size?`coalesce(${event},CASE WHEN p.document_id IN (SELECT id FROM mapped)
-      THEN (SELECT anchor FROM mapped WHERE id=p.document_id) END,p.document_id)`:`coalesce(${event},p.document_id)`;
+    const baseId=`coalesce(${event},p.document_id)`;
+    const identity=aliases.size?`CASE WHEN ${baseId} IN (SELECT id FROM mapped)
+      THEN (SELECT anchor FROM mapped WHERE id=${baseId}) ELSE ${baseId} END`:baseId;
     for(let i=0;i<watches.length;i+=64) {
       args.length=common;
       const batch=watches.slice(i,i+64);
@@ -768,7 +970,11 @@ function readerPage(db,usage,now,input) {
   rows??=db.prepare(`${cte} SELECT r.document_id,r.event_id,r.sort_at FROM eligible r
     WHERE ${last?"(r.sort_at,r.document_id)<(?,?) AND ":""}${winner} ORDER BY ${ordered} LIMIT ?`)
     .all(...args,...(last?[last.sort,last.id]:[]),...args,size);
-  const hydrate=r=>entry(db,version,usage,r.document_id,at,r.event_id,split.has(r.event_id));
+  const hydrate=r=>{
+    const result=entry(db,version,usage,r.document_id,at,r.event_id,individual?undefined:split.has(r.event_id));
+    if (individual || bookmarks.has(r.event_id)) result.id=result.documentId;
+    return result;
+  };
   const items=rows.map(row=>{
     const item=hydrate(row);
     if (row.reason) item.recommendationReason=row.reason;
@@ -807,7 +1013,7 @@ function readerPage(db,usage,now,input) {
     }
   }
   const selected=[...items,...highlights];
-  const events=new Set(selected.map(i=>i.eventId).filter(id=>id&&!split.has(id)&&!winners.has(id)));
+  const events=new Set(individual?[]:selected.map(i=>i.eventId).filter(id=>id&&!separate.has(id)&&!winners.has(key(id))));
   matchingReports(db,siblingWhere,relatedArgs,events).forEach(collect);
   for (const item of selected) {
     const others=reports.get(key(item.id))?.filter(r=>r.document_id!==item.documentId)

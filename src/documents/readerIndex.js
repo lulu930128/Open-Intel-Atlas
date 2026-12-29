@@ -1,5 +1,6 @@
 import { requiresEventKey, storyIdentity } from "../atlasStories.js";
-import { reportAliases, reportKey, reportSet } from "./readerStories.js";
+import { hazardTerms, hazardRelation } from "./readerHazard.js";
+import { conflictingActions, followTerms, relatedProgress, reportAliases, reportKey, reportRelation, reportSet, revisitReport, reportTerms, semanticRelation } from "./readerStories.js";
 import { readerFocusScore } from "../atlasNewsroom.js";
 import { readerGeo, readerPublisherCountry, companyEvidenceForTitle } from "./readerGeo.js";
 import { readerEligible, readerCategories, unmatchedCategories, readerAIFacets, readerGeneralFacets } from "./readerCategories.js";
@@ -63,6 +64,25 @@ export function installReaderIndex(db) {
   if (!db.prepare("PRAGMA table_info(reader_reports)").all().some(c=>c.name==="reader_evidence")) {
     db.exec("ALTER TABLE reader_reports ADD COLUMN reader_evidence TEXT");
   }
+  if (!semanticSchema(db)) {
+    const columns=new Set(db.prepare("PRAGMA table_info(reader_reports)").all().map(c=>c.name));
+    for (const key of ["cross_key","cross_kind"]) {
+      if (!columns.has(key)) db.exec(`ALTER TABLE reader_reports ADD COLUMN ${key} TEXT`);
+    }
+    db.exec(`CREATE INDEX reader_cross ON reader_reports(version,cross_key,document_id,cross_kind)
+      WHERE cross_key IS NOT NULL`);
+  }
+  if (!followSchema(db)) {
+    const columns=new Set(db.prepare("PRAGMA table_info(reader_reports)").all().map(c=>c.name));
+    for (const key of ["follow_id","follow_kind"]) {
+      if (!columns.has(key)) db.exec(`ALTER TABLE reader_reports ADD COLUMN ${key} TEXT`);
+    }
+    db.exec(`CREATE INDEX reader_follow ON reader_reports(version,follow_id,document_id)
+      WHERE follow_id IS NOT NULL;
+      CREATE TRIGGER IF NOT EXISTS reader_follow_detach AFTER DELETE ON reader_reports BEGIN
+        UPDATE reader_reports SET follow_id=NULL,follow_kind=NULL WHERE version=OLD.version AND follow_id=OLD.document_id;
+      END;`);
+  }
   const upgraded=readerReportSchema(db);
   if (!upgraded) {
     const columns=new Set(db.prepare("PRAGMA table_info(reader_reports)").all().map(c=>c.name));
@@ -95,6 +115,19 @@ export function installReaderIndex(db) {
           AND NOT EXISTS(SELECT 1 FROM topic_changes WHERE document_id=NEW.id AND prior IS NULL);
     END;
   `);
+  // Rebuilding event_evidence can briefly remove and reattach the same
+  // Event. Its ID is not part of a semantic pair. Visibility and singleton
+  // membership are checked against the current Event at every read.
+  const reattach=!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_repair'").get() ||
+    !db.prepare("SELECT 1 FROM reader_rules WHERE revision=122907").get();
+  if (reattach) db.exec("DROP TRIGGER IF EXISTS reader_detach_UPDATE");
+  for (const op of ["DELETE","UPDATE OF signature,paired,origin"]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS reader_detach_${op.split(" ")[0]} AFTER ${op} ON reader_reports
+      WHEN OLD.cross_key IS NOT NULL BEGIN
+        UPDATE reader_reports SET cross_key=NULL,cross_kind=NULL WHERE version=OLD.version AND cross_key=OLD.cross_key;
+        UPDATE reader_state SET epoch=epoch+1;
+      END`);
+  }
   for (const op of ["DELETE","UPDATE OF signature"]) {
     db.exec(`CREATE TRIGGER IF NOT EXISTS reader_unpair_${op.split(" ")[0]} AFTER ${op} ON reader_reports
       WHEN OLD.paired=1 BEGIN
@@ -133,6 +166,18 @@ export function installReaderIndex(db) {
     // installation compare stored evidence and refresh only affected rows.
     db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122903,'upgrade',?)").run(+!!full);
   }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122904)").run().changes) {
+    db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122904,'upgrade',?)").run(+!!full);
+  }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122905)").run().changes) {
+    db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122905,'upgrade',?)").run(+!!full);
+  }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122906)").run().changes) {
+    db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122906,'upgrade',?)").run(+!!full);
+  }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122907)").run().changes) {
+    db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122907,'upgrade',?)").run(+!!full);
+  }
   for (const op of ["INSERT","DELETE","UPDATE"]) {
     const event=op==="DELETE"?"OLD":"NEW";
     db.exec(`CREATE TRIGGER IF NOT EXISTS reader_place_${op} AFTER ${op} ON event_locations
@@ -150,29 +195,50 @@ export function installReaderIndex(db) {
 // remain readable throughout and inserts are already written by current rules.
 export function readerRepairPending(db) {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_repair'").get() &&
-    !!db.prepare("SELECT 1 FROM reader_repair WHERE revision IN (122902,122903) AND direction='upgrade' AND done=0").get();
+    !!db.prepare("SELECT 1 FROM reader_repair WHERE revision IN (122902,122903,122904,122905,122906,122907) AND direction='upgrade' AND done=0").get();
 }
 
-export function repairReaderRange(db,limit,refresh,{rollback=false}={}) {
+export function repairReaderRange(db,limit,refresh,{rollback=false,revision=122902}={}) {
   if (!db.isTransaction) throw new Error("Reader repair needs a transaction");
   if (rollback) {
-    db.exec(`UPDATE reader_repair SET direction='rollback',sort_at=NULL,document_id=NULL,scanned=0,revisited=0,done=0
-      WHERE revision=122902 AND direction='upgrade'`);
+    if (![122902,122904,122905,122906].includes(revision)) throw new Error("Unknown rollback revision");
+    db.prepare(`UPDATE reader_repair SET direction='rollback',sort_at=NULL,document_id=NULL,scanned=0,revisited=0,done=0
+      WHERE revision=? AND direction='upgrade'`).run(revision);
   }
-  const state=rollback ? db.prepare("SELECT * FROM reader_repair WHERE revision=122902").get()
-    : db.prepare("SELECT * FROM reader_repair WHERE revision IN (122902,122903) ORDER BY done,revision LIMIT 1").get();
+  const state=rollback ? db.prepare("SELECT * FROM reader_repair WHERE revision=?").get(revision)
+    : db.prepare("SELECT * FROM reader_repair WHERE revision IN (122902,122903,122904,122905,122906,122907) ORDER BY done,revision LIMIT 1").get();
   if (state?.direction!==(rollback?"rollback":"upgrade")) throw new Error("Unexpected reader repair state");
   if (state.done) return state;
-  const rows=db.prepare(`SELECT sort_at,document_id,eligible FROM reader_rows
+  const rows=db.prepare(`SELECT sort_at,document_id,eligible,event_id FROM reader_rows
     WHERE version=? ${state.sort_at?"AND (sort_at,document_id)<(?,?)":""}
     ORDER BY sort_at DESC,document_id DESC LIMIT ?`)
     .all(TOPIC_VERSION,...(state.sort_at?[state.sort_at,state.document_id]:[]),limit);
   const compare=state.revision===122903 && db.prepare(`SELECT p.source_id,p.title,k.reader_evidence
     FROM topic_projection p LEFT JOIN reader_reports k USING(version,document_id)
     WHERE p.version=? AND p.document_id=?`);
+  const report=state.revision===122904 && db.prepare(`SELECT p.title,p.published_at,k.origin,k.signature
+    FROM topic_projection p LEFT JOIN reader_reports k USING(version,document_id)
+    WHERE p.version=? AND p.document_id=?`);
+  const match=state.revision>=122905 && !rollback && reportMatcher(db);
+  const undoFollow=state.revision===122906 && rollback && db.prepare(
+    "UPDATE reader_reports SET follow_id=NULL,follow_kind=NULL WHERE version=? AND document_id=? AND follow_id IS NOT NULL");
+  const unlink=state.revision===122905 && rollback && db.prepare(
+    "UPDATE reader_reports SET cross_key=NULL,cross_kind=NULL WHERE version=? AND document_id=? AND cross_key IS NOT NULL");
   let count=0;
   for (const row of rows) {
+    if (undoFollow) {
+      count+=undoFollow.run(TOPIC_VERSION,row.document_id).changes;
+      if (row.document_id.startsWith("doc:federal-register:") || row.document_id.startsWith("doc:yahoo-tw-")) refresh(row.document_id);
+      continue;
+    }
+    if (unlink) {count+=unlink.run(TOPIC_VERSION,row.document_id).changes;continue;}
     if (!row.eligible) continue;
+    if (match) {
+      if (state.revision===122907 && !row.event_id) continue;
+      if (match(row.document_id,state.revision===122906,state.revision===122907)) count++;
+      continue;
+    }
+    if (report && !revisitReport(report.get(TOPIC_VERSION,row.document_id),rollback)) continue;
     if (compare) {
       const p=compare.get(TOPIC_VERSION,row.document_id);
       const old=JSON.parse(p.reader_evidence||"{}").companyEvidence||[];
@@ -186,7 +252,10 @@ export function repairReaderRange(db,limit,refresh,{rollback=false}={}) {
   const result=db.prepare(`UPDATE reader_repair SET sort_at=?,document_id=?,scanned=scanned+?,
     revisited=revisited+?,done=? WHERE revision=? RETURNING *`)
     .get(last.sort_at,last.document_id,rows.length,count,+(rows.length<limit),state.revision);
-  if (rollback && result.done) db.exec("DELETE FROM reader_rules WHERE revision IN (122902,122903)");
+  if (unlink && count) db.exec("UPDATE reader_state SET epoch=epoch+1");
+  if (rollback && result.done) db.exec(revision===122906 ? "DELETE FROM reader_rules WHERE revision=122906" : revision===122905 ? "DELETE FROM reader_rules WHERE revision=122905" : revision===122904 ?
+    "DELETE FROM reader_rules WHERE revision=122904" :
+    "DELETE FROM reader_rules WHERE revision IN (122902,122903,122904,122905,122906,122907)");
   return result;
 }
 
@@ -237,6 +306,13 @@ export function readerReportSchema(db) {
   return db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('reader_link_check','reader_origin_event','reader_hint')").get().n===3;
 }
 
+export const officialReaderSource=id=>id==="federal-register" || requiresEventKey(id);
+export const readerOrigin=row=>row.source_id==="federal-register" ?
+  row.event_key?.trim() || row.id : storyIdentity(row);
+export function followSchema(db) {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_follow'").get();
+}
+
 export function readerWriter(db) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_rows'").get()) return null;
   const meta=db.prepare(`SELECT d.event_key eventKey, location_json locationJson, s.name sourceName,s.attribution sourceAttribution
@@ -259,8 +335,13 @@ export function readerWriter(db) {
     d.canonical_url representative_url,d.published_at,d.summary
     FROM reader_reports k INDEXED BY reader_signature CROSS JOIN documents d ON d.id=k.document_id
     WHERE k.version=? AND k.signature=? ORDER BY d.published_at DESC,k.document_id DESC`);
+  // A recurrent incident key may span years. Avoid rewriting its entire
+  // history for each arrival. The exact-set check falls back to visible rows.
+  const large=db.prepare(`SELECT 1 FROM reader_reports INDEXED BY reader_signature
+    WHERE version=? AND signature=? LIMIT 1 OFFSET 128`);
   const mark=db.prepare("UPDATE reader_reports SET hint=? WHERE version=? AND document_id=?");
   const advance=db.prepare("UPDATE reader_state SET epoch=epoch+1");
+  const match=followSchema(db) && reportMatcher(db);
   return (version,id,revision,sort,doc,topics,day,existing,claims)=>{
     const input={...doc,...meta.get(id),day,claims};
     const ai=readerAIFacets(input,topics);
@@ -273,19 +354,23 @@ export function readerWriter(db) {
     const {directRegions,relatedRegions}=readerGeo({...input,companyEvidence});
     const result=insert.run(version,sort,id,revision,doc.sourceId,doc.usageContext,packed(categories),
       packed(directRegions),packed(relatedRegions),id,readerFocusScore(input,categories),+readerEligible(input));
-    const origin=requiresEventKey(doc.sourceId) ? storyIdentity({id,source_id:doc.sourceId,event_key:input.eventKey}) : null;
+    const origin=officialReaderSource(doc.sourceId) ? readerOrigin({id,source_id:doc.sourceId,event_key:input.eventKey}) : null;
     const signature=origin?null:reportKey(input);
     const linked=link.run(version,id,signature,origin,version,id);
     const detail=ai.aiLevel || companyEvidence.length || categoryEvidence.length ? JSON.stringify({...ai,companyEvidence,categoryEvidence}) : null;
     const changed=evidence.run(detail,version,id,detail);
-    if (signature && linked.changes && pair.run(version,signature,version,signature,id).changes) {
+    if (signature && linked.changes && pair.run(version,signature,version,signature,id).changes &&
+        !large.get(version,signature)) {
       const rows=members.all(version,signature);
       const aliases=reportAliases(rows), set=reportSet(rows);
-      for (const row of rows) {
-        const anchor=aliases.get(row.document_id)??row.document_id;
-        mark.run(JSON.stringify([set,anchor]),version,row.document_id);
+      const groups=Map.groupBy(rows,row=>aliases.get(row.document_id)??row.document_id);
+      for (const [anchor,group] of groups) {
+        const hint=JSON.stringify(signature.startsWith("11:") ?
+          [set,anchor,122904,reportRelation(group)] : [set,anchor]);
+        for (const row of group) mark.run(hint,version,row.document_id);
       }
     }
+    if (match && version===TOPIC_VERSION && linked.changes && (articleTypes.has(doc.documentType) || doc.sourceId==="tw-ncdr-active-cap-alerts")) match(id);
     if(existing && (result.changes || linked.changes || changed.changes)) advance.run();
   };
 }
@@ -297,4 +382,142 @@ export function readerEventGate(at,covering=false) {
     AND ev.verification_status NOT IN (SELECT value FROM json_each(?))
     AND (ev.occurred_at IS NULL OR ev.occurred_at<=?)))`,
     values:[JSON.stringify(policy.exclude_lifecycles),JSON.stringify(policy.exclude_verifications),at]};
+}
+
+// The inverted index is a bounded writer scratch structure. Only verified
+// edges persist, on the original report projection. Reopening a day reads
+// that day via the Reader time key. No Reader request builds postings.
+const windows=new WeakMap();
+const dayMs=86400000;
+export function semanticSchema(db) {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_cross'").get();
+}
+const articleTypes=new Set(["news","government_notice","official_statement"]);
+function eligibleReport(row) {
+  return row && row.eligible && !row.origin && !row.paired && row.published_at &&
+    articleTypes.has(row.document_type) && !/^(?:twse-material-info|tpex-material-info|sec-|nws-|tw-ncdr-|yahoo-..-stock-news)/.test(row.source_id);
+}
+
+function reportMatcher(db) {
+  if (windows.has(db)) return windows.get(db);
+  const days=new Map();
+  const read=db.prepare(`SELECT d.id document_id,d.source_id,d.publisher_key,d.document_type,d.title,d.summary,
+    d.published_at,d.observed_at,d.event_key,d.external_id,d.raw_metadata_json,
+    d.canonical_url representative_url,p.eligible,k.paired,k.origin,k.cross_key,k.follow_id,k.signature,k.hint
+    FROM reader_rows p INDEXED BY reader_document CROSS JOIN documents d ON d.id=p.document_id
+    CROSS JOIN reader_reports k ON k.document_id=p.document_id AND k.version=p.version WHERE p.version=? AND p.document_id=?`);
+  const range=db.prepare(`SELECT d.id document_id,d.title,d.source_id,d.document_type,d.published_at,d.observed_at,d.event_key,d.external_id,d.summary,
+    CASE WHEN d.source_id='tw-ncdr-active-cap-alerts' THEN d.raw_metadata_json END raw_metadata_json,p.eligible,k.origin,k.paired
+    FROM reader_rows p CROSS JOIN reader_reports k USING(version,document_id)
+    CROSS JOIN documents d ON d.id=p.document_id
+    WHERE p.version=? AND p.sort_at>=? AND p.sort_at<? AND p.eligible=1 AND (k.origin IS NULL OR p.source_id='tw-ncdr-active-cap-alerts')`);
+  const save=db.prepare("UPDATE reader_reports SET cross_key=?,cross_kind=? WHERE version=? AND document_id=?");
+  const advance=db.prepare("UPDATE reader_state SET epoch=epoch+1");
+  const clockPeer=db.prepare(`SELECT 1 FROM reader_reports k INDEXED BY reader_signature
+    CROSS JOIN documents d ON d.id=k.document_id WHERE k.version=? AND k.signature=? AND k.document_id<>?
+      AND d.published_at=? AND d.summary IS NOT NULL LIMIT 1`);
+  const dropHint=db.prepare("UPDATE reader_reports SET hint=NULL WHERE version=? AND document_id=? AND hint IS NOT NULL");
+  const follow=db.prepare("UPDATE reader_reports SET follow_id=?,follow_kind=? WHERE version=? AND document_id=? AND follow_id IS NULL");
+  const federal=db.prepare("UPDATE reader_reports SET origin=?,signature=NULL,hint=NULL,paired=0 WHERE version=? AND document_id=? AND origin IS NULL");
+  const split=db.prepare("UPDATE reader_reports SET cross_key=NULL,cross_kind=NULL WHERE version=? AND cross_key=?");
+  const partner=db.prepare("SELECT document_id FROM reader_reports WHERE version=? AND cross_key=? AND document_id<>?");
+  const edgeTerms=row=>[...followTerms(row),...hazardTerms(row)];
+  const add=(index,id,terms)=>{
+    for (const term of terms) {
+      if (!index.has(term)) index.set(term,new Set());
+      const posting=index.get(term);
+      if (posting.size<=32) posting.add(id);
+    }
+  };
+  function load(day) {
+    const index=days.get(day)??new Map();
+    if (!days.has(day)) {
+      const iso=n=>new Date(n*dayMs).toISOString();
+      for (const row of range.iterate(TOPIC_VERSION,iso(day),iso(day+1))) {
+        if (eligibleReport(row)) add(index,row.document_id,reportTerms(row));
+        add(index,row.document_id,edgeTerms(row));
+      }
+    }
+    days.delete(day);days.set(day,index);
+    if (days.size>4) days.delete(days.keys().next().value);
+    return index;
+  }
+  function match(id,repair=false,reattachOnly=false) {
+    const row=read.get(TOPIC_VERSION,id);
+    if (!row?.eligible || !row.published_at) return false;
+    if (reattachOnly && (!eligibleReport(row) || row.cross_key)) return false;
+    if (row.source_id==="federal-register") {
+      if (!federal.run(readerOrigin({...row,id}),TOPIC_VERSION,id).changes) return false;
+      advance.run();
+      return true;
+    }
+    let changed=false;
+    if (repair && row.cross_key) {
+      const other=partner.get(TOPIC_VERSION,row.cross_key,id);
+      if (other && conflictingActions(row,read.get(TOPIC_VERSION,other.document_id))) {
+        split.run(TOPIC_VERSION,row.cross_key);
+        advance.run();
+        changed=true;
+      }
+    }
+    if (row.paired && !row.summary && row.document_type==="news" && !row.origin &&
+        (repair && row.source_id.startsWith("yahoo-tw-") && row.hint &&
+         clockPeer.get(TOPIC_VERSION,row.signature,id,row.published_at) ||
+         !repair && row.title.match(/[a-z]{3,}/ig)?.length>=7 && URL.parse(row.representative_url)?.pathname.includes("-"))) {
+      if (dropHint.run(TOPIC_VERSION,id).changes) {advance.run();changed=true;}
+    }
+    const ordinary=!repair && eligibleReport(row) && !row.cross_key;
+    const terms=[...(ordinary?reportTerms(row):[]),...(reattachOnly?[]:edgeTerms(row))];
+    if (!terms.length) return changed;
+    const day=Math.floor(Date.parse(row.published_at)/dayMs);
+    if (!Number.isFinite(day)) return false;
+    const center=load(day);
+    add(center,id,terms);
+
+    const near=[load(day-1),center,load(day+1)], candidates=new Map();
+    for (const term of terms) {
+      const lists=near.map(index=>index.get(term)).filter(Boolean);
+      if (lists.reduce((n,list)=>n+list.size,0)>32) continue;
+      for (const posting of lists) for (const peer of posting) {
+        if (peer===id) continue;
+        if (!candidates.has(peer)) candidates.set(peer,[]);
+        candidates.get(peer).push(term);
+      }
+    }
+    // Re-read both documents, never trust cached text or a stale posting.
+    // Require reciprocal exclusive evidence; avoid transitive A-B-C joins.
+    const ranked=[...candidates].filter(([,keys])=>keys.length>=3 || keys.some(k=>k.startsWith("h:") || /^f:[a-z]{5,}$/.test(k)) ||
+      (keys.length===2 && keys.every(k=>k.startsWith("x:"))))
+      .sort(([a,x],[b,y])=>y.length-x.length || a.localeCompare(b));
+    // Keep directional links separate from the card alias map. Follow
+    // just one evidence edge, never the entire chain of subsequent stories.
+    for (const [peer,shared] of ranked) {
+      const hazard=shared.some(k=>k.startsWith("h:"));
+      if (!hazard && !shared.some(k=>/^f:[a-z]{5,}$/.test(k)) && shared.filter(k=>k.startsWith("f:")).length<3) continue;
+      const other=read.get(TOPIC_VERSION,peer);
+      if (!other?.eligible || !other.published_at) continue;
+      const relation=hazard ? hazardRelation(row,other) :
+        (relatedProgress(row,other,shared) ? "progression":null);
+      if (!relation) continue;
+      const alert=r=>r.source_id==="tw-ncdr-active-cap-alerts";
+      const newer=alert(row)!==alert(other) ? !alert(row) : row.published_at>other.published_at;
+      if (follow.run(newer?peer:id,relation,TOPIC_VERSION,newer?id:peer).changes) changed=true;
+    }
+    if (!ordinary) return changed;
+    for (const [peer,shared] of ranked) {
+      if (shared.every(k=>k.startsWith("f:") || k.startsWith("h:"))) continue;
+      const other=read.get(TOPIC_VERSION,peer);
+      if (!eligibleReport(other) || other.cross_key) continue;
+      const kind=semanticRelation(row,other,shared);
+      if (!kind) continue;
+      const key="122905:"+[id,peer].sort()[0];
+      save.run(key,kind,TOPIC_VERSION,id);
+      save.run(key,kind,TOPIC_VERSION,peer);
+      advance.run();
+      return true;
+    }
+    return changed;
+  }
+  windows.set(db,match);
+  return match;
 }

@@ -293,7 +293,7 @@ export function projectionBudget(db) {
 
 // Same-version repair never changes document revisions or canonical topics.
 // Rollback uses the previously approved writer under an exclusive offline owner.
-export function repairAiReaderBatch(db,limit=160,previousWriter=null) {
+export function repairAiReaderBatch(db,limit=160,previousWriter=null,revision=122902) {
   if (!Number.isInteger(limit) || limit<1 || limit>2000) throw new RangeError("Invalid reader batch size");
   return transaction(db,()=>{
     if (db.prepare("SELECT 1 FROM topic_changes LIMIT 1").get() ||
@@ -310,7 +310,7 @@ export function repairAiReaderBatch(db,limit=160,previousWriter=null) {
       clear?.run(TOPIC_VERSION,id);
       write(TOPIC_VERSION,id,p.revision,p.sort_at,doc,JSON.parse(p.topics_json),
         publicationDay(doc.publicationDay,doc.timePrecision),true,JSON.parse(p.claims_json));
-    },{rollback:!!previousWriter});
+    },{rollback:!!previousWriter,revision});
   });
 }
 

@@ -123,11 +123,28 @@ function terms(text) {
   return words;
 }
 
-function describe(row) {
-  const text = row.title.normalize("NFKC").replace(/\bU\.?S\.?(?![a-zA-Z])/g, "usa")
+function reportText(title) {
+  return title.normalize("NFKC").replace(/\bU\.?S\.?(?![a-zA-Z])/g, "usa")
     .toLowerCase().replaceAll("臺", "台").replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, "")
     .replace(/([一二三四1-4])碼/g, (_, n) => (Number(n) || " 一二三四".indexOf(n)) * 25 + "bps")
     .replace(/basis points?/g, "bps").replace(/([a-z])-(?=\d)/g, "$1");
+}
+
+// Only a seek key. Same-event and all conflict checks still run in groupReports.
+export function reportActionKey(title) {
+  const text=reportText(title);
+  const action=ACTIONS.findIndex(re=>re.test(text));
+  if (action<0) return null;
+  const actors=matches(text,ACTORS);
+  // Market recaps may mention the same announcement in unrelated stories.
+  // Require a named product and matching quantities, including bare numbers.
+  const products=text.match(PRODUCTS)?.map(s=>s.replace(/[- ]/g,"")).sort();
+  if (!actors.size || !products?.length || MARKET.test(text)) return null;
+  return [action,...actors,"product",...products,"numbers",...(text.match(/\d+(?:\.\d+)?/g)??[]).sort()];
+}
+
+function describe(row) {
+  const text=reportText(row.title);
   const time = Date.parse(row.published_at || row.last_updated_at || row.occurred_at);
   const notice = refugeeNotice(text);
   return {
@@ -158,10 +175,10 @@ function incompatible(a, b) {
 
 // Canonical Story links also use title similarity. A stored "supports" flag
 // must not bypass the conflict checks used for cross-event reading links.
-function conflicts(a, b) {
+function conflicts(a, b, {edition=false}={}) {
   const lag = Math.abs(a.time - b.time);
-  if (!Number.isFinite(lag) || lag > 30 * HOUR || a.publisher === b.publisher ||
-    (a.row.source_id && a.row.source_id === b.row.source_id) ||
+  if (!Number.isFinite(lag) || lag > 30 * HOUR || (!edition && (a.publisher === b.publisher ||
+    (a.row.source_id && a.row.source_id === b.row.source_id))) ||
     (a.row.representative_url && a.row.representative_url === b.row.representative_url)) return true;
   if ((a.market || b.market) && (lag > 12 * HOUR ||
     Math.floor((a.time + 8 * HOUR) / (24 * HOUR)) !== Math.floor((b.time + 8 * HOUR) / (24 * HOUR)))) return true;
@@ -173,9 +190,9 @@ function conflicts(a, b) {
     incompatible(a.rates, b.rates) || incompatible(a.bilateral, b.bilateral);
 }
 
-export function compatibleReport(row, included) {
+export function compatibleReport(row, included, options) {
   const extra = describe(row);
-  return Boolean(extra.publisher) && included.every(other => !conflicts(extra, describe(other)));
+  return Boolean(extra.publisher) && included.every(other => !conflicts(extra, describe(other), options));
 }
 
 function sameEvent(a, b) {

@@ -399,3 +399,9 @@ R4 timeline Page 的 `coverage.scope=reader_page`。category 為請求指定值�
 timeline 與 timelineDetail 共用 categoryEvidence，每項為 {field:"title",term,category}。term 取自 NFKC 標題。沿用 categories 交集與既有主題證據，新增 health、policy、local、justice、transport、education、culture、industry。地理沿用 directRegions、relatedRegions、publisherCountry。無時間篩選仍保留全量，AI 推薦與最新契約不變。
 
 代表圖僅限同篇、啟用來源、有效政策與署名。失敗回報仍綁定 documentId、mediaId、urlHash。候選與撤回圖不交給前端。訂閱權限與官方來源見 [來源政策](../guides/sources-and-media.md)。
+
+### Reader 事件關係與歷程
+
+`timelineDetail.storyTimeline` 以可讀文件提供原文、角色、`storyId`、`rawFetchId`、`revision`、`ruleVersion`、`relation` 與可空的更新序號和版本。相關進展限一跳，可經 Stories 的 `related_stories` 回到原稿。關係不改寫 canonical 事件。拆分異號原件時不混用整個事件的更新。
+
+對舊 NWS 單一證據 ID，若歷史狀態的警報區、發生時間及標題均與現況衝突，Reader 不用現稿重播該段。`eventChanges[].historySummary` 按同一故事、相同證據的連續區段列 `count`、`storyId`、起訖序號、版本、記錄時間及變化、等級、生命週期分布。外層欄位是首筆，序號可有間隔。用故事、事件及序號區間回查 `story_updates`。新增證據、更正與當前警報仍逐筆保留。完整同步沿用原 change feed。

@@ -25,19 +25,39 @@ export async function processSourceResultCooperatively(store, runId, result, now
 // Re-evaluate a bounded recent window on collector startup, including HTTP 304.
 // A new match is not a new observation or a reason to republish an event.
 export async function refreshPublisherLinks(store, sourceId, matchTitle, now) {
-  const since = new Date(Date.parse(now) - 7 * 86400000).toISOString();
+  const revision = matchTitle.revision ?? "unversioned";
+  const previous = store.db.prepare("SELECT * FROM ct_publisher_progress WHERE source_id=?").get(sourceId);
+  let cursor = previous?.revision === revision ? previous : null;
+  if (cursor?.completed_at && matchTitle.revision) return 0;
+  if (cursor?.completed_at) cursor = null;
+  const since = cursor?.since_at ?? new Date(Date.parse(now) - 7 * 86400000).toISOString();
+  const through = cursor?.through_at ?? now;
+  const save = store.db.prepare(`INSERT OR REPLACE INTO ct_publisher_progress
+    (source_id,revision,since_at,through_at,observed_at,document_id,reviewed,changed,completed_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`);
+  let reviewed = cursor?.reviewed ?? 0;
   let changed = 0;
-  for (const { id } of store.recentPublisherDocuments(sourceId, since)) {
+  const priorChanges = cursor?.changed ?? 0;
+  // Every window has one high-water mark. A batch commits its checkpoint
+  // together with the ordinary resolver writes. A crash repeats no commits.
+  while (true) {
+    const rows = store.recentPublisherDocuments(sourceId, since, through, cursor);
     store.transaction(() => {
-      const update = store.updatePublisherHints(id, matchTitle);
-      if (!update) return;
-      resolveDocumentEntities(store, update.document, update.lineage, now);
-      for (const story of update.stories) store.refreshStoryEntityLinks(story.story_id, now);
-      changed++;
+      for (const { id } of rows) {
+        const update = store.updatePublisherHints(id, matchTitle);
+        if (!update) continue;
+        resolveDocumentEntities(store, update.document, update.lineage, now);
+        for (const story of update.stories) store.refreshStoryEntityLinks(story.story_id, now);
+        changed++;
+      }
+      reviewed += rows.length;
+      if (rows.length) cursor = { observed_at: rows.at(-1).observed_at, document_id: rows.at(-1).id };
+      save.run(sourceId, revision, since, through, cursor?.observed_at ?? null, cursor?.document_id ?? null,
+        reviewed, priorChanges + changed, rows.length ? null : now);
     });
+    if (!rows.length) return changed;
     await setImmediate();
   }
-  return changed;
 }
 
 function* processSourceResultSteps(store, runId, result, now) {

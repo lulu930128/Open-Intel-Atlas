@@ -8,7 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { boundedJson, parseJson, redactUrl, stableId, contentHash } from "./core/utils.js";
-import { resolutionSignature } from "./entities/resolve.js";
+import { resolutionSignature, validAtPublication } from "./entities/resolve.js";
 import { capture, preserveBaseline, recordLinks } from "./entities/evidence.js";
 import { macroChangeRow, macroProducers } from "./macro/changeJournal.js";
 import { initializeAtlasSchema } from "./atlasSchema.js";
@@ -589,6 +589,13 @@ class AtlasStore {
           if (due) this.db.prepare(`UPDATE source_schedule_state SET next_due_at=?
             WHERE source_id=? AND next_due_at<? AND lease_owner IS NULL`).run(due,source.id,due);
         }
+        // Existing reader history jobs were deferred by a full live
+        // cadence. Wake only legacy pending successes, never a retry/lease.
+        if (source.enabled && source.readerHistory) this.db.prepare(`UPDATE source_schedule_state SET next_due_at=?
+          WHERE source_id=? AND lease_owner IS NULL AND backoff_until IS NULL AND next_due_at>?
+            AND last_outcome='success' AND EXISTS (SELECT 1 FROM source_recovery r
+              WHERE r.source_id=source_schedule_state.source_id AND r.next_page>0 AND r.page_keys_json='{}'
+                AND r.provider_retry_at IS NULL AND r.local_retry_at IS NULL)`).run(now,source.id,now);
         if (source.enabled && source.id === "gdelt-doc") seedLegacyDocWindows(this.db, source, now);
       }
     });
@@ -646,7 +653,7 @@ class AtlasStore {
       UPDATE source_schedule_state SET next_due_at = ?, backoff_until = NULL, updated_at = ?
       WHERE source_id = ? AND lease_owner IS NULL
         AND NOT EXISTS (SELECT 1 FROM source_recovery r WHERE r.source_id=source_schedule_state.source_id
-          AND (r.provider_retry_at > ? OR (r.source_id='gdelt-doc' AND r.local_retry_at > ?)))
+          AND (r.provider_retry_at > ? OR (r.source_id IN ('gdelt-doc','openai-news','huggingface-blog') AND r.local_retry_at > ?)))
     `);
     let changes = 0;
     this.transaction(() => {
@@ -1034,24 +1041,31 @@ class AtlasStore {
     `).run(now, result.resolvedCount || 0, result.unresolvedCount || 0, result.ambiguousCount || 0, result.errorCount || 0, boundedJson(result.warnings || [], 8000), runId);
   }
 
-  findEntityByIdentifier({ namespace, authority, scope = "", normalizedValue }) {
+  findEntityByIdentifier({ namespace, authority, scope = "", normalizedValue }, publishedAt) {
     const row = this.db.prepare(`
-      SELECT en.*, ei.id AS identifier_id FROM entity_identifiers ei
+      SELECT en.*, ei.id AS identifier_id, ei.valid_from, ei.valid_to FROM entity_identifiers ei
       JOIN entities en ON en.id = ei.entity_id
       WHERE ei.namespace = ? AND ei.authority = ? AND ei.scope = ?
         AND ei.normalized_value = ? AND ei.status = 'active'
       LIMIT 2
     `).all(namespace, authority, scope, normalizedValue);
-    return row.length === 1 ? entityRow(row[0]) : null;
+    return row.length === 1 && validAtPublication(row[0], publishedAt) ? entityRow(row[0]) : null;
   }
 
-  findEntitiesByExactName(normalizedName) {
-    return this.db.prepare(`
-      SELECT DISTINCT en.* FROM entities en
-      LEFT JOIN entity_aliases ea ON ea.entity_id = en.id AND ea.status = 'active'
-      WHERE lower(trim(en.canonical_name)) = ? OR ea.normalized_alias = ?
-      ORDER BY en.id LIMIT 3
-    `).all(normalizedName, normalizedName).map(entityRow);
+  findEntitiesByExactName(normalizedName, publishedAt, aliasesOnly = false) {
+    // Apply time bounds before limiting candidates. A historical homonym must
+    // neither mask a valid alias nor be promoted by taking the first match.
+    const rows = this.db.prepare(`
+      SELECT en.*, NULL valid_from, NULL valid_to FROM entities en
+      WHERE ? AND lower(trim(en.canonical_name)) = ?
+      UNION ALL
+      SELECT en.*, ea.valid_from, ea.valid_to FROM entity_aliases ea JOIN entities en ON en.id = ea.entity_id
+      WHERE ea.normalized_alias = ? AND ea.status = 'active'
+      ORDER BY id
+    `).all(aliasesOnly ? 0 : 1, normalizedName, normalizedName);
+    const matches = rows.filter(row => validAtPublication(row, publishedAt));
+    const candidates = [...new Map(matches.map(row => [row.id, entityRow(row)])).values()];
+    return aliasesOnly ? candidates : candidates.slice(0, 3);
   }
 
   replaceDocumentEntityMentions(documentId, mentions, unresolved, lineage, resolutionRunId, now = new Date().toISOString()) {
@@ -1136,9 +1150,12 @@ class AtlasStore {
     });
   }
 
-  recentPublisherDocuments(sourceId, since) {
-    return this.db.prepare(`SELECT id FROM documents WHERE source_id=? AND document_type='news'
-      AND observed_at>=? ORDER BY observed_at DESC LIMIT 500`).all(sourceId, since);
+  recentPublisherDocuments(sourceId, since, through, cursor) {
+    const after = cursor?.observed_at ? [cursor.observed_at, cursor.document_id] : [];
+    return this.db.prepare(`SELECT id, observed_at FROM documents INDEXED BY idx_documents_source_time
+      WHERE source_id=? AND document_type='news' AND observed_at>=? AND observed_at<=?
+      ${after.length ? "AND (observed_at,id)<(?,?)" : ""}
+      ORDER BY observed_at DESC,id DESC LIMIT 32`).all(sourceId, since, through, ...after);
   }
 
   updatePublisherHints(id, matchTitle) {
@@ -2451,12 +2468,12 @@ class AtlasStore {
     return { ambiguous: rows.length > 1, stock: rows.length === 1 ? { exchange, symbol, ...rows[0] } : null };
   }
 
-  findCompanyForSecurity(securityId) {
+  findCompanyForSecurity(securityId, publishedAt, companyId) {
     const row = this.db.prepare(`
-      SELECT company.* FROM entity_relations er JOIN entities company ON company.id = er.from_entity_id
+      SELECT company.*, er.valid_from, er.valid_to FROM entity_relations er JOIN entities company ON company.id = er.from_entity_id
       WHERE er.to_entity_id = ? AND er.relation_type = 'listed_as' AND er.status = 'active'
-        AND company.entity_type = 'company' ORDER BY er.confidence DESC LIMIT 2
-    `).all(securityId);
+        AND company.entity_type = 'company'
+    `).all(securityId).filter(owner => (!companyId || owner.id === companyId) && validAtPublication(owner, publishedAt));
     return row.length === 1 ? entityRow(row[0]) : null;
   }
 

@@ -81,7 +81,7 @@ for (const id of ["nvidia-newsroom","nvidia-developer"]) {
   });
 }
 
-test("publisher history alternates live/linked pages under scheduler lease, persists across reopens and 429",async()=>{
+test("publisher history preserves live cadence under scheduler lease, persists across reopens and 429",async()=>{
   const file=join(createVerificationDirectory("reader-source"),"test.sqlite");
   const source=registry.get("huggingface-blog");
   const subset={all:[source],enabled:[source],get:id=>id===source.id ? source:null};
@@ -108,9 +108,65 @@ test("publisher history alternates live/linked pages under scheduler lease, pers
       assert.equal(state.complete_through,null);
       at=store.getScheduleState(source.id).next_due_at;
       if(i===1) assert.ok(at>=state.provider_retry_at);
+      if(i===3) {
+        assert.ok(Date.parse(at)-Date.parse(state.last_attempt_at)<10000);
+        // Simulate sleep across the live deadline while page two is pending.
+        at=new Date(Date.parse(state.last_refresh_at)+source.cadenceMs).toISOString();
+      }
       if(i===5) assert.equal(store.db.prepare("SELECT COUNT(*) n FROM documents").get().n,3);
     } finally { await scheduler.stop(); store.close(); }
   }
   assert.deepEqual(calls.map(c=>c[0]),[base,base+"?p=1",base,base+"?p=1",base,base+"?p=2"]);
   assert.deepEqual(calls.map(c=>c[1]),[undefined,undefined,"v1",undefined,"v1",undefined]);
+});
+
+test("snapshot drains a single receipt under successive leases across reopens; no HTTP replay or stale overwrite",async()=>{
+  const file=join(createVerificationDirectory("reader-source"),"frozen.sqlite");
+  const source=registry.get("openai-news");
+  const subset={all:[source],enabled:[source],get:id=>id===source.id ? source:null};
+  const article=i=>"https://openai.com/article/"+i;
+  const data=xml(Array.from({length:282},(_,i)=>item(article(i))).join(""));
+  let calls=0, at=now;
+  const http={getText:url=>{calls++;return response(url,data);}};
+  for(let i=0;i<3;i++){
+    const store=openAtlasStore(file);
+    store.registerSources([source],at);
+    const options={store,registry:subset,http,clock:()=>new Date(at),
+      config:{...config,collector:{...config.collector,schedulerEnabled:true,collectOnStart:i===0,pollMs:10,jitterRatio:0}}};
+    if(i===1){
+      const changed=await createCollector({...options,http:{getText:url=>response(url,xml(item(article(110)).replace("AI agents","Revision")))}})
+        .runSource(source.id);
+      assert.equal(changed.status,"success");
+    }
+    let scheduler;
+    try {
+      const collector=createCollector(options),run=collector.runSource;
+      // Stop the timer at the first returned lease so we can reopen.
+      const once={runSource:async(...args)=>{
+        const res=await run(...args);
+        void scheduler.stop();
+        return res;
+      }};
+      scheduler=startCollectorScheduler({...options,collector:once});
+      for(let k=0;k<3000 && !scheduler.status().last_tick_results.length;k++) await wait(10);
+      const state=store.db.prepare("SELECT * FROM source_recovery WHERE source_id=?").get(source.id);
+      assert.equal(state.next_page,[1,3,null][i]);
+      assert.equal(state.last_response_at,now);
+      assert.equal(state.complete_through,null);
+      assert.equal(calls,1);
+      const snapshot=JSON.parse(state.page_keys_json).snapshot;
+      assert.equal(snapshot.total,282);
+      const receipt=store.db.prepare("SELECT payload_text FROM raw_fetches WHERE source_run_id=?").get(snapshot.run);
+      assert.doesNotMatch(receipt.payload_text,/private|description/);
+      const result=scheduler.status().last_tick_results[0];
+      assert.equal(result.upstream_item_count,[100,180,2][i]);
+      if(i) assert.equal(result.http_status,null);
+      at=new Date(Date.parse(at)+1000).toISOString();
+      if(i===2){
+        assert.equal(store.db.prepare("SELECT COUNT(*) n FROM documents").get().n,282);
+        assert.equal(store.db.prepare("SELECT title FROM documents WHERE canonical_url=?").get(article(110)).title,"Revision");
+        assert.equal(store.getScheduleState(source.id).next_due_at,new Date(Date.parse(now)+source.cadenceMs).toISOString());
+      }
+    } finally { await scheduler?.stop(); store.close(); }
+  }
 });

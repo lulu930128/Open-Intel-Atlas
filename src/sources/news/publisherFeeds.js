@@ -193,7 +193,7 @@ export function publisherDisposition(facts) {
   return null;
 }
 
-function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
+function reviewedItem(def, item, fetchedAt, audit) {
   const time = toIsoTimestamp(item.publishedAt);
   const url = def.id === "twse-news" && /^\/rwd\/zh\/news\/newsDetail\/[a-z0-9]+$/i.test(item.link)
     ? URL.parse(item.link, def.homepage) : URL.parse(item.link);
@@ -225,6 +225,13 @@ function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
     Object.assign(audit, decision, { facts });
     return null;
   }
+  return {url,credit,time};
+}
+
+function projectItem(def, source, item, fetchedAt, matchTitle, audit) {
+  const reviewed = reviewedItem(def,item,fetchedAt,audit);
+  if (!reviewed) return null;
+  const {url,credit,time} = reviewed;
   const updatedOnly = def.atom && !readTag(item.raw, "published");
   return createIntelDocument(source, {
     externalId: item.link, canonicalUrl: url.href, title: item.title, summary: credit.summary,
@@ -302,12 +309,43 @@ async function resolveVideoTitles(rows, http, at) {
   return {evidence};
 }
 
-function readerPage(def, page, xml, items) {
+// Only keep the approved feed tuple or a redacted disposition. Never cache
+// the XML, article body, byline, foreign URLs or a serialized document.
+const itemDigest = item => contentHash(JSON.stringify([item.id,item.link,item.publishedAt,item.title]));
+function freezeItems(def,source,items,capturedAt) {
+  return items.map(item=>{
+    const audit={};
+    return reviewedItem(def,item,capturedAt,audit)
+      ? {title:item.title,link:item.link,publishedAt:item.publishedAt,
+         ...archivedFeedMedia({source_id:source.id,media:feedMedia(source,item)})}
+      : {audit:{...audit,item_sha256:itemDigest(item)}};
+  });
+}
+
+function resumeFeed(def,plan,payload,at) {
+  if (def.history!=="snapshot" || !plan?.readerSnapshot) return null;
+  if (!payload || contentHash(payload)!==plan.readerSnapshot.digest) throw new Error("Missing or corrupt publisher snapshot");
+  const archive=JSON.parse(payload);
+  if (archive.representation!=="publisher_feed_metadata" || archive.page!==0 ||
+      archive.validation_version!==1 || !Array.isArray(archive.snapshot_items) ||
+      archive.snapshot_items.length!==archive.feed_item_count || archive.feed_item_count!==plan.readerSnapshot.total ||
+      toIsoTimestamp(archive.evaluated_at)!==archive.evaluated_at || archive.evaluated_at>at)
+    throw new Error("Invalid publisher snapshot");
+  return archive;
+}
+
+function readerPage(def, page, xml, items, frozen) {
   if (!def.history) return {items};
   if (def.history === "snapshot") {
     // Rolling newest-first snapshot. Replay a small overlap as rows shift.
-    const start = page * 90;
-    return { items:items.slice(start,start+100), next:start+100 < items.length ? page+1 : null };
+    // The same capture cannot shift. Do not write its ten-row overlap twice.
+    const start = page * 90 + (frozen && page ? 10 : 0);
+    // Keep live polls small. A history request already received the entire
+    // snapshot; consume adjacent slices before asking for that URL again.
+    // Page numbers remain in units of 90 for old and rolled-back collectors.
+    const pages = page ? 2 : 1;
+    const end = (page + pages) * 90 + 10;
+    return { items:items.slice(start,end), next:end < items.length ? page+pages : null };
   }
   // Do not follow arbitrary provider URLs. Check self and a strictly
   // contiguous successor against the same official endpoint.
@@ -322,25 +360,27 @@ function readerPage(def, page, xml, items) {
   return {items,next:next.length ? page+1 : null};
 }
 
-async function readFeed(def, { source, http, now, matchTitle, pendingVideos = [], catchup, refreshSnapshot }) {
+async function readFeed(def, { source, http, now, matchTitle, pendingVideos = [], catchup, refreshSnapshot, readerPayload }) {
   const page = def.history ? catchup?.readerPage ?? 0 : 0;
   if (!Number.isSafeInteger(page) || page<0) throw new Error("Invalid publisher history page");
   if (page && def.history === "linked") def = {...def, feed:def.feed+"?p="+page};
   const startedAt = now();
-  const response = await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0,
+  const frozen=resumeFeed(def,catchup,readerPayload,startedAt);
+  const response = frozen ? {url:def.feed,status:null} : await http.getText(def.feed, { timeoutMs: source.timeoutMs, retries: 0,
     ...((def.id === "ttv-latest" || def.readerFeed) && { redirect:"error" }),
     ...(def.readerFeed && {requireValidator:true}),
     conditional: pendingVideos.length || page || catchup?.readerBootstrap || refreshSnapshot ? false : "successful_only" });
-  const finishedAt = now();
+  const finishedAt = frozen?.evaluated_at ?? now();
   if (response.status === 304) return createSourceResult({
     source, fetches: response, startedAt, finishedAt, counts: { upstream_item_count: null },
     completeness: { status: "unknown" }, warnings: ["not_modified_reuses_prior_feed"]
   });
-  if (!/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
-  const all = parseFeedItems(response.data);
-  if (def.readerFeed && (def.atom ? !/<\/feed>\s*$/i.test(response.data) : !/<\/rss>\s*$/i.test(response.data)))
+  if (!frozen && !/<(?:rss|feed)\b/i.test(response.data)) throw new Error("Expected newsroom RSS or Atom");
+  const all = frozen?.snapshot_items ?? parseFeedItems(response.data);
+  if (!frozen && def.readerFeed && (def.atom ? !/<\/feed>\s*$/i.test(response.data) : !/<\/rss>\s*$/i.test(response.data)))
     throw new Error("Incomplete reader feed");
-  const {items,next} = readerPage(def,page,response.data,all);
+  const {items,next} = readerPage(def,page,response.data,all,frozen);
+  const capture = def.history==="snapshot" && catchup?.readerBootstrap && !page && next && !frozen;
   if (!items.length) throw new Error("No parseable newsroom entries");
   if (def.id === "ttv-latest" && (!/<\/rss>\s*$/i.test(response.data) ||
       items.length !== (response.data.match(/<item\b/gi) || []).length)) throw new Error("Incomplete TTV RSS");
@@ -354,6 +394,10 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   const unresolved = [];
   const audit = rows.map(()=>({}));
   const projected = rows.map((item,index) => {
+    if (frozen && item.audit) {
+      Object.assign(audit[index],item.audit);
+      return null;
+    }
     const candidate = international && videoCandidate(item,finishedAt);
     const match = candidate && evidence.get(item.link);
     if (!match || candidate.publishedAt!==match.publishedAt) {
@@ -379,10 +423,12 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
     reasons.set(entry.reason,(reasons.get(entry.reason) || 0)+1);
     const item = rows[index];
     exceptions.push({...entry, ordinal:index+1,
-      item_sha256:contentHash(JSON.stringify([item.id,item.link,item.publishedAt,item.title]))});
+      item_sha256:entry.item_sha256 ?? itemDigest(item)});
   }
   const archive = {
-    representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(response.data),
+    representation: "publisher_feed_metadata", decoded_feed_sha256: frozen?.decoded_feed_sha256 ?? contentHash(response.data),
+    ...(capture && {snapshot_items:freezeItems(def,source,all,finishedAt)}),
+    ...(frozen && {snapshot_run:catchup.readerSnapshot.run}),
     ...(source.mediaPolicy?.allowed_origins?.includes("feed") && {media_revision:source.mediaPolicy.version}),
     rss_item_count:items.length, replay_count:replay.length, evaluated_at:finishedAt,
     validation_version:1, counts, exceptions, reason_counts:Object.fromEntries(reasons),
@@ -407,6 +453,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
       intentionally_skipped_count: counts.excluded + counts.duplicate, failed_count: counts.rejected
     },
     warnings: [
+      ...(frozen ? ["publisher_snapshot_replay"] : []),
       ...(documents.length ? [] : ["no_eligible_newsroom_entries"]),
       ...(unresolved.length ? ["missing_yahoo_video_title:"+unresolved.length] : []),
       ...(limited ? ["yahoo_video_rate_limited"] : []),
@@ -414,9 +461,15 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
       ...[...reasons].map(([reason,count]) => "newsroom_"+reason+":"+count)
     ]
   });
-  if (def.history) result.window_page = {next};
+  if (def.history) result.window_page = {next,
+    ...(capture && {snapshot:{digest:result.fetches[0].content_hash,total:all.length}}),
+    ...(frozen && {offline:true,...(!page && {snapshot:catchup.readerSnapshot})}),
+    ...((capture || frozen) && {rejected:counts.rejected}),
+    ...(def.history==="linked" && {digest:contentHash(JSON.stringify(documents.map(d=>d.id).sort()))})
+  };
+  if (catchup?.readerSeen?.includes(result.window_page?.digest)) throw new Error("Repeated publisher history page");
   if (limited) result.retry_after_at = retryAfterAt || new Date(Date.parse(now())+source.cadenceMs).toISOString();
-  if (counts.rejected === rows.length && !unresolved.length) {
+  if (!frozen && counts.rejected === rows.length && !unresolved.length) {
     throw Object.assign(new Error("Newsroom feed has no valid dated publisher links"), { rejectedFeed:result });
   }
   return result;
@@ -474,7 +527,7 @@ const publisherDefinition = def => ({
   mediaPolicy: publisherMediaPolicy(def.id),
   allowedContentUsageContexts: ["personal_noncommercial"], defaultEnabled: def.defaultEnabled ?? true, requiredConfig: [],
   cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: def.history ? "provider_history" : "latest_only",
-  ...(def.history && {readerHistory:true}),
+  ...(def.history && {readerHistory:true,readerSnapshot:def.history==="snapshot"}),
   ...(def.id === "ttv-latest" && { minimumPollMs:def.minutes*60000,
     replayPublisher: (context, input) => replayTtv(def,context,input) }),
   newsSection: def.section || def.domain,

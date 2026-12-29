@@ -1,7 +1,15 @@
 import { taiwanReport } from "./equityReports.js";
 import { disclosureLabels, guidance } from "./companyIntelligence.js";
 
-export const RULE = "company-v2";
+export const RULE = "company-v3";
+
+// Representation is explicit. A parent's own investment, guarantee or sale
+// involving its subsidiary is not by itself a delegated disclosure.
+export function delegatedSubject(title) {
+  const text = title.normalize("NFKC").replace(/\s+/g, "");
+  return /(?<!取|替|交|世|現|時)代(?:表|為)?(?:公告)?(?:本公司之?|本集團之?)?(?:重要|海外|境外|大陸|國內|國外|非重要|轉投資|直接|間接|持股100%之?)*(?:子|孫)公司/u.test(text)
+    && !/代(?:子|孫)公司(?:背書保證|提供擔保|清償)/u.test(text);
+}
 const states = {cancelled:"cancelled",postponed:"delayed",revised:"revised",announced:"open"};
 const phase = [["volume_production",/量產|mass production/i],["pilot",/試產|pilot production/i],
   ["qualification",/通過驗證|驗證階段/],["sampling",/送樣/],["construction",/建廠|擴廠|擴產/]];
@@ -51,6 +59,7 @@ export function venue(summary) {
 // A match supplies a candidate. Only an issuer can confirm its own milestone.
 // Never pair documents by approximate title, year or reporting period.
 export function classify(d,issuer) {
+  if (delegatedSubject(d.title)) return null;
   const title=d.title.normalize("NFKC");
   const official=issuer && (d.authority_class==="official" || d.source_class==="issuer_newsroom");
   const report=official && (taiwanReport(d)||d.filing?.report);

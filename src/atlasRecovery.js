@@ -110,6 +110,86 @@ export function recoveryRows(db) {
     anchor_overlap: row.anchor_overlap === null ? null : Boolean(row.anchor_overlap) }]));
 }
 
+// The status of a single request and the range a source can prove are
+// different contracts. Keep these pure for both read-only API and audit.
+export function runIssue(run) {
+  const message = String(run.error_message || "");
+  let warnings = run.warnings;
+  if (!Array.isArray(warnings)) {
+    try { warnings = JSON.parse(run.warnings_json || "[]"); } catch { warnings = []; }
+  }
+  if (!Array.isArray(warnings)) warnings = [];
+  if (run.http_status === 429) return "http_429";
+  if (run.status === "rate_limited" || message.startsWith("gdelt_rate_limit")) return "provider_throttle";
+  if (/^Request failed \(UND_ERR_CONNECT_TIMEOUT\)/.test(message)) return "connect_timeout";
+  if (/^Request timed out/.test(message)) return "request_timeout";
+  if (/^Request failed \((EAI_AGAIN|ENOTFOUND)\)/.test(message)) return "dns_failure";
+  if (/^Request failed/.test(message)) return "connection_failure";
+  if (/^Scheduler lease expired/.test(message)) return "lease_expired";
+  if (/^Invalid JSON/.test(message)) return "invalid_json";
+  if (/^gdelt_short_window/.test(message)) return "gdelt_short_window";
+  if (/^Invalid GDELT window structure/.test(message)) return "gdelt_response_structure";
+  if (/^Invalid Federal Register window structure/.test(message)) return "federal_page_structure";
+  if (/^Invalid Nasdaq trade halt/.test(message)) return "halt_feed_structure";
+  if (warnings.includes("MOPS_NO_MATCH_WITHOUT_ISSUER_PROOF")) return "mops_no_match";
+  if (warnings.includes("MOPS_ROWS_MATCHED_MARKET_PERIOD_UNKNOWN")) return "mops_market_period";
+  if (warnings.includes("MOPS_DETAIL_PENDING")) return "mops_detail_pending";
+  if (warnings.includes("MOPS_IDENTITY_OR_RANGE_UNVERIFIED") || message === "MOPS_IDENTITY_OR_RANGE_UNVERIFIED")
+    return warnings.includes("MOPS_REPEAT_PERIOD_UNVERIFIED") ? "mops_repeat_period" : "mops_identity_or_range";
+  for (const reason of ["invalid_halt_identity","invalid_halt_clock","invalid_resumption_clock",
+    "invalid_halt_identity_or_clock","gdelt_invalid_or_outside_window","gdelt_empty_unverified",
+    "window_page_inconsistent","window_limit_reached"]) if (warnings.includes(reason)) return reason;
+  if (run.failed_count > 0) return "rejected_items";
+  if (run.status === "failed") return run.http_status >= 400 ? "http_failure" : "collection_failed";
+  // A normal continuation is not an incident, including a page of 40.
+  if (run.status === "partial" && !warnings.includes("window_page_pending")) return "partial_result";
+  return null;
+}
+
+export function historyAssessment(source, now, recent = []) {
+  const r = source.recovery, h = source.health || {};
+  if (!r) return { state:"unknown", reason:"no_checkpoint" };
+  const windowed = source.catchup_mode === "window";
+  const pages = r.next_page > 0;
+  const issuer = r.issuer_history || [];
+  const job = issuer.find(row => row.next_at);
+  const due = Date.parse(h.expected_next_at);
+  const overdue = !h.running && Date.parse(now) > due + Math.max(60_000, Number(source.cadence_ms || 0)) * 2;
+  // Successful requests can still repeat one unfinished interval. Use only
+  // exact scheduled attempts, not manual reads, live refreshes, or normal
+  // continuation pages sharing a date range. A late poll alone is a warning.
+  // Scheduled live refreshes alternate with DOC backlog work. Look back
+  // only in the bounded run sample and compare like checkpoint attempts.
+  const attempts = recent.filter(run=>
+    (!run.trigger_kind || ["scheduler","catchup"].includes(run.trigger_kind)) &&
+    run.catchup_from === r.pending_from && run.catchup_to === r.pending_to).slice(0,3);
+  if (windowed && r.pending_from && r.pending_to && r.reason !== "next_page" &&
+      attempts.length === 3 && attempts.every(run =>
+        (!run.source_id || run.source_id === source.id) &&
+        ["success","partial","failed","rate_limited"].includes(run.status) &&
+        !String(run.warnings_json || run.warnings || "").includes("window_page_pending")))
+    return { state:"stalled", reason:"checkpoint_not_advancing" };
+  if ((pages || (windowed && r.pending_from)) && (overdue || h.consecutive_failures >= 3))
+    return { state:"recoverable", reason:overdue ? "checkpoint_overdue" : "repeated_failures" };
+  if (job) return { state:"recoverable", reason:"issuer_window_pending" };
+  if (issuer.some(row => !["verified","covered_elsewhere"].includes(row.reason)))
+    return { state:"unknown", reason:"issuer_windows_unproven" };
+  if (windowed) {
+    if (r.pending_from || r.deferred_from || r.gap_status === "recovering")
+      return { state:"recoverable", reason:pages && r.next_page > 1 ? "page_pending" : "window_pending" };
+    if (r.first_gap_at || r.unresolved_windows || r.gap_status !== "none")
+      return { state:"unknown", reason:"unresolved_window" };
+    if (Date.parse(r.complete_from) < Date.parse(r.complete_through) && Date.parse(r.complete_through) <= Date.parse(now))
+      return { state:"verified_window", reason:"contiguous_checkpoint" };
+    return { state:"unknown", reason:"no_verified_interval" };
+  }
+  if (pages) return { state:"recoverable", reason:"publisher_page_pending" };
+  if (r.gap_status === "unknown") return { state:"unknown", reason:source.catchup_mode === "latest_only"
+    ? "snapshot_continuity_unknown" : "provider_coverage_unknown" };
+  if (source.catchup_mode === "latest_only") return { state:"unknown", reason:"adapter_latest_only" };
+  return { state:"unknown", reason:"provider_snapshot_only" };
+}
+
 const iso = ms => new Date(ms).toISOString();
 
 export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = null) {
@@ -120,10 +200,21 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
   const overdue = Number.isFinite(last) && end - last > cadence * 2;
   const missedIntervals = Number.isFinite(last) ? Math.max(0, Math.floor((end-last)/cadence)-1) : 0;
   if (mode !== "window") {
+    // The previous adapter discarded the tail of a rolling feed. Pin a
+    // fresh page zero before resuming, so that shifted offsets cannot skip
+    // a row. Legacy linked feeds can keep their exact next-page pointer.
+    const progress = source.readerHistory && JSON.parse(state?.page_keys_json || "{}");
+    const pending = state?.next_page > 0;
+    const bootstrap = source.readerHistory && (pending ? source.readerSnapshot && !progress.snapshot
+      : !state?.anchors_json || state.anchors_json === "[]");
+    const live = Date.parse(state?.last_refresh_at);
+    const liveDue = state?.refresh_due || !Number.isFinite(live) || end >= live+cadence;
+    const page = pending && !bootstrap && !liveDue ? state.next_page : 0;
     // Provider snapshots do not implement a date traversal contract.
     return { mode, missedIntervals,
-      ...(source.readerHistory && {readerPage: state?.refresh_due ? 0 : (state?.next_page || 0),
-        readerBootstrap:!state?.next_page && (!state?.anchors_json || state.anchors_json === "[]")}),
+      ...(source.readerHistory && {readerPage:page,readerBootstrap:!!bootstrap,
+        ...(page && source.readerSnapshot && {readerSnapshot:progress.snapshot}),
+        ...(page && !source.readerSnapshot && {readerSeen:progress.linked || []})}),
       from: overdue ? iso(last) : null, to: overdue ? now : null,
       gapStatus: overdue ? "bounded" : "none" };
   }
@@ -135,12 +226,13 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
   // permitted DOC call must replay the failed range, not a fresh live slice
   // just because the cooldown lasted longer than the refresh cadence.
   const pendingDoc = gdelt && state?.pending_from && state.pending_to;
+  const docPad = pendingDoc && JSON.parse(state.page_keys_json || "{}").docPad === true;
   const replay = pendingDoc && ["rate_limited","failed"].includes(state.reason);
   // A pre-upgrade first failure on a split page may already have due=1.
   if (pendingDoc && (state.reason === "legacy_doc_window" ||
       (replay && (!state.refresh_due || schedule.consecutive_failures === 1)))) {
     return { mode, missedIntervals, from:state.pending_from, to:state.pending_to,
-      page:state.next_page || 1, gapStatus:"recoverable_partial", docHistory:true };
+      page:state.next_page || 1, gapStatus:"recoverable_partial", docHistory:true, ...(docPad && {docPad:true}) };
   }
   const refreshLive = gdelt && state?.gap_status === "recovering"
     && state.last_refresh_at !== state.last_attempt_at
@@ -151,9 +243,12 @@ export function buildCatchupWindow(source, schedule, now, maxCatchupMs, state = 
       refresh: true, gapStatus: "recoverable_partial" };
   }
   if (state?.pending_from && state.pending_to) {
+    const cursor = source.id === "federal-register" && state.next_page > 1
+      ? JSON.parse(state.page_keys_json || "{}").cursor : null;
     return { mode, missedIntervals, from: state.pending_from, to: state.pending_to,
+      ...(cursor && { cursor }),
       page: state.next_page || 1, gapStatus: "recoverable_partial",
-      ...(gdelt && { docHistory: true }) };
+      ...(gdelt && { docHistory: true }), ...(docPad && {docPad:true}) };
   }
   // A failed pre-upgrade attempt may have requested only the latest day.
   // It cannot supersede the older boundary left by a prior successful poll.
@@ -171,7 +266,7 @@ export function completionState(previous, plan, result, finishedAt) {
   const page = result.window_page;
   const valid = result.status === "success" || result.status === "partial";
   const responded = result.responded || (result.http_status >= 200 && result.http_status < 300) || result.not_modified;
-  const parsed = valid && !result.not_modified && responded && (result.status === "success" || result.processed_item_count > 0);
+  const parsed = valid && !result.not_modified && (responded || page?.offline) && (result.status === "success" || result.processed_item_count > 0);
   const complete = parsed && result.status === "success" && !result.failed_count && !result.truncated
     && result.completeness_status === "complete";
   const state = {
@@ -195,11 +290,20 @@ export function completionState(previous, plan, result, finishedAt) {
   };
   if (plan.mode !== "window") {
     if (plan.readerPage !== undefined) {
-      // Alternate history with live reads, even on failure. A 304 or
-      // partial response cannot advance a non-time-based page checkpoint.
+      // A retry cannot advance the cursor. A long retry/backoff yields
+      // to a live refresh before draining more history.
       const history = plan.readerPage > 0;
-      if (history) state.refresh_due = 1;
-      if (complete && page && (history || plan.readerBootstrap)) state.next_page = page.next;
+      if (!history && !page?.offline && (parsed || result.not_modified)) state.last_refresh_at=finishedAt;
+      // A frozen rejection has a durable disposition and cannot improve on
+      // another replay. Preserve the gap while processing subsequent rows.
+      // Never advance past a failed write, truncation or partial HTTP page.
+      const disposed = valid && !result.truncated && page?.rejected>0 && result.failed_count===page.rejected;
+      if ((complete || disposed) && page && (history || plan.readerBootstrap)) {
+        state.next_page = page.next;
+        if (page.snapshot) state.page_keys_json=JSON.stringify({snapshot:{run:result.run_id,...page.snapshot}});
+        if (page.digest) state.page_keys_json=JSON.stringify({linked:[...(plan.readerSeen || []),page.digest]});
+        if (!page.next && state.reason==="publisher_page_incomplete") state.reason="provider_coverage_unknown";
+      }
       if (history) {
         if (!complete) { state.reason = "publisher_page_incomplete"; state.gap_status = "unknown"; }
         return state;
@@ -232,6 +336,11 @@ export function completionState(previous, plan, result, finishedAt) {
   const base = { pending_from: plan.from, pending_to: plan.to, gap_status:"recovering" };
   const empty = page?.empty && valid && responded && !result.not_modified;
   const repeated = previous?.pending_from === plan.from && previous?.pending_to === plan.to;
+  // A missing article set is never an empty window. After a structural
+  // rejection, retry this exact logical range with one extra 15-minute DOC
+  // interval of wire overlap. Keep throttling and refresh turns unchanged.
+  if (plan.docHistory && !valid && runIssue(result) === "gdelt_response_structure")
+    state.page_keys_json = JSON.stringify({docPad:!progress.docPad});
   const hole = (empty && repeated && previous.reason === "gdelt_empty_unverified") ||
     (invalid && repeated && previous.reason === "unstable_page" && previous.legacy_seed_at);
   if (empty && !hole) {
@@ -244,8 +353,8 @@ export function completionState(previous, plan, result, finishedAt) {
   if (invalid && !hole) {
     return { ...state, ...base, page_keys_json:"{}", next_page:1, reason:"unstable_page", refresh_due:1 };
   }
-  if (parsed && page?.next && !result.failed_count) {
-    return { ...state, ...base, page_keys_json:JSON.stringify({keys:[...seen,...keys], total:page.total}),
+  if (!hole && parsed && page?.next && !result.failed_count) {
+    return { ...state, ...base, page_keys_json:JSON.stringify({keys:[...seen,...keys], total:page.total, cursor:page.cursor}),
       next_page:page.next, reason:"next_page" };
   }
   const duration = Date.parse(plan.to) - Date.parse(plan.from);
@@ -307,11 +416,11 @@ export function saveRecovery(db, sourceId, { gap, ...state }) {
 
 // Called after provider-specific cursor validation. A one-page manual sample
 // is never used as a scheduled coverage checkpoint.
-export function windowResult(result, catchup, { next = null, invalid = false, split = false, total = null }) {
+export function windowResult(result, catchup, { next = null, invalid = false, split = false, total = null, cursor = null }) {
   if (!catchup) return result;
   if (!next && !invalid && !split) return { ...result, window_page:{total} };
   return {
-    ...result, status:"partial", window_page:{ next, invalid, split, total },
+    ...result, status:"partial", window_page:{ next, invalid, split, total, ...(cursor && {cursor}) },
     completeness:{ ...result.completeness, status:"partial", truncated:true },
     warnings:[...result.warnings, invalid ? "window_page_inconsistent" : next ? "window_page_pending" : "window_limit_reached"]
   };

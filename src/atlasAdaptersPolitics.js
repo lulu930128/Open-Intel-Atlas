@@ -3,7 +3,7 @@ import { windowResult } from "./atlasRecovery.js";
 import { createSourceResult, sourceFetchResult } from "./atlasContracts.js";
 import { parseFeedItems, parseGdeltTimestamp } from "./atlasParsers.js";
 import { bbcNewsMediaPolicy, feedMedia, presidentArticleRule, presidentExcluded, presidentMedia, presidentMediaPolicy } from "./sources/news/feedMedia.js";
-import { cleanText, toIsoTimestamp } from "./core/utils.js";
+import { cleanText, contentHash, toIsoTimestamp } from "./core/utils.js";
 import { createIntelDocument, dedupeDocuments } from "./documents/normalize.js";
 
 const inspectionAgencies = new Set(["industry-and-security-bureau", "trade-representative-office-of-united-states",
@@ -281,7 +281,7 @@ async function fetchGdelt({ source, http, catchup, now }) {
   // DOC's explicit date pair can reject spans below 30 minutes. Extend
   // only the wire request backwards, never the logical checkpoint.
   const lower = Math.floor(first/1000)*1000, upper = Math.ceil(last/1000)*1000;
-  const requestFrom = Math.min(lower, upper - 1800000);
+  const requestFrom = Math.min(lower, upper - 1800000) - (catchup?.docPad === true ? 900000 : 0);
   if (catchup) {
     if (!Number.isFinite(first) || !Number.isFinite(last) || first >= last || last > Date.parse(startedAt)
       || ![catchup.from,catchup.to].every(stamp => /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp))) {
@@ -295,7 +295,15 @@ async function fetchGdelt({ source, http, catchup, now }) {
   const fetch = await http.getJson(url, { timeoutMs: source.timeoutMs, retries: 0, conditional:false });
   if (fetch.status !== 200 || /text\/html/i.test(fetch.contentType || "") ||
       !Array.isArray(fetch.data?.articles) || fetch.data.error || fetch.data.errors?.length ||
-      fetch.data.articles.length > limit) throw new Error("Invalid GDELT window structure");
+      fetch.data.articles.length > limit) {
+    // Keep status and safe diagnostics even though the response is not
+    // usable as an article set. Never propagate the provider body.
+    const shape = fetch.status !== 200 ? "status" : /text\/html/i.test(fetch.contentType || "") ? "html"
+      : fetch.data?.error || fetch.data?.errors?.length ? "provider_error"
+      : !Array.isArray(fetch.data?.articles) ? "articles_missing" : "over_limit";
+    const digest = !fetch.payloadTruncated && typeof fetch.rawPayload === "string" ? " sha256=" + contentHash(fetch.rawPayload) : "";
+    throw Object.assign(new Error("Invalid GDELT window structure: " + shape + digest), { status:fetch.status });
+  }
   const articles = fetch.data.articles;
   const fetchedAt = now();
   let failed = 0, overlap = 0;
@@ -388,10 +396,36 @@ async function fetchBbc({ source, http, now }) {
   return sourceFetchResult(source, fetch, dedupeDocuments(documents), startedAt, fetchedAt);
 }
 
+// Only the opaque continuation token can cross the checkpoint boundary.
+// Never follow a provider-supplied URL or forward extra query parameters.
+const federalCursor = /^[a-zA-Z0-9_-]{1,1024}={0,2}$/;
+function federalContinuation(value, request, page) {
+  if (value == null) return {};
+  if (typeof value !== "string" || !URL.canParse(value)) return { invalid:true };
+  const url = new URL(value);
+  const params = url.searchParams;
+  const cursor = params.get("search_after_cursor");
+  const invalid = url.origin !== request.origin || url.username || url.password || url.hash
+    || !["/api/v1/documents", "/api/v1/documents.json"].includes(url.pathname)
+    || params.get("page") !== String(page+1) || params.get("per_page") !== "40"
+    || params.get("order") !== "newest" || (params.has("format") && params.get("format") !== "json")
+    || ["conditions[publication_date][gte]", "conditions[publication_date][lte]"]
+      .some(k => params.get(k) !== request.searchParams.get(k))
+    || [...params.keys()].some(k => params.getAll(k).length !== 1)
+    || (cursor !== null && (!federalCursor.test(cursor) || cursor === request.searchParams.get("search_after_cursor")));
+  return invalid ? {invalid:true} : {cursor};
+}
+
 async function fetchFederalRegister({ source, http, catchup, now }) {
   const startedAt = now();
   const url = new URL("https://www.federalregister.gov/api/v1/documents.json");
-  const page = catchup?.page || 1;
+  const page = catchup?.page ?? 1;
+  if (!Number.isSafeInteger(page) || page < 1) throw new Error("Invalid Federal Register page");
+  if (catchup?.cursor != null) {
+    if (page === 1 || typeof catchup.cursor !== "string" || !federalCursor.test(catchup.cursor))
+      throw new Error("Invalid Federal Register cursor");
+    url.searchParams.set("search_after_cursor", catchup.cursor);
+  }
   if (page > 1) url.searchParams.set("page", String(page));
   url.searchParams.set("per_page", "40");
   url.searchParams.set("order", "newest");
@@ -404,7 +438,8 @@ async function fetchFederalRegister({ source, http, catchup, now }) {
   const empty = page === 1 && fetch.data?.count === 0 && !Object.hasOwn(fetch.data, "results")
     && fetch.data.next_page_url == null && [undefined, null, 0, 1].includes(fetch.data.total_pages);
   const results = empty ? [] : fetch.data?.results;
-  if (!Array.isArray(results)) throw new Error("Invalid Federal Register window structure");
+  if (!Array.isArray(results) || results.some(item => !item || typeof item !== "object"))
+    throw Object.assign(new Error("Invalid Federal Register window structure"), {status:fetch.status});
   const documents = results.map((item) => {
     const agencies = Array.isArray(item.agencies) ? item.agencies.map((agency) => agency.name).filter(Boolean) : [];
     const domains = [{ domain: "politics", confidence: 0.9 }];
@@ -443,11 +478,17 @@ async function fetchFederalRegister({ source, http, catchup, now }) {
   const pages = finiteInteger(fetch.data.total_pages);
   const count = documents.length;
   const expected = total === null ? null : Math.max(0, Math.min(40, total - (page-1)*40));
+  const continuation = federalContinuation(fetch.data.next_page_url, url, page);
   const more = !!fetch.data.next_page_url || (pages !== null && pages > page)
     || (total !== null ? page*40 < total : pages === null && count >= 40);
   return windowResult(result, catchup, {
-    total, next: more ? page+1 : null,
-    invalid: (expected !== null && expected !== count) || (more && count !== 40)
+    total, next: more ? page+1 : null, cursor:continuation.cursor,
+    invalid: Boolean(continuation.invalid) || (expected !== null && expected !== count) || (more && count !== 40)
+      || (total !== null && pages !== null && (total ? pages !== Math.ceil(total/40) : pages > 1))
+      || (total !== null && more !== (page*40 < total))
+      || (catchup?.mode === "window" && (!Number.isSafeInteger(fetch.data.count)
+        || results.some(item => !/^\d{4}-\d\d-\d\d$/.test(item.publication_date)
+          || item.publication_date < catchup.from.slice(0,10) || item.publication_date > catchup.to.slice(0,10))))
       || (page > 1 && total !== null && total < (page-1)*40) || result.documents.length !== count
       || results.some(item => !item.document_number)
   });

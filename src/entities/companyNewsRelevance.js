@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cleanText } from "../core/utils.js";
 import { normalizeEntityText } from "./normalize.js";
 
@@ -10,7 +11,24 @@ const commonWords = new Set("世界 統一 大同 中華 南亞 東方 中國 �
 const issuerCue = /^(?:股價|股票|股利|股息|股東|股臨會|股漲|股跌|股轉|法說|董事|董座|總經理|執行長|創辦人|財報|營收|獲利|毛利|每股|盈餘|配息|除權|除息|增資|減資|庫藏股|盤中|收盤|漲停|跌停|漲逾|跌逾|擴產|擴廠|接單|訂單|出貨|投資|宣布|宣佈|發布|發表|推出|研發|攜手|聯手|進軍|參展|出席|參加|回應|證實|澄清|否認|暫停|看好|看旺|拿下|取得|簽約|併購|收購|Q[1-4]|EPS|ADR|[0-9]+月營收|第[一二三四1-4]季)/i;
 const contextCue = /(?:財報|個股|焦點股|熱門股|概念股|集團|子公司|供應商|代工廠|大廠|晶圓廠|面板廠|品牌廠|航運股|買超|賣超|調升|調降|加碼|持有|看好|點名|入股|收購|投資|攜手|聯手|轉單|董事長|董事會)[\s》」】︰:、]*$/u;
 
+// Some official short names also denote a metropolitan area. Keep a
+// second issuer occurrence or explicit ticker even in a weather story.
+export const metroAliases = ["台北","桃園","台中","台南","高雄","新竹"].map(city => "大" + city);
+export function metropolitanUsage(title, name) {
+  if (!title || !metroAliases.includes(name)) return false;
+  const parts = title.normalize("NFKC").split(name);
+  if (parts.length < 2) return false;
+  const weather = /氣象|氣溫|低溫|降雨|大雨|陣雨|偶雨|晴時|陰天|冷氣團|冷空氣|季風|寒流|颱風|降溫|高溫特報/;
+  return parts.slice(1).every((after, i) => {
+    if (/^\s*\(\s*\d{4,6}\s*\)/.test(after) || /\(\d{4,6}\)\s*$/.test(parts[i])) return false;
+    if (/^(?:地區|都會區|生活圈|都會圈|盆地|山區|市區|沿海|近郊)/.test(after)) return true;
+    return weather.test(title) && /^(?:[、及與和，, \s]|今|明|有|轉|降|氣溫|高溫|低溫|雨|冷|$)/.test(after) &&
+      !issuerCue.test(after.trimStart()) && !contextCue.test(parts[i]);
+  });
+}
+
 function nameEvidence(text, name, row, names) {
+  if (metropolitanUsage(text, name)) return null;
   let start = -1;
   while ((start = text.indexOf(name, start + 1)) >= 0) {
     const before = text.slice(0, start), after = text.slice(start + name.length);
@@ -26,6 +44,11 @@ function nameEvidence(text, name, row, names) {
     }
     if (shadowed) continue;
     if (/(受邀|參加|出席|參與)$/.test(before) && /^(?:券|證券)?(?:所)?(?:舉辦|主辦|召開)/.test(after)) continue;
+    // A convening action and a named corporate meeting establish an issuer
+    // even when the date or fiscal period separates the two.
+    if (/(?:^|【公告】|[：:])$/u.test(before.trimEnd()) &&
+        /^\s*(?:將|擬|預計)?召開[0-9０-９年月日度第季次上半下.\/\s-]{0,16}(?:法人說明會|法說會|董事會|股東(?:常|臨時)?會)/u.test(after))
+      return "issuer_context";
     if (commonWords.has(name)) {
       if (/^(?:法說會|董事長|股東會|股價|月營收|除息|漲停|跌停|股份有限公司)/.test(after)) return "issuer_context";
       continue;
@@ -47,7 +70,8 @@ function nameEvidence(text, name, row, names) {
 
 export function buildPublisherMatcher(store, sourceId = "cna-finance") {
   const rows = store.db.prepare(
-    "SELECT a.alias, t.scope, t.normalized_value symbol, r.from_entity_id issuer FROM entity_aliases a " +
+    "SELECT a.alias, t.scope, t.normalized_value symbol, r.from_entity_id issuer, " +
+    "a.valid_from af,a.valid_to at_end,r.valid_from rf,r.valid_to rt,t.valid_from tf,t.valid_to tt FROM entity_aliases a " +
     "JOIN entity_relations r ON r.from_entity_id=a.entity_id AND r.status='active' AND r.relation_type='listed_as' " +
     "JOIN entity_identifiers t ON t.entity_id=r.to_entity_id AND t.namespace='ticker' AND t.status='active' " +
     "WHERE a.status='active' AND t.scope IN ('TWSE','TPEX') AND a.source_id=t.source_id"
@@ -58,7 +82,7 @@ export function buildPublisherMatcher(store, sourceId = "cna-finance") {
     names.set(row.alias, names.has(row.alias) ? null : row);
   }
   if (!names.size) return null;
-  return title => {
+  const matchTitle = title => {
     const text = cleanText(title, 1000).normalize("NFKC");
     const hints = [];
     for (const [name, row] of names) {
@@ -68,11 +92,17 @@ export function buildPublisherMatcher(store, sourceId = "cna-finance") {
       const identifier = { namespace: "ticker", authority: row.scope, scope: row.scope, value: row.symbol };
       if (store.resolveStockNewsIdentity(row.scope, row.symbol).stock?.company_id !== row.issuer) continue;
       if (hints.some(hint => hint.identifier.scope === row.scope && hint.identifier.value === row.symbol)) continue;
-      hints.push({ identifier, matched_text: name, role: "mentioned", confidence: evidence.startsWith("issuer_") ? 0.8 : 0.9,
+      hints.push({ identifier, company_id: row.issuer, matched_text: name, role: "mentioned", confidence: evidence.startsWith("issuer_") ? 0.8 : 0.9,
         provenance: { source_id: sourceId, validator: "publisher-title-v2", matches: [{ field: "title", text: name, kind: evidence }] } });
     }
     return hints;
   };
+  // A change in the effective catalogue (including a formerly unique name
+  // becoming ambiguous) needs a new pass. Snapshot timestamps alone do not.
+  matchTitle.revision = createHash("sha256").update(JSON.stringify(
+    ["publisher-review-3", [...names].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)]
+  )).digest("hex");
+  return matchTitle;
 }
 
 export function buildTargetIdentityContext(store, target) {
@@ -123,7 +153,7 @@ export function relevanceMetadata(item, target, identity) {
     entity_hint_retractions: [{ source_id: NEWS_SOURCE, target_scope: scope }],
     target_relevance: { [scope]: result },
     entity_hints: result.status === "matched" ? [{ role: "mentioned", confidence: 0.9,
-      identifier: { ...target.identifier }, method: "content_identity_match",
+      identifier: { ...target.identifier }, company_id: identity.company_id, method: "content_identity_match",
       matched_text: result.matches.map(match => match.text).join("; "),
       provenance: { source_id: NEWS_SOURCE, target_scope: scope, validator: NEWS_MATCH_VERSION, matches: result.matches }
     }] : []

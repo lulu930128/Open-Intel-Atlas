@@ -1,3 +1,4 @@
+import { contentHash } from "../../core/utils.js";
 import { createSourceResult } from "../../atlasContracts.js";
 import { parseFeedItems, readTag } from "../../atlasParsers.js";
 import { createIntelDocument, dedupeDocuments } from "../../documents/normalize.js";
@@ -18,17 +19,30 @@ function instant(day, clock) {
   return candidates.length === 1 ? new Date(candidates[0]).toISOString() : null;
 }
 
-function halt(source, item, now) {
+// A whole-second notice and a fractional halt in that same second overlap.
+// Preserve both clocks as published, never advance an earlier second.
+function validNotice(clock, stamp, at) {
+  return !clock || (stamp && (stamp >= at || (clock.length === 8 && stamp.slice(0,19) === at.slice(0,19))));
+}
+
+function halt(source, item, now, rejected) {
   const field = key => readTag(item.raw, "ndaq:" + key);
   const symbol = field("IssueSymbol"), market = field("Market"), reason = field("ReasonCode");
   const at = instant(field("HaltDate"), field("HaltTime"));
-  if (!at || at > now || !/^[A-Z0-9. $/^+-]{1,24}$/.test(symbol) || !market || !reason) return undefined;
+  // A trailing "=" is part of some exchange symbols. Preserve it in the
+  // identity and do not use this feed to resolve an equity listing.
+  if (!/^(?=.{1,24}$)(?=.*[A-Z0-9])[A-Z0-9. $/^+-]+=?$/.test(symbol) || !market || !reason)
+    return rejected("invalid_halt_identity");
+  if (!at || at > now) return rejected("invalid_halt_clock");
   const date = field("ResumptionDate");
   const quote = field("ResumptionQuoteTime"), trade = field("ResumptionTradeTime");
   const quoteAt = instant(date, quote), tradeAt = instant(date, trade);
-  if ((quote && (!quoteAt || quoteAt < at)) || (trade && (!tradeAt || tradeAt < at))) return undefined;
+  if (!validNotice(quote, quoteAt, at) || !validNotice(trade, tradeAt, at))
+    return rejected("invalid_resumption_clock");
   const key = ["nasdaq-halt", market, symbol, at].join(":");
   const details = { market, symbol, reason, halted_at: at, resumption_date_et: date || null,
+    ...(quoteAt && quoteAt < at && { quote_precision: "second" }),
+    ...(tradeAt && tradeAt < at && { trade_precision: "second" }),
     resumption_quote_at: quoteAt, resumption_trade_at: tradeAt, issue_name: field("IssueName") };
   return createIntelDocument(source, {
     externalId: key, eventKey: key, eventTypeCandidate: "finance.trading_halt",
@@ -58,18 +72,44 @@ export const nasdaqHalts = {
     const finishedAt = now();
     if (response.status === 304) return createSourceResult({ source, startedAt, finishedAt, fetches: response,
       counts: { upstream_item_count: null }, completeness: { status: "unknown" }, warnings: ["not_modified_reuses_prior_feed"] });
-    const count = readTag(response.data, "ndaq:numItems");
-    const items = parseFeedItems(response.data);
-    if (!/<rss\b/i.test(response.data) || !/^\d+$/.test(count) || Number(count) !== items.length) {
-      throw new Error("Invalid Nasdaq trade halt feed or item count");
-    }
-    const rows = items.map(item => halt(source, item, finishedAt));
-    const failed = rows.filter(row => !row).length;
-    if (failed && failed === items.length) throw new Error("No valid Nasdaq halt identities or times");
-    const documents = dedupeDocuments(rows);
-    return createSourceResult({ source, startedAt, finishedAt, fetches: response, documents,
-      counts: { upstream_item_count: items.length, processed_item_count: documents.length,
-        failed_count: failed, intentionally_skipped_count: items.length - documents.length - failed },
-      warnings: failed ? ["invalid_halt_identity_or_clock"] : [] });
+    return parseHalts(source, response, startedAt, finishedAt);
+  },
+  // The collector owns the offline missing-ID check and persistence. Only
+  // accept a complete, digest-verified capture from this exact feed.
+  replayPublisher({ source, now }, { db, rawId }) {
+    const row = db.prepare(`SELECT r.fetched_at,f.payload_text,r.payload_digest,r.content_type
+      FROM raw_fetch_records r JOIN raw_fetches f ON f.id=r.id JOIN source_runs s ON s.id=r.source_run_id
+      WHERE r.id=? AND r.source_id=? AND r.request_url=? AND r.http_status=200 AND r.payload_truncated=0
+        AND s.trigger_kind!='publisher_replay' AND s.source_id=r.source_id`).get(rawId, source.id, feed);
+    if (!row?.payload_text || contentHash(row.payload_text) !== row.payload_digest ||
+        !Number.isFinite(Date.parse(row.fetched_at)) || row.fetched_at > now()) throw Error("Invalid Nasdaq halt archive");
+    const result = parseHalts(source, { url: feed, status: 200, contentType: row.content_type,
+      rawPayload: row.payload_text, data: row.payload_text }, row.fetched_at, row.fetched_at);
+    if (result.counts.failed_count || result.counts.intentionally_skipped_count) throw Error("Incomplete Nasdaq halt archive");
+    result.warnings.push("archive_replay:" + rawId);
+    return result;
   }
 };
+
+function parseHalts(source, response, startedAt, finishedAt) {
+  const count = readTag(response.data, "ndaq:numItems");
+  const items = parseFeedItems(response.data);
+  if (!/<rss\b/i.test(response.data) || !/^\d+$/.test(count) || Number(count) !== items.length) {
+    throw new Error("Invalid Nasdaq trade halt feed or item count");
+  }
+  const issues = new Set();
+  const rejected = reason => { issues.add(reason); };
+  const rows = items.map(item => halt(source, item, finishedAt, rejected));
+  const failed = rows.filter(row => !row).length;
+  if (failed && failed === items.length) {
+    const error = new Error("No valid Nasdaq halt identities or times");
+    error.rejectedFeed = createSourceResult({ source, startedAt, finishedAt, fetches: response,
+      counts: { upstream_item_count: items.length, failed_count: failed }, warnings: [...issues] });
+    throw error;
+  }
+  const documents = dedupeDocuments(rows);
+  return createSourceResult({ source, startedAt, finishedAt, fetches: response, documents,
+    counts: { upstream_item_count: items.length, processed_item_count: documents.length,
+      failed_count: failed, intentionally_skipped_count: items.length - documents.length - failed },
+    warnings: [...issues] });
+}

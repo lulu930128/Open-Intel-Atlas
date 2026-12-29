@@ -1,4 +1,5 @@
 import test from "node:test";
+import { sourceQuality } from "../src/atlasApi.js";
 import assert from "node:assert/strict";
 import { openAtlasStore } from "../src/atlasStore.js";
 import { buildSourceRegistry } from "../src/atlasSourceRegistry.js";
@@ -25,7 +26,7 @@ function fixture(t) {
   const api=timelineCapabilities({store},()=>now);
   const page=(scope={})=>api.timeline({reader:true,...scope});
   const watch=async filters=>(await api.saveWatch({method:"POST",body:{filters,name:"reader",muted:false}})).item.id;
-  return {db,page,watch,api,add};
+  return {store,db,page,watch,api,add};
 }
 
 test("daily developments survive different publishers, filters, counts, saved and opened scopes",async t=>{
@@ -149,7 +150,7 @@ test("same-day alerts with matching headlines lack dispatch evidence when the le
 });
 
 test("canonical event and lead share a wire, keep distinct IDs and all matched evidence",async t=>{
-  const {db,page,add,watch}=fixture(t);
+  const {db,page,add,watch,api}=fixture(t);
   const title="外交部：台灣管轄東部海域逾70年 中國破壞區域安全";
   const lead=add(1,title);
   const eventDoc=add(2,title,1,{summary:"（中央社記者北部報導）外交部說明台灣管轄東部海域，呼籲維護區域安全。"});
@@ -162,16 +163,28 @@ test("canonical event and lead share a wire, keep distinct IDs and all matched e
   await watch({q:"外交部"});
   assert.equal(page({watchId:"all",countsOnly:true}).watchCounts[0].total,2);
   assert.equal(page({savedIds:["e"]}).items[0].documentId,eventDoc);
+  assert.equal(page({savedIds:[eventDoc]}).items[0].id,eventDoc);
+  assert.equal(page({excludeIds:[eventDoc]}).items[0].id,lead);
   assert.equal(page({excludeIds:["e"]}).items[0].id,other);
   assert.equal(page({excludeIds:[lead]}).items[0].id,other);
   const first=page({limit:1});
   assert.equal(first.items[0].id,lead);
   assert.equal(first.items[0].relatedReports[0].documentId,eventDoc);
+  const detail=api.timelineDetail({documentId:lead});
+  assert.deepEqual(detail.storyTimeline.map(step=>step.documentId),[eventDoc,lead]);
+  assert.equal(detail.storyTimeline[1].role,"reprint");
+  const raw=page({grouping:"reports",limit:1});
+  assert.equal(raw.total,3);
+  assert.throws(()=>page({cursor:raw.nextCursor}),{status:400});
+  const next=page({grouping:"reports",cursor:raw.nextCursor});
+  assert.deepEqual(next.items.map(row=>row.id),[eventDoc,other]);
+  assert.ok(next.items.every(row=>!row.relatedReports));
   assert.equal(page({cursor:first.nextCursor,limit:1}).items[0].id,other);
   assert.equal(page({mode:"events"}).items[0].id,"e");
   db.exec("UPDATE events SET lifecycle='cancelled'");
   assert.throws(()=>page({cursor:first.nextCursor,limit:1}),{status:409});
   assert.equal(page().items[0].relatedReports,undefined);
+  assert.equal(api.timelineDetail({documentId:lead}).storyTimeline.length,1);
 });
 test("official identifiers partition legacy event fan-in without bypassing lifecycle or personal scopes",async t=>{
   const store=openAtlasStore(":memory:"),db=store.db;
@@ -224,4 +237,63 @@ test("official identifiers partition legacy event fan-in without bypassing lifec
     assert.throws(()=>page({cursor:first.nextCursor}),{status:409});
     db.exec("UPDATE events SET lifecycle='ongoing'");
   }
+});
+
+test("quality distinguishes missing polls from a fresh 304 and hides private documents", t=>{
+  const {db,add}=fixture(t);
+  const first=add(2,"台北捷運宣布加班車");
+  add(1,"內部公告",0,{rawMetadata:{rights:{usage_context:"personal_noncommercial"}}});
+  rebuildBatch(db);
+  db.prepare("UPDATE source_runs SET status='success',http_status=304,not_modified=1,finished_at=?").run(now);
+  const source={id:"ltn-latest",enabled:true,cadence_ms:60000,health:{expected_next_at:now},media_policy:{}};
+  const writes=db.prepare("SELECT total_changes() n");
+  const before=writes.get().n;
+  sourceQuality(db,[source],"unreviewed",now);
+  assert.equal(source.quality.activity,"unchanged");
+  assert.equal(source.quality.runs[0].issue,null);
+  assert.equal(source.quality.sample.size,1);
+  assert.equal(source.quality.sample.documentId,first);
+  assert.equal(source.quality.history.state,"unknown");
+  sourceQuality(db,[source],"unreviewed","2026-10-15T14:00:00.000Z");
+  assert.equal(source.quality.activity,"stalled");
+  assert.equal(writes.get().n,before);
+});
+
+test("two original Stories, separate event journals, one reversible Reader relationship",async t=>{
+  const {store,db,page,watch,api,add}=fixture(t);
+  const ids=[add(1,"台鐵新自強號柳營站出軌 運安會立案調查"),
+    add(2,"台鐵新自強號柳營站出軌 上午恢復雙線通車",1)];
+  rebuildBatch(db);
+  const stories=ids.map((id,i)=>{
+    const doc=db.prepare("SELECT * FROM documents WHERE id=?").get(id);
+    const story=store.createStory(doc,"test","1",now);
+    store.linkDocumentToStory(story,id,1,true,now);
+    const event="event:"+i;
+    db.prepare(`INSERT INTO events(id,event_type,title,primary_domain,lifecycle,verification_status,event_severity,confidence,
+      first_seen_at,last_updated_at,geo_scope,derivation_method,derivation_version,created_at,updated_at,publication_status)
+      VALUES(?,'sample','event','politics','ongoing','single_source','low',1,?,?,'global','test','1',?,?,'published')`).run(event,now,now,now,now);
+    db.prepare("INSERT INTO event_evidence VALUES(?,?,'reporting',1,1)").run(event,id);
+    const state={id:event,primary_domain:"politics",verification_status:"single_source",event_severity:"low",evidence_ids:[id],entity_ids:[]};
+    store.recordStoryUpdate(story,null,state,now);
+    if (i===0) store.recordStoryUpdate(story,state,{...state,verification_status:"corrected"},now);
+    return story;
+  });
+  await watch({q:"柳營"});
+  assert.equal(page({watchId:"all",countsOnly:true}).watchCounts[0].total,1);
+  assert.equal(page({watchId:"all"}).total,1);
+  assert.equal(page({grouping:"reports"}).total,2);
+  assert.deepEqual(page().items[0].relatedReports.map(i=>i.documentId),[ids[1]]);
+  for(const [i,story] of stories.entries()) {
+    const links=api.storyWithRelations(story).related_stories;
+    assert.equal(links.length,1);
+    assert.equal(links[0].related_story_id,stories[1-i]);
+    assert.equal(links[0].rule_version,122904);
+    const timeline=api.timelineDetail({documentId:ids[i]}).storyTimeline;
+    assert.deepEqual(timeline.map(step=>step.sequence),[1,2,3]);
+    assert.equal(timeline[1].role,"correction");
+    assert.equal(timeline[1].version,2);
+  }
+  db.exec("UPDATE sources SET enabled=0 WHERE id='cna-world'");
+  assert.equal(api.storyWithRelations(stories[0]).related_stories,undefined);
+  assert.equal(api.timelineDetail({documentId:ids[0]}).storyTimeline.length,2);
 });

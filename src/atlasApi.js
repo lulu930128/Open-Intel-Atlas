@@ -1,4 +1,6 @@
-import { projectRecordMedia } from "./documents/media.js";
+import { historyAssessment, runIssue } from "./atlasRecovery.js";
+import { readerEventGate, unpack } from "./documents/readerIndex.js";
+import { applyEffectiveMediaPolicy, projectMedia, projectRecordMedia } from "./documents/media.js";
 import { APP_NAME, APP_VERSION } from "./config.js";
 import { DOMAIN_DEFINITIONS, DOMAIN_IDS } from "./atlasDomains.js";
 import { ApiError, CapabilityError, CONSUMER_CONTRACT_VERSION } from "./contracts/consumer.js";
@@ -132,6 +134,9 @@ export async function handleV1Api(request, response, requestUrl, context) {
       }));
     }
     const sources = context.store.listSources();
+    if (requestUrl.searchParams.get("quality")==="1") {
+      sourceQuality(context.store.db,sources,context.config?.contentUsageContext||"unreviewed",new Date().toISOString());
+    }
     return sendV1Json(response, {
       data: domain ? sources.filter((source) => source.domains.includes(domain)) : sources,
       collector: context.collector.status()
@@ -173,7 +178,7 @@ export async function handleV1Api(request, response, requestUrl, context) {
   if (request.method === "GET" && storyId !== null) {
     const profile = optional(requestUrl.searchParams.get("profile"));
     if (profile) return sendJson(response, context.capabilities.storyGet({ story_id: storyId, profile }));
-    return sendResource(response, context.store.getStory(storyId), "story", context);
+    return sendResource(response, context.capabilities.storyWithRelations(storyId), "story", context);
   }
 
   if (request.method === "GET" && pathname === "/api/v1/events") {
@@ -603,4 +608,50 @@ function parseDomain(value) {
 function isLoopbackRequest(request) {
   const address = request.socket?.remoteAddress || "";
   return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
+
+
+// Bound reads by source, not by the size of the archive. Expose counts and
+// safe IDs only. A delivery sample cannot prove historical continuity.
+export function sourceQuality(db,sources,usage,now) {
+  const runs=db.prepare(`SELECT * FROM source_runs WHERE source_id=? AND finished_at IS NOT NULL
+    AND trigger_kind NOT IN ('issuer_history','publisher_replay') ORDER BY started_at DESC LIMIT ?`);
+  const gate=readerEventGate(now);
+  const sample=db.prepare(`WITH recent AS MATERIALIZED (
+    SELECT id FROM documents INDEXED BY idx_documents_source_time WHERE source_id=? ORDER BY observed_at DESC LIMIT 16
+  ) SELECT m.*,p.document_id,p.source_id,p.categories,p.direct,p.related,p.sort_at,f.failed_at
+    FROM recent d CROSS JOIN reader_rows p INDEXED BY reader_document ON p.document_id=d.id
+    LEFT JOIN document_media m ON m.document_id=d.id AND m.source_id=p.source_id AND m.is_representative=1
+    LEFT JOIN media_failure f ON f.media_id=m.id
+    WHERE p.version=(SELECT version FROM topic_build WHERE active=1) AND p.eligible=1
+      AND (p.usage_context IS NULL OR p.usage_context=?) AND p.sort_at<=? AND ${gate.sql}
+      AND NOT EXISTS(SELECT 1 FROM topic_changes WHERE version=p.version AND document_id=d.id AND prior IS NULL)
+    ORDER BY p.sort_at DESC,p.document_id DESC`);
+  for (const source of sources) {
+    if (!source.enabled) continue;
+    const recent=runs.all(source.id,source.catchup_mode==="window" ? 12 : 3);
+    const last=recent[0],h=source.health;
+    const overdue=!h.running && Date.parse(h.expected_next_at)+Math.max(2*source.cadence_ms,120000)<Date.parse(now)
+      && !(Date.parse(h.backoff_until)>Date.parse(now));
+    const activity=overdue?"stalled":!last?"unknown":last.status!=="success"?last.status
+      :last.not_modified?"unchanged":!last.item_count?"no_items":last.inserted_count || last.updated_count?"updated":"unchanged";
+    const rows=sample.all(source.id,usage,now,...gate.values);
+    const stats={size:rows.length,categorized:0,located:0,candidates:0,displayable:0,failed:0,
+      latestAt:rows[0]?.sort_at??null,documentId:rows[0]?.document_id??null};
+    for (const row of rows) {
+      if (unpack(row.categories).length) stats.categorized++;
+      if (unpack(row.direct).length || unpack(row.related).length) stats.located++;
+      if (!row.url) continue;
+      stats.candidates++;
+      if (row.failed_at) stats.failed++;
+      if (row.display_policy!=="remote_embed") continue;
+      const media=projectMedia(applyEffectiveMediaPolicy(row,source.media_policy));
+      if (media?.display_policy==="remote_embed" && media.attribution?.trim()) stats.displayable++;
+    }
+    source.quality={history:historyAssessment(source,now,recent),activity,sample:stats,
+      runs:recent.slice(0,3).map(r=>({id:r.id,status:r.status,issue:runIssue(r),startedAt:r.started_at,
+        durationMs:r.duration_ms,httpStatus:r.http_status,upstream:r.upstream_item_count,documents:r.document_count,
+        inserted:r.inserted_count,updated:r.updated_count,failed:r.failed_count,excluded:r.intentionally_skipped_count,
+        delayMs:r.scheduled_for_at?Math.max(0,Date.parse(r.started_at)-Date.parse(r.scheduled_for_at)):null}))};
+  }
 }

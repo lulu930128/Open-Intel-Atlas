@@ -8,7 +8,7 @@ import {issuerPeriods,midnight,taipeiDay} from "../../entities/issuerPeriods.js"
 const api="https://mops.twse.com.tw/mops/api/t05st01";
 const kinds={"twse-material-info":["上市公司","sii"],"tpex-material-info":["上櫃公司","otc"]};
 const clean=s=>String(s??"").normalize("NFKC").replace(/\s/g,"");
-const valid=x=>{if(!x) throw Error("MOPS_IDENTITY_OR_RANGE_UNVERIFIED");};
+const valid=(x,detail)=>{if(!x) throw Object.assign(Error("MOPS_IDENTITY_OR_RANGE_UNVERIFIED"),{detail});};
 
 // Only compare a single layer of MOPS character references. Never transform
 // documents, emitted titles, source IDs or the archived response.
@@ -56,11 +56,13 @@ function verifyRepeats(db,job,extra,matched) {
     const bound=i=>String(1911+Number(range[i]))+"-"+range[i+1].padStart(2,"0")+"-"+range[i+2].padStart(2,"0");
     const start=bound(1),end=bound(4);
     valid([start,end].every(x=>Number.isFinite(Date.parse(x)) && new Date(x).toISOString().startsWith(x)));
+    // Never infer an unstated year rollover to close the issuer window.
+    valid(start<=end,"MOPS_REPEAT_PERIOD_UNVERIFIED");
     const local=doc=>new Date(Date.parse(doc.published_at)+28800000).toISOString();
     const day=local(d).slice(0,10);
     const anchors=matched.filter(a=>!a.serial && !a.entry && clean(a.title).endsWith(":"+subject) &&
       local(a).slice(0,10)<day && local(a).slice(0,10)>=start && /T07:00:0\d\.000Z$/.test(local(a)));
-    valid(anchors.length===1 && day<=end && /T07:00:0\d\.000Z$/.test(local(d)) && !used.has(day+"|"+subject));
+    valid(anchors.length===1 && day<=end && /T07:00:0\d\.000Z$/.test(local(d)) && !used.has(day+"|"+subject),"MOPS_REPEAT_PERIOD_UNVERIFIED");
     const anchor=proof(anchors[0]),row=proof(d);
     valid(["說明","符合條款","事實發生日"].every(k=>clean(row[k]) && row[k]===anchor[k]) &&
       (row["主旨 "]??row["主旨"])===(anchor["主旨 "]??anchor["主旨"]));
@@ -82,7 +84,7 @@ export async function issuerHistory(context,job,db) {
   catch(error) {
     if(!fetches.length||error.message!=="MOPS_IDENTITY_OR_RANGE_UNVERIFIED")throw error;
     return createSourceResult({source:context.source,fetches,documents:[],startedAt,finishedAt:context.now(),
-      status:"partial",completeness:{status:"unknown"},warnings:[error.message]});
+      status:"partial",completeness:{status:"unknown"},warnings:[error.message,error.detail].filter(Boolean)});
   }
 }
 
