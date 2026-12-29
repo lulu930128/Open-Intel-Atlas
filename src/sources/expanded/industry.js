@@ -1,3 +1,4 @@
+import { mitMediaPolicy } from "../news/academicMedia.js";
 import { readHeadlineFeed } from "./headlineFeed.js";
 
 // The same MIT story can appear in several topical feeds. Preserve its URL
@@ -14,7 +15,7 @@ const feeds = [
     homepage: "https://news.mit.edu/", docsUrl: "https://news.mit.edu/terms-of-use",
     feed: "https://news.mit.edu/rss/topic/" + slug, path: /^\/\d{4}\/[a-z0-9-]+$/i,
     sourceClass: "publisher", authorityClass: "primary_statement",
-    policy: "MIT News RSS index and publisher categories for personal reading. No story republication or images."
+    policy: "MIT News RSS index and publisher categories for personal reading. No story republication. Only MIT-credited RSS covers under CC BY-NC-ND."
   })),
   {
     id: "arm-newsroom", name: "Arm 晶片與運算架構", minutes: 90,
@@ -45,7 +46,8 @@ export const industrySources = feeds.map(feed => {
     documentType: def.authorityClass === "official" ? "official_statement" : "news",
     domains: ["technology"], countries: [def.country], languages: [def.language],
     homepage: def.homepage, docsUrl: def.docsUrl, attribution: def.publisher,
-    policyNote: def.policy + " Original headline, credit and link only. No automatic event confirmation.",
+    ...(def.id.startsWith("mit-") && {mediaPolicy:mitMediaPolicy}),
+    policyNote: def.policy + " Keep original headline, credit and link. No automatic event confirmation.",
     allowedContentUsageContexts: ["personal_noncommercial"], requiredConfig: [], defaultEnabled: true,
     cadenceMs: def.minutes * 60000, timeoutMs: 15000, catchupMode: "latest_only",
     coverage: {

@@ -1,12 +1,13 @@
 import { readHeadlineFeed } from "./headlineFeed.js";
 import { publisherMediaPolicy } from "../news/feedMedia.js";
+import { ministryMedia } from "../news/academicMedia.js";
 
 // One publisher key across editions, including the existing ltn-latest feed.
 const yonhap = {
   homepage: "https://www.yna.co.kr/", docsUrl: "https://www.yna.co.kr/rss/index",
   publisher: "연합뉴스", key: "yna.co.kr", country: "KR", language: "ko",
   path: /^\/view\/AKR\d+$/,
-  policy: "Personal RSS reading only. No republication, redistribution, adaptation or AI use."
+  policy: "Personal RSS reading only, including reviewed item images. No republication, redistribution, adaptation or AI use."
 };
 const ltn = {
   homepage: "https://news.ltn.com.tw/", docsUrl: "https://service.ltn.com.tw/RSS",
@@ -31,7 +32,7 @@ const feeds = [
     country: "TW", language: "zh-TW", official: true, section: "politics",
     homepage: "https://www.mol.gov.tw/", docsUrl: "https://www.mol.gov.tw/2578/2582/3271/",
     feed: "https://www.mol.gov.tw/1607/1632/1633/RssList", path: /^\/1607\/1632\/1633\/\d+\/$/,
-    policy: "RSS for reading only. Ministry statements do not establish the union's position.",
+    policy: "RSS for reading with reviewed official images. Ministry statements do not establish the union's position.",
     minutes: 3600 // RSS channel ttl is expressed in minutes.
   }
 ];
@@ -39,12 +40,13 @@ const feeds = [
 export const societySources = feeds.map(def => ({
   id: def.id, name: def.name, providerType: "rss", newsSection: def.section,
   mediaPolicy: publisherMediaPolicy(def.id),
+  ...(def.id === "tw-mol-press" && ministryMedia),
   sourceClass: def.official ? "official_feed" : "publisher",
   authorityClass: def.official ? "official" : "professional_media",
   documentType: def.official ? "official_statement" : "news",
   domains: def.section === "life" ? [] : ["politics"], countries: def.official ? [def.country] : [],
   languages: [def.language], attribution: def.publisher, homepage: def.homepage, docsUrl: def.docsUrl,
-  policyNote: def.policy + " Keep the original headline, credit and link only.",
+  policyNote: def.policy + " Keep the original headline, credit and link.",
   allowedContentUsageContexts: ["personal_noncommercial"], requiredConfig: [], defaultEnabled: true,
   cadenceMs: def.minutes * 60000, timeoutMs: 12000, catchupMode: "latest_only",
   coverage: { guarantee: "best_effort", notes: "Latest RSS. Headline changes only." },

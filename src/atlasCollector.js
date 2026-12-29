@@ -28,6 +28,7 @@ export function createCollector({ store, registry, http, config, logger = consol
       return { source_id: sourceId, status: "skipped", reason: "already_running" };
     }
 
+    let replay;
     const startedAt = nowIso();
     const runId = store.beginSourceRun(source, startedAt, options);
     if (!source.enabled) {
@@ -45,8 +46,20 @@ export function createCollector({ store, registry, http, config, logger = consol
       const archive = store.externalRaw?.status();
       if (archive && !archive.available) throw new Error(archive.reason);
       if (typeof beforeCollect === "function") await beforeCollect({ source });
+      // A pre-media 304 can never populate an item cover. Revalidate the feed
+      // once at its scheduled poll, then resume normal conditional requests.
+      let mediaRefresh=false;
+      if (store.db && /^(?:reviewed-reader-feed|mit-rss-credit)-v/.test(source.mediaPolicy?.version)
+          && !options.history && !replay) {
+        const last=store.db.prepare(`SELECT CASE WHEN json_valid(payload_text)
+          THEN json_extract(payload_text,'$.media_revision') END revision FROM raw_fetches
+          WHERE id=(SELECT f.id FROM raw_fetch_records f JOIN source_runs r ON r.id=f.source_run_id
+            WHERE f.source_id=? AND f.http_status=200 AND r.status IN ('success','partial')
+            ORDER BY f.fetched_at DESC LIMIT 1)`).get(source.id);
+        mediaRefresh=last?.revision!==source.mediaPolicy.version;
+      }
       const sourceHttp = conditionalHttpForSource(store, http, source.id,
-        () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial);
+        () => { responded = true; }, options.catchup?.mode === "window" || options.retryPartial || mediaRefresh);
       const sourceContext = { source, http: sourceHttp, config, catchup: options.catchup || null, now: nowIso };
       // The seven-day Developer feed validator predates snapshot ingestion.
       // Refresh it once, without deleting any validators or old receipts.

@@ -6,6 +6,7 @@ import { feedMedia, presidentMedia, presidentExcluded } from "./feedMedia.js";
 
 const president = "tw-president-office-news";
 const rss = /^(?:bbc-(?:business|world-rss)$|cna-|ltn-|yahoo-tw-|ttv-latest$)/;
+const feedSource = source => rss.test(source.id) || source.mediaPolicy?.allowed_origins?.includes("feed");
 const after = (now, ms) => new Date(Date.parse(now)+ms).toISOString();
 const fields = "d.id,d.source_id,d.external_id,d.canonical_url,d.raw_fetch_id,d.last_seen_at";
 
@@ -19,16 +20,17 @@ function decode(source,raw) {
   if (!raw || raw.payload_truncated || !raw.payload_text) return {reason:"raw_unavailable"};
   const text = raw.payload_text;
   if (raw.payload_digest && contentHash(text)!==raw.payload_digest) return {reason:"digest_mismatch"};
-  let items;
+  let items,revision;
   if (source.id===president) items=JSON.parse(text);
   else if (/^\s*\{/.test(text)) {
     const data=JSON.parse(text);
     if (data.representation!=="publisher_feed_metadata" || !data.items?.some(i=>i.media?.length))
       return {reason:"metadata_only"};
     items=data.items;
+    revision=data.media_revision;
   } else {
     // A channel icon does not establish an item image.
-    if (!/<(?:media:(?:content|thumbnail)|enclosure|img)\b|&lt;img\b/i.test(text)) return {reason:"feed_no_image"};
+    if (!/<(?:media:(?:content|thumbnail)|enclosure|img)\b|<link\s+[^>]*rel=["\x27]enclosure["\x27]|&lt;img\b/i.test(text)) return {reason:"feed_no_image"};
     items=parseFeedItems(text);
   }
   const byLink=new Map();
@@ -36,7 +38,7 @@ function decode(source,raw) {
     const url=canonicalizeUrl(source.id===president ? item.URL : item.link);
     if (url) byLink.set(url,byLink.has(url)?null:item);
   }
-  return {byLink};
+  return {byLink,revision};
 }
 
 // Never promote a stored candidate by editing its policy. Reconstruct the
@@ -45,7 +47,7 @@ export function recoverArchivedMedia(source,doc,read,now,cache=new Map()) {
   if (!source?.enabled) return {reason:"disabled"};
   const article=source.mediaArticleRule && source.mediaPolicy.default_display_policy==="remote_embed";
   if (source.id!==doc.source_id) return {reason:"wrong_source"};
-  if (source.id!==president && !rss.test(source.id))
+  if (source.id!==president && !feedSource(source))
     return {reason:article?"article_pending":"no_reviewed_origin"};
   if (!doc.raw_fetch_id) return {reason:"raw_unavailable"};
   let decoded=cache.get(doc.raw_fetch_id);
@@ -74,8 +76,8 @@ export function recoverArchivedMedia(source,doc,read,now,cache=new Map()) {
 export function createMediaRecovery(store,registry,http,options={}) {
   const db=store.db, cache=new Map();
   const sources=new Map(registry.all.map(s=>[s.id,s]));
-  const revision=contentHash(JSON.stringify(["media-1",...registry.all
-    .filter(s=>rss.test(s.id)||s.mediaArticleRule).map(s=>[s.id,s.enabled,s.mediaPolicy])]));
+  const revision=contentHash(JSON.stringify(["media-2",...registry.all
+    .filter(s=>feedSource(s)||s.mediaArticleRule).map(s=>[s.id,s.enabled,s.mediaPolicy])]));
   const records=db.prepare("SELECT r.id,r.source_id,r.payload_text,f.payload_digest,r.payload_truncated FROM raw_fetches r JOIN raw_fetch_records f ON f.id=r.id WHERE r.id=? AND r.source_id=?");
   const read=(id,sourceId)=>records.get(id,sourceId);
   // Business moved from RSS originals to compact metadata. Some documents
@@ -108,7 +110,24 @@ export function createMediaRecovery(store,registry,http,options={}) {
   const save=db.prepare("INSERT OR REPLACE INTO media_recovery VALUES(?,?,?,?,?)");
   const existing=db.prepare("SELECT * FROM document_media WHERE document_id=? AND source_id=? AND is_representative=1");
   const visible=(d,s)=>applyEffectiveMediaPolicy(existing.get(d.id,d.source_id),s.mediaPolicy)?.display_policy==="remote_embed";
-  const pending=db.prepare("SELECT reason FROM media_recovery WHERE document_id=?");
+  const pending=db.prepare("SELECT reason,checked_at,due_at,attempts FROM media_recovery WHERE document_id=?");
+  const failed=db.prepare(`SELECT 1 FROM document_media m JOIN media_failure f ON f.media_id=m.id
+    WHERE m.document_id=? LIMIT 1`);
+  function needsReplay(d,source) {
+    const row=pending.get(d.id);
+    if (!row) return true;
+    // Preserve stale-URL reports, leases and retry budgets. Only a newer
+    // source review can reopen terminal metadata from a previous policy.
+    if (row.due_at || !source.enabled || failed.get(d.id) ||
+        ["withdrawn","alternate","failed_terminal","browser_retry","await_fresh_feed"].includes(row.reason)) return false;
+    const policy=source.mediaPolicy;
+    if (row.attempts) return source.mediaArticleRule && policy?.default_display_policy==="remote_embed"
+      && row.checked_at<policy.reviewed_at
+      && ["article_not_authorized","article_no_image","article_invalid_metadata","changed_during_fetch"].includes(row.reason);
+    const prior=existing.get(d.id,d.source_id);
+    return prior ? prior.policy_version!==policy?.version || (prior.display_policy!=="remote_embed" &&
+      policy?.default_display_policy==="remote_embed") : row.checked_at<policy?.reviewed_at;
+  }
   const due=db.prepare(`SELECT ${fields},d.title,d.summary,d.raw_metadata_json,r.reason,r.attempts,r.due_at
     FROM media_recovery r INDEXED BY media_due CROSS JOIN documents d ON d.id=r.document_id
     LEFT JOIN media_throttle t ON t.source_id=d.source_id
@@ -122,11 +141,61 @@ export function createMediaRecovery(store,registry,http,options={}) {
     DO UPDATE SET next_at=max(next_at,excluded.next_at)`);
   const interrupted=new Map();
 
+  // A syndicated entry is usable only for a confirmed same-publisher
+  // observation of the exact document. Keep the owning feed and its raw ID.
+  let editionCheck=true;
+  const editions=db.prepare(`SELECT ${fields},d.title,d.published_at,o.source_id edition,o.raw_fetch_id original
+    FROM documents d CROSS JOIN document_observations o ON o.document_id=d.id
+    JOIN media_recovery r ON r.document_id=d.id
+    WHERE d.source_id IN ('yonhap-politics','yonhap-local','yonhap-society','yonhap-international')
+      AND d.publisher_key='yna.co.kr' AND d.external_id=d.canonical_url
+      AND o.discovered_url=d.canonical_url AND o.source_id<>d.source_id
+      AND o.observed_at>d.last_seen_at AND o.raw_fetch_id IS NOT NULL
+      AND json_extract(d.raw_metadata_json,'$.media_review') IS NULL
+      AND r.attempts=0 AND r.due_at IS NULL AND (r.reason IN ('metadata_only','edition_recheck') OR
+        (r.reason='edition_unmatched' AND r.checked_at<o.observed_at))
+      AND NOT EXISTS (SELECT 1 FROM document_media m LEFT JOIN media_failure f ON f.media_id=m.id
+        WHERE m.document_id=d.id AND (f.media_id IS NOT NULL OR m.policy_reason IS NOT 'Edition superseded'))
+      AND o.id=(SELECT z.id FROM document_observations z WHERE z.document_id=d.id
+        AND z.source_id LIKE 'yonhap-%' ORDER BY z.observed_at DESC,z.id DESC LIMIT 1)
+    LIMIT 32`);
+  function scanEditions(now) {
+    if (!editionCheck && !store.editionChanged) return false;
+    const batch=editions.all();
+    store.transaction(()=>{
+      for (const d of batch) {
+        const owner=sources.get(d.source_id),other=sources.get(d.edition);
+        const policy=owner?.mediaPolicy;
+        if (!owner?.enabled || !other?.enabled || !/^yonhap-(politics|local|society|international)$/.test(d.edition)
+            || owner.attribution!==other.attribution || !policy?.version ||
+            JSON.stringify(policy)!==JSON.stringify(other.mediaPolicy)) {
+          save.run(d.id,"edition_unmatched",0,null,now);
+          continue;
+        }
+        const result=recoverArchivedMedia(other,{...d,source_id:d.edition,raw_fetch_id:d.original},read,now,cache);
+        const decoded=cache.get(d.original), item=decoded?.byLink?.get(d.canonical_url);
+        if (!result.media?.length || decoded.revision!==policy.version ||
+            item?.link!==d.canonical_url || item.title!==d.title || !d.published_at || item.publishedAt!==d.published_at) {
+          save.run(d.id,"edition_unmatched",0,null,now);
+          continue;
+        }
+        const media=normalizeDocumentMedia(owner,feedMedia(owner,item),d.id,now);
+        if (!media.length) { save.run(d.id,"edition_unmatched",0,null,now); continue; }
+        store.upsertDocumentMedia(d.id,d.source_id,media,now,{archive:true});
+        db.prepare("INSERT OR REPLACE INTO media_original VALUES(?,?)").run(d.id,d.original);
+        save.run(d.id,visible(d,owner)?"edition_embed":"edition_candidate",0,null,now);
+      }
+    });
+    editionCheck=batch.length===32;
+    store.editionChanged=false;
+    return batch.length>0;
+  }
+
   function scan(now) {
+    if (scanEditions(now)) return true;
     if (!state.get(revision)) store.transaction(()=>{
-      // On a policy revision re-evaluate originals, keeping outstanding
-      // failures and article deadlines. Never reissue terminal OG requests.
-      db.exec("DELETE FROM media_recovery WHERE attempts=0 AND due_at IS NULL AND reason NOT IN ('failed_terminal','await_fresh_feed','alternate')");
+      // Revisit the cursor in small transactions, without deleting global
+      // results or reopening unchanged feeds on every policy revision.
       advance.run(revision,0);
     });
     let cursor=state.get(revision).last_row;
@@ -135,7 +204,7 @@ export function createMediaRecovery(store,registry,http,options={}) {
     const changes=[], start=performance.now();
     for (const d of batch) {
       const source=sources.get(d.source_id);
-      if (source && (rss.test(source.id)||source.mediaArticleRule) && !pending.get(d.id)) {
+      if (source && (feedSource(source)||source.mediaArticleRule) && needsReplay(d,source)) {
         let result=visible(d,source)?{reason:"already_visible"}:
           recoverArchivedMedia(source,d,read,now,cache);
         if (source.id==="bbc-business" && result.reason==="metadata_only")

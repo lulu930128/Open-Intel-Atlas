@@ -76,3 +76,7 @@ flowchart LR
 ### AI Reader
 
 [閱讀排序](../../src/documents/readerRanking.js) 由 timeline 在完成資格與分組後呼叫。readerIndex 沿用 reader_rows 並在 reader_reports 保存判斷依據。projection 與既有採集 worker 在處理正常待辦後，按 reader_repair 水位分批修正。讀取、私站與 Gateway 均不寫索引。來源清單及歷史能力見 [P1/P2](../agent-runs/AI-sources.md)。
+
+### 一般新聞閱讀與圖片
+
+[學研與機關圖像](../../src/sources/news/academicMedia.js) 提供 MIT RSS 與勞動部規則，沿用 feedMedia、mediaMetadata、mediaRecovery。reader_repair 122902 依排序鍵增量更新 eligible，回退由相同交易使用舊版 readerWriter。避免變更 topic 版本或回寫文件。

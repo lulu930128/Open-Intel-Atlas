@@ -2,7 +2,7 @@ import { requiresEventKey, storyIdentity } from "../atlasStories.js";
 import { reportAliases, reportKey, reportSet } from "./readerStories.js";
 import { readerFocusScore } from "../atlasNewsroom.js";
 import { readerGeo, readerPublisherCountry, companyEvidenceForTitle } from "./readerGeo.js";
-import { readerEligible, readerCategories, unmatchedCategories, readerAIFacets, isAiCandidate } from "./readerCategories.js";
+import { readerEligible, readerCategories, unmatchedCategories, readerAIFacets, readerGeneralFacets } from "./readerCategories.js";
 import { TOPIC_VERSION, unmatchedHeadlineTopics } from "../atlasTopics.js";
 import { briefCandidatePolicy } from "../atlasBriefSelector.js";
 
@@ -123,9 +123,15 @@ export function installReaderIndex(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS reader_repair (
     revision INTEGER PRIMARY KEY,direction TEXT NOT NULL,sort_at TEXT,document_id TEXT,
     scanned INTEGER NOT NULL DEFAULT 0,revisited INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0)`);
-  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(1229)").run().changes) {
+  const full=db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122902)").run().changes;
+  if (full) {
     db.prepare(`INSERT OR REPLACE INTO reader_repair(revision,direction,done)
-      VALUES(1229,'upgrade',NOT EXISTS(SELECT 1 FROM reader_rows WHERE version=?))`).run(TOPIC_VERSION);
+      VALUES(122902,'upgrade',NOT EXISTS(SELECT 1 FROM reader_rows WHERE version=?))`).run(TOPIC_VERSION);
+  }
+  if (db.prepare("INSERT OR IGNORE INTO reader_rules VALUES(122903)").run().changes) {
+    // A fresh full pass already uses the corrected rules. On an existing
+    // installation compare stored evidence and refresh only affected rows.
+    db.prepare("INSERT OR REPLACE INTO reader_repair(revision,direction,done) VALUES(122903,'upgrade',?)").run(+!!full);
   }
   for (const op of ["INSERT","DELETE","UPDATE"]) {
     const event=op==="DELETE"?"OLD":"NEW";
@@ -144,35 +150,43 @@ export function installReaderIndex(db) {
 // remain readable throughout and inserts are already written by current rules.
 export function readerRepairPending(db) {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_repair'").get() &&
-    !!db.prepare("SELECT 1 FROM reader_repair WHERE revision=1229 AND direction='upgrade' AND done=0").get();
+    !!db.prepare("SELECT 1 FROM reader_repair WHERE revision IN (122902,122903) AND direction='upgrade' AND done=0").get();
 }
 
 export function repairReaderRange(db,limit,refresh,{rollback=false}={}) {
   if (!db.isTransaction) throw new Error("Reader repair needs a transaction");
   if (rollback) {
     db.exec(`UPDATE reader_repair SET direction='rollback',sort_at=NULL,document_id=NULL,scanned=0,revisited=0,done=0
-      WHERE revision=1229 AND direction='upgrade'`);
+      WHERE revision=122902 AND direction='upgrade'`);
   }
-  const state=db.prepare("SELECT * FROM reader_repair WHERE revision=1229").get();
+  const state=rollback ? db.prepare("SELECT * FROM reader_repair WHERE revision=122902").get()
+    : db.prepare("SELECT * FROM reader_repair WHERE revision IN (122902,122903) ORDER BY done,revision LIMIT 1").get();
   if (state?.direction!==(rollback?"rollback":"upgrade")) throw new Error("Unexpected reader repair state");
   if (state.done) return state;
-  const rows=db.prepare(`SELECT r.document_id,r.sort_at,r.categories,r.source_id,p.title
-    FROM reader_rows r CROSS JOIN topic_projection p ON p.version=r.version AND p.document_id=r.document_id
-    WHERE r.version=? ${state.sort_at?"AND (r.sort_at,r.document_id)<(?,?)":""}
-    ORDER BY r.sort_at DESC,r.document_id DESC LIMIT ?`)
+  const rows=db.prepare(`SELECT sort_at,document_id,eligible FROM reader_rows
+    WHERE version=? ${state.sort_at?"AND (sort_at,document_id)<(?,?)":""}
+    ORDER BY sort_at DESC,document_id DESC LIMIT ?`)
     .all(TOPIC_VERSION,...(state.sort_at?[state.sort_at,state.document_id]:[]),limit);
+  const compare=state.revision===122903 && db.prepare(`SELECT p.source_id,p.title,k.reader_evidence
+    FROM topic_projection p LEFT JOIN reader_reports k USING(version,document_id)
+    WHERE p.version=? AND p.document_id=?`);
   let count=0;
-  for (const {document_id:id,source_id:source,title,categories} of rows) {
-    if (!categories.includes(",ai,") && !isAiCandidate(title,source)
-        && !companyEvidenceForTitle(title).length && !/[가-힣]|美企|美商|美國|韓國|\b(?:US|U\.S|South Korea|United States)\b/.test(title)) continue;
-    refresh(id);
+  for (const row of rows) {
+    if (!row.eligible) continue;
+    if (compare) {
+      const p=compare.get(TOPIC_VERSION,row.document_id);
+      const old=JSON.parse(p.reader_evidence||"{}").companyEvidence||[];
+      if (!(p.source_id==="tw-mol-press" && p.title?.includes("勞動部")) &&
+          JSON.stringify(old)===JSON.stringify(companyEvidenceForTitle(p.title))) continue;
+    }
+    refresh(row.document_id);
     count++;
   }
   const last=rows.at(-1) || state;
   const result=db.prepare(`UPDATE reader_repair SET sort_at=?,document_id=?,scanned=scanned+?,
-    revisited=revisited+?,done=? WHERE revision=1229 RETURNING *`)
-    .get(last.sort_at,last.document_id,rows.length,count,+(rows.length<limit));
-  if (rollback && result.done) db.exec("DELETE FROM reader_rules WHERE revision=1229");
+    revisited=revisited+?,done=? WHERE revision=? RETURNING *`)
+    .get(last.sort_at,last.document_id,rows.length,count,+(rows.length<limit),state.revision);
+  if (rollback && result.done) db.exec("DELETE FROM reader_rules WHERE revision IN (122902,122903)");
   return result;
 }
 
@@ -181,7 +195,7 @@ export function readerEvidence(db,version,id) {
       THEN json_extract(raw_metadata_json,'$.publisher_country') END country FROM documents WHERE id=?`).get(id);
   const publisherCountry=readerPublisherCountry(publisher?.source_id,publisher?.country);
   const details=db.prepare("SELECT 1 FROM sqlite_schema WHERE name='reader_reports'").get() && db.prepare("SELECT * FROM reader_reports WHERE version=? AND document_id=?").get(version,id)?.reader_evidence;
-  return {publisherCountry, aiLevel:null, aiEvidence:[], aiCategories:[], companyEvidence:[], ...JSON.parse(details || "{}")};
+  return {publisherCountry, categoryEvidence:[], aiLevel:null, aiEvidence:[], aiCategories:[], companyEvidence:[], ...JSON.parse(details || "{}")};
 }
 
 // Same-version correction. Revisit completed rows even during a partially
@@ -250,7 +264,10 @@ export function readerWriter(db) {
   return (version,id,revision,sort,doc,topics,day,existing,claims)=>{
     const input={...doc,...meta.get(id),day,claims};
     const ai=readerAIFacets(input,topics);
-    const categories=readerCategories(input,topics,ai);
+    const general=readerGeneralFacets(input);
+    const {categoryEvidence}=general;
+    const categories=readerCategories(input,topics,ai,general);
+    categories.push(...general.generalCategories);
     if (ai.aiLevel) categories.push(...ai.aiCategories,"ai_"+ai.aiLevel);
     const companyEvidence=companyEvidenceForTitle(input.title);
     const {directRegions,relatedRegions}=readerGeo({...input,companyEvidence});
@@ -259,7 +276,7 @@ export function readerWriter(db) {
     const origin=requiresEventKey(doc.sourceId) ? storyIdentity({id,source_id:doc.sourceId,event_key:input.eventKey}) : null;
     const signature=origin?null:reportKey(input);
     const linked=link.run(version,id,signature,origin,version,id);
-    const detail=ai.aiLevel || companyEvidence.length ? JSON.stringify({...ai,companyEvidence}) : null;
+    const detail=ai.aiLevel || companyEvidence.length || categoryEvidence.length ? JSON.stringify({...ai,companyEvidence,categoryEvidence}) : null;
     const changed=evidence.run(detail,version,id,detail);
     if (signature && linked.changes && pair.run(version,signature,version,signature,id).changes) {
       const rows=members.all(version,signature);

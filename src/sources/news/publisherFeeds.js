@@ -90,7 +90,7 @@ const sources = [
   { id: "samsung-semiconductors", name: "Samsung 半導體新聞室", domain: "technology", country: "KR", firstParty: true,
     publisher: "Samsung Electronics", homepage: "https://news.samsung.com/global/",
     docsUrl: "https://news.samsung.com/global/terms", feed: "https://news.samsung.com/global/category/products/semiconductors/feed",
-    minutes: 30, rights: "headline", policy: "Personal informational use. Original headline and link only." },
+    minutes: 30, rights: "headline", policy: "Personal informational use. Preserve headline, attribution, reviewed RSS image and link." },
   { id: "sk-hynix-newsroom", name: "SK hynix 新聞室", domain: "technology", country: "KR", firstParty: true,
     publisher: "SK hynix", homepage: "https://news.skhynix.com/en/", docsUrl: "https://news.skhynix.com/en/terms-of-use/",
     feed: "https://news.skhynix.com/en/feed/", minutes: 30, rights: "headline", defaultEnabled: false,
@@ -120,7 +120,7 @@ const sources = [
     publisher: "NVIDIA", publisherKey: "nvidianews.nvidia.com", homepage: "https://developer.nvidia.com/",
     docsUrl: "https://www.nvidia.com/en-us/about-nvidia/rss/", feed: "https://developer.nvidia.com/blog/feed/",
     atom: true, minutes: 60, rights: "headline", readerFeed: true,
-    policy: "Personal, non-commercial developer RSS. Original headline, credit and link only. Same publisher as NVIDIA Newsroom." },
+    policy: "Personal, non-commercial developer RSS. Original headline, featured image, credit and link. Same publisher as NVIDIA Newsroom." },
   { id: "voa-world", name: "美國之音國際新聞", domain: "politics", country: "US",
     publisher: "Voice of America", homepage: "https://www.voanews.com/", docsUrl: "https://www.voanews.com/p/5338.html",
     feed: "https://www.voanews.com/api/", minutes: 37, rights: "voa",
@@ -374,6 +374,7 @@ async function readFeed(def, { source, http, now, matchTitle, pendingVideos = []
   }
   const archive = {
     representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(response.data),
+    ...(source.mediaPolicy?.allowed_origins?.includes("feed") && {media_revision:source.mediaPolicy.version}),
     rss_item_count:items.length, replay_count:replay.length, evaluated_at:finishedAt,
     validation_version:1, counts, exceptions, reason_counts:Object.fromEntries(reasons),
     ...(international && {unresolved}),

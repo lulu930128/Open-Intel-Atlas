@@ -64,6 +64,7 @@ export async function readHeadlineFeed(def, { source, http, now }) {
   // XML can contain complete articles and media. Even the raw archive is metadata only.
   const archive = {
     representation: "publisher_feed_metadata", decoded_feed_sha256: contentHash(xml),
+    ...(source.mediaPolicy?.allowed_origins?.includes("feed") && {media_revision:source.mediaPolicy.version}),
     items: documents.map(d => ({ title: d.title, link: d.canonical_url, publishedAt: d.published_at,
       ...archivedFeedMedia(d),
       source_timestamp: d.raw_metadata.source_timestamp, ...(def.withCategories && { categories: d.raw_metadata.tags }), ...(d.author && { author: d.author }) }))

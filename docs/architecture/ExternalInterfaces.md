@@ -393,3 +393,9 @@ R4 timeline Page 的 `coverage.scope=reader_page`。category 為請求指定值�
 [訂閱及授權](../agent-runs/AI-sources.md) · [分類、地域與增量回復](../agent-runs/AI-reader.md)
 
 推薦續頁按台北日定位，以當日排序依據摘要及末筆作為錨點。只在首次或 epoch 變更時核對完整匹配集合與總數。每頁僅展開需要的完整日期，跨日仍用全域事件代表。舊推薦游標需重新整理，最新模式沿用原游標。收藏傳 items[].id（事件或文件身分），documentId 用於文件詳情。
+
+### 閱讀分類與新聞圖片
+
+timeline 與 timelineDetail 共用 categoryEvidence，每項為 {field:"title",term,category}。term 取自 NFKC 標題。沿用 categories 交集與既有主題證據，新增 health、policy、local、justice、transport、education、culture、industry。地理沿用 directRegions、relatedRegions、publisherCountry。無時間篩選仍保留全量，AI 推薦與最新契約不變。
+
+代表圖僅限同篇、啟用來源、有效政策與署名。失敗回報仍綁定 documentId、mediaId、urlHash。候選與撤回圖不交給前端。訂閱權限與官方來源見 [來源政策](../guides/sources-and-media.md)。

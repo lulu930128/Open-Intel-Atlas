@@ -1,3 +1,5 @@
+import { mitFeedMedia } from "./academicMedia.js";
+
 // These terms cover the publisher's own RSS presentation, not article-page
 // harvesting. A new host or a changed format needs separate review.
 const reviews = {
@@ -23,6 +25,55 @@ const reviews = {
   }
 };
 
+// Private feed reading only. These paths are intentionally narrower than
+// the CDN: Yonhap, for instance, also carries AP, AFP, Reuters and EPA images.
+const yonhap = {
+  terms: "https://www.yna.co.kr/rss/index", host: "img.yna.co.kr",
+  article: /^https:\/\/www\.yna\.co\.kr\/view\/AKR\d{17}$/,
+  image(url, entry, article) {
+    if (entry.role !== "main" || (entry.mimeType || entry.mime_type) !== "image/jpeg") return false;
+    const path = url.pathname;
+    if (/^\/photo\/cms\/\d{4}\/\d\d\/\d\d\/\d\d\/PCM\d{17}_P2\.jpg$/.test(path)
+      || /^\/photo\/yna\/YH\/\d{4}\/\d\d\/\d\d\/PYH\d{19}_P2\.jpg$/.test(path)) return true;
+    const id = /^\/etc\/inner\/KR\/\d{4}\/\d\d\/\d\d\/(AKR\d{17})_\d\d_i_P2\.jpg$/.exec(path)?.[1];
+    return Boolean(id && article.pathname === "/view/" + id);
+  },
+  reason: "Personal Yonhap RSS only. Credit 연합뉴스 with original headline and link. Display YH photo desk JPEGs only. No third-party, composite or video covers, redistribution or AI reuse."
+};
+const feedRules = {
+  "samsung-semiconductors": {
+    terms: "https://news.samsung.com/global/terms", host: "img.global.news.samsung.com",
+    article: /^https:\/\/news\.samsung\.com\/global\/[a-z0-9-]+\/?$/,
+    image: (url,entry) => entry.role === "main" &&
+      /^\/global\/wp-content\/uploads\/\d{4}\/\d\d\/\d{8}\/Samsung[-_][\w.-]+\.(?:jpe?g|png)$/i.test(url.pathname),
+    reason: "Personal, informational, non-commercial reading of Samsung Newsroom media. Retain notices, credit and article link."
+  },
+  "nvidia-developer": {
+    terms: "https://www.nvidia.com/en-us/about-nvidia/rss/", host: "developer-blogs.nvidia.com",
+    article: /^https:\/\/developer\.nvidia\.com\/blog\/[a-z0-9-]+\/?$/,
+    image: (url, entry) => entry.role === "main" &&
+      /^\/wp-content\/uploads\/\d{4}\/\d\d\/[\w.-]+\.(?:jpe?g|png|webp)$/i.test(url.pathname),
+    reason: "Personal, non-commercial RSS reading only. Use the unchanged featured image in NVIDIA's Atom summary with credit and link."
+  },
+  "google-research": {
+    terms: "https://policies.google.com/terms", host: "storage.googleapis.com", candidate: true,
+    article: /^https:\/\/research\.google\/blog\/[a-z0-9-]+\/?$/,
+    image: (url, entry) => entry.role === "thumbnail" &&
+      /^\/gweb-research2023-media\/original_images\/[\w.%-]+\.(?:gif|jpe?g|png|webp)$/i.test(url.pathname),
+    reason: "Google Research RSS thumbnail metadata. No verified right to embed individual works."
+  },
+  "google-deepmind": {
+    terms: "https://policies.google.com/terms", host: "lh3.googleusercontent.com", candidate: true,
+    article: /^https:\/\/deepmind\.google\/blog\/[a-z0-9-]+\/?$/,
+    image: (url, entry) => entry.role === "thumbnail" && /^\/[\w-]{32,}=[\w-]+$/.test(url.pathname),
+    reason: "DeepMind RSS thumbnail metadata. Third-party rights not established."
+  }
+};
+
+function feedRule(id) {
+  return /^yonhap-(?:local|politics|society|international)$/.test(id) ? yonhap : Object.hasOwn(feedRules,id) && feedRules[id];
+}
+
 function reviewFor(id) {
   if (id.startsWith("cna-")) return reviews.cna;
   if (id.startsWith("ltn-")) return reviews.ltn;
@@ -34,6 +85,15 @@ function reviewFor(id) {
 const reviewedAt = "2026-12-27T12:26:00.000Z";
 export function publisherMediaPolicy(id) {
   if (id === "bbc-business" || id === "bbc-world-rss") return bbcNewsMediaPolicy;
+  const rule = feedRule(id);
+  if (rule) return config => ({
+    version: "reviewed-reader-feed-v1",
+    default_display_policy: !rule.candidate && config.mediaUsageContext === "personal_noncommercial"
+      && config.contentUsageContext === "personal_noncommercial" ? "remote_embed" : "candidate",
+    ...(!rule.candidate && { rights_class:"licensed", display_authorization:"public_terms" }),
+    allowed_hosts:[rule.host], allowed_origins:["feed"], terms_url:rule.terms,
+    reviewed_at:"2026-12-29T05:20:00.000Z", reason:rule.reason
+  });
   const review = reviewFor(id);
   if (!review) return undefined;
   return {
@@ -68,24 +128,49 @@ function httpsUrl(value) {
 
 // The same path handles parsed items and metadata-only archive entries. Never
 // inherit a channel logo, a site's OG tag, or policy/credit from the raw item.
+const outsideCredit = /(?:\b(?:Reuters|AP|AFP|UPI|EPA|Associated Press|Getty(?: Images)?|Shutterstock|Unsplash|copyright|all rights reserved)\b|©|&copy;|무단|전재|재배포|사진\s*(?:제공|출처)|제공\s*[:：]|외신|신화통신|공동취재단|연합뉴스TV|제공\s*사진|뉴스1|뉴시스|사진\s*=\s*(?!연합뉴스))/iu;
+
+function developerCover(raw) {
+  // Only the leading featured visual in the publisher's Atom summary. Never
+  // collect inline illustrations, related posts, or images from full content.
+  const tag = /<summary\s+type=["']html["']\s*>\s*<!\[CDATA\[\s*<img\s+([^<>]{1,4096})>/i.exec(raw)?.[1];
+  if (!tag) return [];
+  const attrs = Object.fromEntries([...tag.matchAll(/(?:^|\s)([\w-]+)=["']([^"']*)["']/g)].map(m=>[m[1],m[2]]));
+  if (!attrs.class?.split(/\s+/).includes("webfeedsFeaturedVisual") ||
+    !attrs.class.split(/\s+/).includes("wp-post-image")) return [];
+  return [{ url:attrs.src, width:attrs.width, height:attrs.height, role:"main" }];
+}
+
 export function feedMedia(source, item) {
-  if (!Array.isArray(item?.media) || !item.media.length) return [];
+  if (source.id.startsWith("mit-")) return mitFeedMedia(source,item);
+  const entries = source.id === "nvidia-developer" && item?.raw ? developerCover(item.raw) : item?.media;
+  if (!Array.isArray(entries) || !entries.length) return [];
   const bbc = source.id === "bbc-business" || source.id === "bbc-world-rss";
   const review = reviewFor(source.id);
-  if (!bbc && !review) return [];
+  const rule = feedRule(source.id);
+  if (!bbc && !review && !rule) return [];
   const article = httpsUrl(item.link);
   if (!article || article.pathname === "/") return [];
+  if (rule && (!rule.article.test(article.href) || outsideCredit.test(item.raw || "") || !source.attribution)) return [];
   if (bbc && !/^(?:www\.)?bbc\.(?:com|co\.uk)$/.test(article.hostname)) return [];
   if (review && !review.host.test(article.hostname)) return [];
-  if (/<(?:media:|dc:)?(?:rights|copyright|license)\b/i.test(item.raw || "")) return [];
+  if (/<(?:media:|dc:|dcterms:|cc:)?(?:rights|copyright|license|restriction|price)\b/i.test(item.raw || "")) return [];
   const result = [];
-  for (const entry of item.media.slice(0, 24)) {
+  for (const entry of entries.slice(0, 24)) {
     const url = httpsUrl(entry?.url);
-    if (!url || (entry.origin && entry.origin !== "feed")) continue;
+    if (!url || url.hash || (entry.origin && entry.origin !== "feed")) continue;
     if (bbc) {
       if (entry.role !== "thumbnail" || url.hostname !== "ichef.bbci.co.uk") continue;
+    } else if (rule) {
+      if (url.hostname !== rule.host || url.search || !rule.image(url,entry,article)
+        || (entry.credit && entry.credit !== source.attribution)) continue;
     } else if (!review.host.test(url.hostname) || url.search) continue;
     result.push({
+      // CMS and article-local files may be composites or supplied by third
+      // parties. A matching article ID alone is insufficient to display them.
+      ...(rule===yonhap && (!url.pathname.startsWith("/photo/yna/YH/") ||
+        /(?:\[(?:영상|그래픽|숏폼|카드뉴스|포토툰|연합뉴스 이 시각 헤드라인)|제공\s*사진|자료\s*제공)/u.test(item.title || "")) &&
+        {displayPolicy:"candidate"}),
       url: url.href, role: entry.role === "thumbnail" ? "thumbnail" : "main", origin: "feed",
       attribution: source.attribution, mimeType: entry.mimeType || entry.mime_type || null,
       width: entry.width, height: entry.height
@@ -99,8 +184,8 @@ export function feedMedia(source, item) {
 // past display decision. A later replay must re-evaluate the current policy.
 export function archivedFeedMedia(document) {
   if (!document?.media?.length) return {};
-  return { media: document.media.map(({ url, role, width, height, mime_type }) =>
-    ({ url, role, width, height, mime_type })) };
+  return { media: document.media.map(({ url, role, width, height, mime_type, attribution }) =>
+    ({ url, role, width, height, mime_type, ...(document.source_id?.startsWith("mit-") && { attribution, credit:attribution }) })) };
 }
 
 const presidentOrigin = "https://www.president.gov.tw";

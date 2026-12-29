@@ -38,7 +38,7 @@ const headlines = [
   ["technology", /科技|軟體|資安|軟件|雲端|機器人|資料中心|光通訊|量子運算|\b(?:technology|software|robotics|cybersecurity|data cent(?:er|re)s?|quantum computing)\b/i],
   ["semiconductor", /半導[體体]|半导体|晶片|芯片|晶圓|반도체|\b(?:semiconductors?|microchips?|chipmakers?|gpus?|cpus?|chipmaking)\b/i],
   ["finance", /創投|資金|財經|股市|台股|美股|財報|營收|經濟|出口統計|利率|匯率|通膨|\b(?:economy|economic|earnings|financial|stock market|inflation|gdp)\b/i],
-  ["politics", /政府|修法|歐盟譴責|政策|法案|立法|國會|議會|內閣|總統|大選|關稅|出口規則|\b(?:legislation|parliament|presidential|government policy|elections?|tariffs?)\b/i],
+  ["politics", /政府|修法|歐盟譴責|(?<!隱私|隐私|退款|退貨|公司|平台|企業|商店|用戶|網站)政策|法案|立法|國會|議會|內閣|總統|大選|關稅|出口規則|\b(?:legislation|parliament|presidential|government policy|elections?|tariffs?)\b/i],
   ["international", /國際局勢|地緣政治|外交|停火|戰爭|軍演|飛彈|空襲|制裁|關稅|\b(?:geopolitics|diplomacy|ceasefire|sanctions|tariffs)\b/i],
   ["society", /社會|公共安全|公共衛生|民生|教育|醫療|交通|鐵路|\b(?:public safety|public health|healthcare|education|public transport)\b/i],
   ["science", /科學|科學家|論文|天文|星系|生態|物理學|生物學|\b(?:science|scientists?|astronomy|galaxies|physics|biology|preprints?)\b/i],
@@ -57,8 +57,102 @@ export function unmatchedCategories(sourceId, title) {
   return result;
 }
 
-export function readerCategories(doc, topics=[], facets=readerAIFacets(doc,topics)) {
-  const found = new Set();
+// The broad desks remain stable. Like AI facets, the more specific filters
+// are additive in reader_rows. Neither type of match promotes a story to an
+// event or infers a subject from its feed, language, author or publisher.
+const generalRules = {
+  health: [
+    /醫療|医疗|醫院|医院|醫師|医师|醫生|醫：|醫:|醫護|藥物|用藥|食藥署|臨床試驗|急診|病患|患者|癌症|抗癌|肺癌|血糖|糖尿病|高血壓|心肌梗塞|腦中風|慢性病|健保|長照|公共衛生|衛福部|疾管署|疫苗|防疫|禽流感|登革熱|流感疫情|傳染病|疫情|口蹄疫|確診|病歷|篩檢|診所|病情|(?:手術|疾病|感染)風險|心理健康|罕見疾病|急救|心臟病|腎臟病|大腸癌|病例|病媒蚊|慢性疲勞|疫區/,
+    /医療|病院|診療|感染症|インフルエンザ|ワクチン|厚生労働省|의료|의대|병원|보건소|진료|건강보험|치료제|응급실|요양원|환자|감염|백신|인플루엔자|독감|방역|구제역|고병원성\s*AI/,
+    /\b(?:public health|mental health|medical care|medical records?|health care|healthcare|hospitals?|patients?|vaccin(?:es?|ation)|clinical trials?|cancer|diabetes|influenza|bird flu|avian flu|infectious diseases?|disease outbreak)\b/i
+  ],
+  policy: [
+    /(?<!隱私|隐私|退款|退貨|公司|平台|企業|商店|用戶|網站)政策|法規|法案|修法|新制上路|修正(?:草案|三讀)|條例(?:草案|修正|上路)|最低工資|基本工資|減稅|加稅|稅改|(?:年度|中央|地方|總)預算|(?:補助|津貼)(?:延長|加碼|調整|發放|金額)|出口管制|關稅|关税/,
+    /法改正|規制緩和|閣議決定|補正予算|最低賃金|법안|개정안|조례안|규제\s*(?:완화|강화|개혁)|국정과제|최저임금|복지정책|정부\s*정책|정부\s*예산|지원금|세법|관세/,
+    /\b(?:legislation|lawmakers|public policy|government polic(?:y|ies)|tax (?:reform|hikes?|cuts?)|minimum wage|(?:federal|state|government) (?:budget|regulations?)|export controls?|tariffs?|subsidies)\b/i
+  ],
+  local: [
+    /(?:縣|市|區|鄉|鎮)公所|(?:縣|市)政府|(?:市|縣)政(?:會議|建設|報告|規劃)|(?:縣|市)府|(?:縣|市)議會|縣市長|地方(?:政府|自治|選舉|創生|公職)|都市更新|都市計畫|(?:市長|縣長|鄉長|鎮長|區長).{0,10}(?:就任|就職|連任|施政|視察|宣布|選舉)|(?:就任|就職|選出|連任).{0,10}(?:市長|縣長|鄉長|鎮長|區長)/,
+    /市役所|区役所|市議会|県議会|知事選|市長選|自治体|지자체|지방자치|지방선거|시의회|도의회|군의회|구의회|도지사|구청장|군수(?:가|\s*선거)|주민센터|(?:시|군|구|도),\s*.{0,22}(?:예산|사업|지원|모집|추진|조성|개통|확대)/,
+    /\b(?:city (?:hall|council)|town council|county (?:board|commissioners?)|municipal(?:ities|ity)?|mayoral|local government|zoning (?:rules|plans?|board))\b/i
+  ],
+  justice: [
+    /(?<!立)法院|檢察官|地檢署|檢方|起訴|判刑|判決|判處|徒刑|緩刑|定讞|終審|羈押|聲押|交保|收押|抗告|無罪|有罪|提告|挨告|送辦|移送法辦|訴訟|敗訴|勝訴|官司|監護權/,
+    /裁判所|検察庁|実刑|判決|逮捕|訴訟|법원|헌재|재판|구속|압수수색|기소(?:된|유예|돼|해|를|한|\s|$)|검찰|소송|선고|실형|징역|벌금형|무죄|유죄|판결|교도소/,
+    /\b(?:lawsuits?|supreme court|appeals court|court (?:orders?|rules?|rulings?|rejects?|hearing)|indict(?:s|ed|ment)?|prosecutors?|convict(?:ed|ion)|acquitted|sentenced|charged with|pleads? (?:not )?guilty|sues|sued)\b/i
+  ],
+  transport: [
+    /交通(?:事故|部|局|路線|運輸|管制|安全|違規|設施|壅塞|建設)|大眾運輸|鐵路|高鐵|聯結車|砂石車|貨車|肇事|駕駛(?:人|座|員|執照)|(?<![平舞電电天陽露櫃窗看一兩\d])[台臺]鐵(?!皮|架|板|鍋)|捷運|地鐵|輕軌|高架橋|客運|公車|計程車|國道|公路|高速公路|交流道|自行車道|封路|交管|塞車|車禍|酒駕|機場|航班|迫降|客機|渡輪/,
+    /鉄道|地下鉄|新幹線|交通事故|運転見合わせ|通行止|空港|航空便|철도|지하철|고속도로|교통|기차역|열차|공항|항공편|항공사|대한항공|운항|버스(?:가|에|를|\s|$)|택시|음주운전|차량.{0,8}(?:고립|충돌|사고|추돌)/,
+    /\b(?:railways?|railroads?|public transit|public transport(?:ation)?|subway|traffic (?:jams?|accidents?|restrictions?)|road closures?|highways?|airports?|airlines?|bus (?:routes?|services?)|flight (?:delays?|cancellations?)|(?:bus|train|plane|car) (?:crash|accident)|train derailment)\b/i
+  ],
+  education: [
+    /教育|教改|教師|教職員|校園|學生|學校|學費|學測|會考|學區|幼兒園|入學|招生|教學課程|獎學金|大學(?!(?:醫院|附醫|附設醫院))|中學|國小(?:師生|學童|學生|校長|新生|教師)/,
+    /学校|学生|大学(?!病院)|受験|入試|入学|教員|授業|학부모|교육|학생|학교|대학(?!병원)|고교|교사(?:가|를|들|\s|$)|내신|수능|입시|입학|유학|장학금|교원|유치원/,
+    /\b(?:education(?:al)?|schools?|university|universities|students?|teachers?|tuition|scholarships?|college admissions?|curriculum)\b/i
+  ],
+  culture: [
+    /文化(?:部|局|資產|遺產|交流|節|中心)|藝術|美術館|博物館|音樂(?:會|節|祭|獎|專輯|劇)|演唱會|交響樂|樂團|電影(?!響)|影展|戲劇|舞台劇|文學獎|書展|展覽|文物|非遺|遶境|舞團|金馬獎|金曲獎|金鐘獎/,
+    /美術館|博物館|映画|展覧会|音楽|歌舞伎|공연|미술관|박물관|음악회|영화제|문화재|문화유산|전시회|콘서트|연극|오케스트라/,
+    /\b(?:museums?|cinema|film festivals?|concerts?|symphony|orchestra|cultural heritage|art (?:gallery|exhibition)|music festivals?|literary prize)\b/i
+  ],
+  industry: [
+    /產業|产业|供應鏈|供應商|製造業|製造商|建廠|設廠|擴廠|量產|擴產|產能|接單|出貨|市占|市佔|外銷|工業區|科學園區|科技園區|新創企業|零售業|建商|航空業|半導體廠|車廠|造船廠|併購|收購(?:案|股權|公司)/,
+    /製造業|工業団地|生産拠点|工場建設|量産|自動車産業|산업|제조업|조선업|생산시설|공장|수출|공급망|수주(?!일)|양산(?!시)|기업\s*투자|인수합병|스타트업/,
+    /\b(?:supply chains?|industrial (?:park|production|output)|manufacturers?|manufacturing|automakers?|chipmakers?|factory (?:output|orders?|closures?)|factories|startups?|mergers?|acquisitions?|to acquire|market share|mass production)\b/i
+  ],
+  society: [
+    /警察|警方|員警|嫌犯|被害人|疑犯|竊賊|偷竊|詐騙|詐欺|家暴|性侵|性騷擾|霸凌|殺人案|兇殺|遺體|失蹤|遭逮|被逮|受困|受傷送醫|搶救|火警|火災|燒成火海|慘死|溺斃|喪命|送醫不治|竊盜|慘案|命案|毒品|工安|出獄|無家者|社福|托育|育兒|少子化|高齡化|身障|社會住宅|食安|勞資|過勞|監護權/,
+    /警察|消防署|行方不明|容疑者|いじめ|少子化|경찰|소방|피해자|피의자|스토킹|교도소|검거|미성년자|가정폭력|성폭력|실종|살인|사망|숨져|추락|화재|체포|구조대|참변|출산율|저출생|고령화|장애인|노동자|근로자|노동청|복지시설/,
+    /\b(?:police|arrests?|homicide|murder|missing persons?|domestic violence|homelessness|child care|food safety|strike action|workplace safety)\b/i
+  ],
+  international: [
+    /軍艦|軍機|航艦|國軍|共軍|解放軍|潛艦|操演|實彈射擊|軍備|戰備|戰場|軍方|兵役|義務役|教召|軍事援助|和平協議|動武|武力威脅|邊境衝突|無人機(?:、飛彈)?(?:攻擊|空襲)|邦交|領事館|領空|領海|戰俘|叛軍|俄烏|中東戰事/,
+    /武力攻撃|自衛隊|防衛省|ミサイル|大使館|軍事|외교부|대사관|군사|미사일|휴전|전쟁|방위비|공습|드론\s*공격|무력충돌|핵무기|정상회담/,
+    /\b(?:foreign affairs|foreign policy|fighter jets?|aircraft carriers?|warships?|missile[s]?|airstrikes?|armed conflict|military aid|peace talks|peacekeepers?|embass(?:y|ies)|diplomats?)\b/i
+  ],
+  technology: [
+    /作業系統|智慧型?手機|電競(?:螢幕|滑鼠|主機|筆電)|智慧穿戴|無人機(?:研發|測試|量產|機型|技術|系統|產業|製造|設計)|伺服器|處理器|顯示卡|驅動程式|電腦病毒|勒索軟體|惡意程式|衛星通訊|星鏈|網路安全|個資外洩|資安漏洞/,
+    /スマートフォン|ソフトウェア|データセンター|サイバー|스마트폰|소프트웨어|데이터센터|로봇|해킹|사이버|드론\s*(?:기술|개발|산업|제조)|자율주행|인공지능/,
+    /\b(?:smartphones?|operating system|malware|vulnerabilities|security patch|graphics cards?|processors?|cyberattacks?|satellite internet|self-driving|drone (?:technology|manufacturing|development))\b/i
+  ],
+  finance: [
+    /股價|股息|股利|股東|股票|個股|股款|民間投資|投資報酬率|選股|台指期|大盤(?:指數|漲|跌)|道瓊|日經指數|指數期貨|美元指數|(?:台幣|歐元|英鎊|日圓|人民幣|美元)兌(?:美元|歐元|台幣|英鎊|日圓|人民幣)|結構性存款|本益比|殖利率|市值|市盈率|除權息|漲停|跌停|融資|券商|虧損|稅後(?:淨利|盈餘)|毛利率|淨值|投資組合|債券|證交所|期交所|資本市場|央行|聯準會|(?:聖誕|跨年|封關)行情|交易所買賣基金/,
+    /株価|株式市場|投資家|日経平均|為替相場|증시|주식|주가(?:가|는|를|상승|하락|\s|$)|시총|시가총액|배당금|기준금리|환율|코스피|코스닥|상장사|영업이익/,
+    /\b(?:(?:(?<!out of |in |chicken |beef |vegetable |taking )stock|stocks)(?! (?:photo|image|footage|inventory|broth|pot|cubes?|room|shortage|levels?))|share (?:price|buyback)|price targets?|investment portfolio|dividends?|market (?:returns?|cap(?:italization)?|valuation)|valuation|cash flow|bond yields?|52-week (?:high|low)|Wall Street analysts?|analyst ratings?|ETFs?|IPOs?|NASDAQ|S&P 500|Dow Jones|interest rates?)\b/i
+  ],
+  politics: [
+    /立委|議長|立法院|行政院|立法委員|國民黨|民進黨|民眾黨|執政|黨團|藍綠(?:陣營|政黨|攻防|配|合|議員)|宣誓就職|不信任案|罷免案|(?:市長|縣長|議員).{0,12}(?:選戰|投票|連任|改選|就職)/,
+    /国会|首相|大統領|内閣|衆議院|参議院|대통령|국회|여당|야당|시의원|도의원|대선|총리|연정|정치권|탄핵|백악관/,
+    /\b(?:lawmakers?|Prime Minister|senators?|congressional|White House|vetoes|impeachment)\b/i
+  ],
+  hazards: [
+    /寒流警報|暴雨警報|豪雨特報|低溫特報|暴風雪|土石流|大雨警報|津波警報|大雪警報|台風接近|폭설|한파|강풍|대설주의보|산불|지진|홍수|태풍|호우특보/,
+    /\b(?:flood warnings?|storm warnings?|tornadoes|severe thunderstorms?|blizzards?|heat waves?)\b/i
+  ]
+};
+const generalFilters = Object.keys(generalRules).filter(code => !categoryCodes.has(code));
+// Reuse headline matches in the evidence array, once per category.
+for (const [code, pattern] of headlines) (generalRules[code] ??= []).push(pattern);
+const titleRules = Object.entries(generalRules);
+
+export function readerGeneralFacets(doc) {
+  const generalCategories = [], broadCategories = [], categoryEvidence = [];
+  const title = (doc.title || "").normalize("NFKC");
+  for (const [category, patterns] of titleRules) {
+    for (const pattern of patterns) {
+      const match = title.match(pattern);
+      if (!match) continue;
+      (categoryCodes.has(category) ? broadCategories : generalCategories).push(category);
+      categoryEvidence.push({ field:"title", term:match[0], category });
+      break;
+    }
+  }
+  return { generalCategories, broadCategories, categoryEvidence };
+}
+
+export function readerCategories(doc, topics=[], facets=readerAIFacets(doc,topics), general=readerGeneralFacets(doc)) {
+  const found = new Set(general.broadCategories);
   const title = [doc.title, doc.product].filter(Boolean).join(" ").normalize("NFKC");
   if (!topics.length) for (const category of unmatchedCategories(doc.sourceId, doc.title || "")) found.add(category);
   // Remove only the incidental weather phrase. Keep actual warnings, effects,
@@ -75,7 +169,7 @@ export function readerCategories(doc, topics=[], facets=readerAIFacets(doc,topic
     if (id === "world.election" || id === "ai.governance") found.add("politics");
     if (id === "policy.tariff") found.add("finance");
   }
-  for (const [category, pattern] of headlines) {
+  if (doc.product) for (const [category, pattern] of headlines) {
     if (!found.has(category) && pattern.test(title)) found.add(category);
   }
   if (facets.aiLevel) found.add("ai");
@@ -99,7 +193,7 @@ const rules = [
   ["ai_governance", /治理|法[規案律]|監[管理]|监管|規範|禁[止令]|著作[權権]|個資|倫理|安全性|透明度|規制|규제|법안|금지|윤리|저작권|정책|적발|준수|부정행위|\b(?:governance|regulat(?:es?|ion[s]?|ory)|legislation|policy|ethics|safety|copyright|privacy|bans?|AI act|oversight|lawsuit)\b/i],
   ["ai_society", /應用|应用|教育|教室|醫療|医疗|金融|藝術|詐騙|就業|社會|ロボット|活用|学校|医療|활용|교육|학교|교실|강좌|교사|학생|학과|이용권|배움터|해킹|광고|모니터링|채용|직무|일자리|고용|로봇|공항|자율|서비스|시스템|운영|연수|군사|전투|\b(?:applications?|adoption|jobs?|workers?|shopping|robots?|healthcare|medical|schools?|education|teachers?|scams?|deepfakes?|transport|artists?|transactions?)\b/i]
 ];
-export const readerFilterCodes = new Set([...categoryCodes,...rules.map(([code])=>code),"ai_core","ai_general","ai_unknown"]);
+export const readerFilterCodes = new Set([...categoryCodes,...generalFilters,...rules.map(([code])=>code),"ai_core","ai_general","ai_unknown"]);
 const signal = /高頻寬記憶體|高带宽内存|\b(?:HBM[3-9][A-Z]?|AI accelerators?|tensor cores?)\b|人工智[慧能]|人工知能|語言模型|语言模型|生成式模型|程式代理|智能[體体]|機器學習|机器学习|機械学習|強化學習|인공지능|생성형\s*AI|언어\s*모델|머신러닝|딥러닝|오픈AI|코덱스|챗GPT|제미나이|クロード|ジェミニ|チャットGPT|\b(?:ai|artificial intelligence|machine learning|neural networks?|deep learning|llms?|openai|anthropic|chatgpt|codex|claude|gemini|antigravity|gpt[- ]?\d+|deepmind|deepseek|qwen\d*|coding agents?|agent memory|agentic|github copilot)\b/i;
 const bird = /禽流感|禽流行性感冒|鳥インフル|조류\s*(?:독감|인플루엔자)|고병원성|가금류|살처분|야생조류|\b(?:bird flu|avian (?:influenza|flu)|H[57]N\d)\b/i;
 const homonym = /Claude (?:Monet|Debussy)|Gemini (?:constellation|zodiac|exchange)|Project Gemini|Codex (?:Alimentarius|Sinaiticus)|(?:star sign|horoscope|星座|双子座|雙子座)/i;

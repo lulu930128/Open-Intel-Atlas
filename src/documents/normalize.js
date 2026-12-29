@@ -47,6 +47,8 @@ export function createIntelDocument(source, input, now = new Date().toISOString(
   const bodyHash = contentHash(`${title}\n${summary}\n${bodyExcerpt}`);
   const metadata = sanitizeMetadata({
     ...(input.rawMetadata || {}),
+    ...(/^(?:reviewed-reader-feed|mit-rss-credit)-v/.test(source.mediaPolicy?.version)
+      && Array.isArray(input.media) && {media_review:source.mediaPolicy.version}),
     tags: Array.isArray(input.tags) ? input.tags.map((tag) => cleanText(tag, 100)).filter(Boolean) : [],
     event_key: cleanText(input.eventKey, 500) || null,
     event_type_candidate: cleanText(input.eventTypeCandidate, 200) || null,

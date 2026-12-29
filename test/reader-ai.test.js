@@ -83,13 +83,13 @@ test("reader upgrade resumes with live counts, preserves revisions and supports 
   const previous=process.env.OLA_TEST_PREVIOUS_READER
     ? (await import(process.env.OLA_TEST_PREVIOUS_READER)).readerWriter
     : db=>{
-      const old=db.prepare("UPDATE reader_rows SET categories=',ai,technology,',related=',,' WHERE version=? AND document_id=?");
+      const old=db.prepare("UPDATE reader_rows SET categories=',ai,technology,',related=',,' WHERE version=? AND document_id=? AND categories LIKE '%,ai,%'");
       return (v,id)=>old.run(v,id);
     };
   const rollback=()=>repairAiReaderBatch(db,1,previous);
   assert.equal(rollback().done,0);
   assert.throws(()=>repairAiReaderBatch(db,1,()=>()=>{throw new Error("interrupted");}),/interrupted/);
-  assert.equal(db.prepare("SELECT scanned FROM reader_repair WHERE revision=1229").get().scanned,1);
+  assert.equal(db.prepare("SELECT scanned FROM reader_repair WHERE revision=122902").get().scanned,1);
   while (!rollback().done) assert.equal(page(ai).total,3);
   assert.equal(page(related).total,0);
   assert.equal(page({category:"ai_infra"}).total,0);
@@ -97,7 +97,7 @@ test("reader upgrade resumes with live counts, preserves revisions and supports 
   installProjection(db);
   assert.equal(rebuildBatch(db,1).readerRepairPending,true);
   installProjection(db);
-  assert.equal(db.prepare("SELECT scanned FROM reader_repair WHERE revision=1229").get().scanned,1);
+  assert.equal(db.prepare("SELECT scanned FROM reader_repair WHERE revision=122902").get().scanned,1);
   do {
     assert.equal(page(ai).total,3);
     assert.equal(page(related).total,count());

@@ -193,6 +193,10 @@ function validImage(media, value) {
   try { path = decodeURIComponent(pathname); } catch { return false; }
   if (/\.(?:svgz?|ico|html?|js|pdf|m[op][34]|mov|webm|xml|css)(?:$|\/)/i.test(path)) return false;
   if (/(?:^|[\/_.-])(?:logo\d*|favicon|avatar|sprite|icon|placeholder|default[-_]?image|no[-_]?(?:image|photo)|blank|spacer|tracking|beacon|pixel|1x1|ads?)(?:$|[\/_.-])/i.test(path)) return false;
+  // Signed delivery URLs are temporary capabilities, not durable covers.
+  for (const key of searchParams.keys()) {
+    if (/^(?:x-(?:amz|goog)-(?:signature|expires|date|credential)|expires?|key-pair-id)$/i.test(key)) return false;
+  }
   const width = media.width ?? searchParams.get("width") ?? searchParams.get("w");
   const height = media.height ?? searchParams.get("height") ?? searchParams.get("h");
   // Dimensions are often omitted by RSS. Keep BBC's 240 x 135 and portrait thumbnails.
@@ -314,7 +318,7 @@ function isDisplayAuthorized(value) {
   return value === "public_terms" || value === "explicit_license" || value === "public_domain";
 }
 
-function compareMedia(left, right) {
+export function compareMedia(left, right) {
   const policy = POLICY_RANK.get(right.display_policy) - POLICY_RANK.get(left.display_policy);
   if (policy !== 0) return policy;
   const roleOrder = { main: 0, thumbnail: 1, supporting: 2 };

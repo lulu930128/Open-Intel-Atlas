@@ -302,12 +302,14 @@ export function repairAiReaderBatch(db,limit=160,previousWriter=null) {
     const read=projectionInputReader(db);
     const row=db.prepare("SELECT revision,sort_at,topics_json,claims_json FROM topic_projection WHERE version=? AND document_id=?");
     const write=(previousWriter || readerWriter)(db);
+    // Clear before invoking the old writer: pre-AI versions have no evidence,
+    // while the AI release reconstructs its own evidence in this transaction.
     const clear=previousWriter && db.prepare("UPDATE reader_reports SET reader_evidence=NULL WHERE version=? AND document_id=? AND reader_evidence IS NOT NULL");
     return repairReaderRange(db,limit,id=>{
       const doc=read(id),p=row.get(TOPIC_VERSION,id);
+      clear?.run(TOPIC_VERSION,id);
       write(TOPIC_VERSION,id,p.revision,p.sort_at,doc,JSON.parse(p.topics_json),
         publicationDay(doc.publicationDay,doc.timePrecision),true,JSON.parse(p.claims_json));
-      clear?.run(TOPIC_VERSION,id);
     },{rollback:!!previousWriter});
   });
 }
@@ -319,8 +321,8 @@ export function rebuildBatch(db, limit = 200, version = TOPIC_VERSION) {
   if (status.version !== version) throw new Error("Topic rule version does not match migration");
   if (!status.pending && status.active) {
     if (version===TOPIC_VERSION && readerRepairPending(db)) {
-      const progress=repairAiReaderBatch(db,limit);
-      return {...projectionStatus(db),readerRepairPending:!progress.done};
+      repairAiReaderBatch(db,limit);
+      return {...projectionStatus(db),readerRepairPending:readerRepairPending(db)};
     }
     return projectionStatus(db);
   }

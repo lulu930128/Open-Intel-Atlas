@@ -41,3 +41,13 @@ NVD 要求的既有聲明：
 > This product uses data from the NVD API but is not endorsed or certified by the NVD.
 
 來源條件及展示政策的 executable owner 為 registry 與 media projection，詳見[系統架構](../architecture/SystemArchitecture.md)。
+
+### 私人閱讀覆核（2026-12-29）
+
+只在文章和圖片均允許私人非商用時採用新增遠端圖。保留來源原有的標題、作者、原文連結與署名。下列原文節錄只用於說明採用範圍。來源撤回或變更條件時先關閉該政策，再檢查重播。
+
+- [韓聯社 RSS](https://www.yna.co.kr/rss/index) 「연합뉴스는 비상업적 블로그와 개인적인 용도로만 연합뉴스 RSS 피드를 사용하는 것을 허용합니다.」僅使用同篇 RSS 的 YH 攝影路徑，排除外電、另有署名／限制、影片及合成縮圖。CMS 與文章內嵌路徑只保留合格線索。定時頭條合集不顯示為單篇原圖。跨頻道限相同出版者與政策，同篇網址、標題、發表時間和觀測原始紀錄皆一致，且主頻道尚無圖片審查結果時才可重播。
+- [MIT News](https://news.mit.edu/terms-of-use) 「Creative Commons Attribution Non-Commercial No Derivatives license」及「A credit line must be used when reproducing images」。只接受對應 RSS 封面與明確 MIT 署名，原樣顯示並保留 credit，排除混合及外部署名。
+- [NVIDIA](https://www.nvidia.com/en-us/about-nvidia/rss/) 「Use is restricted to non-commercial purposes only.」限 Developer 原摘要的指定首圖。[Samsung](https://news.samsung.com/global/terms) 「solely for your personal, informational and non-commercial use」限新聞室的三星圖片，保留權利標示。
+- [勞動部](https://www.mol.gov.tw/2578/2584/3276/) 「採政府資料開放授權條款-第1版發布」且「使用時應註明出處」。只檢查核可的新聞稿 head，要求同文識別與機關附圖，排除標誌和特別授權。實測圖片回應 Cross-Origin-Resource-Policy 為 same-origin，停止補查及嵌入，回到原文閱讀。
+- Google Research 與 DeepMind 的逐篇線索不代表圖片授權。GDELT 跨出版者線索與未確認的第三方素材不可直接顯示。來源圖片可能是圖解或資料照，解碼成功仍不足以證明為現場照片。

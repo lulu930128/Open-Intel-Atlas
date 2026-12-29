@@ -13,7 +13,7 @@ import { capture, preserveBaseline, recordLinks } from "./entities/evidence.js";
 import { macroChangeRow, macroProducers } from "./macro/changeJournal.js";
 import { initializeAtlasSchema } from "./atlasSchema.js";
 import { publicSourceDefinition } from "./sources/definition.js";
-import { applyEffectiveMediaPolicy, selectRepresentativeMedia } from "./documents/media.js";
+import { applyEffectiveMediaPolicy, compareMedia, selectRepresentativeMedia } from "./documents/media.js";
 import { evaluateDocumentPromotion, countriesForRegions, projectEventGeography, directImpactEvidenceForRegion } from "./atlasPromotion.js";
 import { withDocumentClassification } from "./atlasClassification.js";
 import { isRetractableNewsHint, NEWS_SOURCE } from "./entities/companyNewsRelevance.js";
@@ -182,6 +182,18 @@ class AtlasStore {
           now
         );
       }
+      // Existing roundup photos cannot be attributed to an individual story.
+      this.db.exec(`UPDATE document_media SET display_policy='candidate',policy_reason='Headline roundup'
+        WHERE display_policy='remote_embed' AND document_id IN
+          (SELECT id FROM documents WHERE source_id IN ('yonhap-politics','yonhap-local','yonhap-society','yonhap-international')
+            AND title LIKE '[연합뉴스 이 시각 헤드라인%')`);
+      // A second edition can only corroborate while both policy contracts agree.
+      this.db.exec(`UPDATE document_media SET display_policy='blocked',is_representative=0,
+        policy_reason='Edition no longer authorized' WHERE document_id IN (
+          SELECT a.document_id FROM media_original a JOIN raw_fetch_records f ON f.id=a.raw_fetch_id
+          JOIN documents d ON d.id=a.document_id JOIN sources s ON s.id=f.source_id JOIN sources t ON t.id=d.source_id
+          WHERE f.source_id<>d.source_id AND (s.enabled=0 OR t.enabled=0 OR s.attribution<>t.attribution
+            OR s.media_policy_json<>t.media_policy_json))`);
     });
   }
 
@@ -1240,6 +1252,18 @@ class AtlasStore {
       domainStatement.run(id, domain.domain, domain.confidence);
     }
 
+    // Only a fresh, reviewed feed item can withdraw its previous image.
+    // An incomplete observation, a 304 or an archive replay cannot do so.
+    if (rawFetchId && document.raw_metadata?.media_review && existing) {
+      this.db.prepare("DELETE FROM media_original WHERE document_id=?").run(id);
+      const removed=this.db.prepare(`UPDATE document_media SET display_policy='blocked',
+        policy_reason='Withdrawn from reviewed item',is_representative=0
+        WHERE document_id=? AND source_id=? AND origin='feed' AND display_policy='remote_embed'
+          AND normalized_url NOT IN (SELECT value FROM json_each(?))`)
+        .run(id,document.source_id,JSON.stringify(document.media.map(m=>m.normalized_url)));
+      if (removed.changes && !document.media.length)
+        this.db.prepare("INSERT OR REPLACE INTO media_recovery VALUES(?,'withdrawn',0,NULL,?)").run(id,now);
+    }
     this.upsertDocumentMedia(id, document.source_id, document.media, now);
 
     this._saveDocumentPromotionDecision(id, promotionDecision);
@@ -1284,6 +1308,19 @@ class AtlasStore {
       now,
       now
     );
+    if (observation.sourceId?.startsWith("yonhap-") && observation.rawFetchId) {
+      this.editionChanged=true;
+      // Withdraw a superseded secondary original immediately. Never let it
+      // overrule a reviewed primary, restore a failed URL or borrow a new one.
+      const prior=this.db.prepare(`SELECT 1 FROM media_original a JOIN raw_fetch_records f ON f.id=a.raw_fetch_id
+        JOIN documents d ON d.id=a.document_id WHERE a.document_id=? AND f.source_id=? AND d.source_id<>f.source_id
+        AND a.raw_fetch_id<>? AND f.fetched_at<=?`).get(documentId,observation.sourceId,observation.rawFetchId,observation.observedAt||now);
+      if (prior) {
+        this.db.prepare(`UPDATE document_media SET display_policy='blocked',is_representative=0,
+          policy_reason='Edition superseded' WHERE document_id=? AND origin='feed'`).run(documentId);
+        this.db.prepare("UPDATE media_recovery SET reason='edition_recheck',checked_at=? WHERE document_id=? AND reason IN ('edition_candidate','edition_embed')").run(now,documentId);
+      }
+    }
     return id;
   }
 
@@ -1377,9 +1414,20 @@ class AtlasStore {
         if (best) media=media.map(m=>({...m,is_representative:m===best}));
       }
     }
+    const proposed=media.find(m=>m.is_representative);
+    const current=this.db.prepare(`SELECT m.*,s.media_policy_json FROM document_media m
+      JOIN sources s ON s.id=m.source_id WHERE m.document_id=? AND m.source_id=? AND m.is_representative=1`).get(documentId,sourceId);
+    if (current) {
+      const active=applyEffectiveMediaPolicy(current,parseJson(current.media_policy_json,{}));
+      if (active && (!proposed || compareMedia(active,proposed)<0 &&
+          (active.role!==proposed.role || active.display_policy!==proposed.display_policy ||
+           active.width*active.height>proposed.width*proposed.height))) {
+        media=media.filter(m=>m.normalized_url!==active.normalized_url).map(m=>({...m,is_representative:false}));
+      }
+    }
     const visible=media.some(m=>m.is_representative && m.display_policy==="remote_embed");
     // Missing, rejected or weaker evidence must not erase a valid representative.
-    if (visible || !this.db.prepare("SELECT 1 FROM document_media WHERE document_id=? AND is_representative=1 AND display_policy='remote_embed'").get(documentId)) {
+    if (visible || !current || (current.display_policy!=="remote_embed" && media.some(m=>m.is_representative))) {
       this.db.prepare("UPDATE document_media SET is_representative = 0 WHERE document_id = ?").run(documentId);
     } else {
       media=media.filter(m=>!this.db.prepare("SELECT 1 FROM document_media WHERE document_id=? AND normalized_url=? AND display_policy='remote_embed'").get(documentId,m.normalized_url))

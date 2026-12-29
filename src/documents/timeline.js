@@ -227,7 +227,7 @@ function entry(db,version,usage,id,at,eventId,split) {
   const directRegions=facets ? [...new Set([...unpack(facets.direct),...readerGeo({locations:places}).directRegions])] : [];
   return {...(facets?readerEvidence(db,version,id):{}),categories:facets?unpack(facets.categories):[],directRegions,
     relatedRegions:facets?unpack(facets.related).filter(code=>!directRegions.includes(code)):[],
-    titleRegions:titleRegions(p.title).filter(code=>directRegions.includes(code)),publicationDay:day,
+    titleRegions:titleRegions(p.title,p.source_id).filter(code=>directRegions.includes(code)),publicationDay:day,
     id:split?id:eventId||id,documentId:id,eventId,kind:e?"event":"lead",title:p.title,
     summary:rights?.verbatim_lead_text??(rights?.verbatim_lead===true?p.summary:rights?.requires_unmodified_display||rights?.local_summary_allowed===false?null:p.summary),url:p.url,sourceId:p.source_id,sourceName:p.name,
     weeklyRefreshUnchanged:p.weeklyRefreshUnchanged==null?null:!!p.weeklyRefreshUnchanged,
